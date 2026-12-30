@@ -388,6 +388,7 @@ static void build_console_tiles(void) {
 }
 
 static void build_settings_tiles(void) {
+    _Static_assert(SET__N <= MAX_TILES, "Settings must fit in the Home tile row");
     static const char *const sym[SET__N] = { LV_SYMBOL_VIDEO, "", "", LV_SYMBOL_LIST, "" };
     for (int i = 0; i < SET__N; i++) {
         uint32_t tint = home_settings_tint(i);
@@ -398,9 +399,17 @@ static void build_settings_tiles(void) {
             tile_icon(t, icon_circle(COL_PSN, COL_PSN_DEEP, LV_OPA_COVER, LV_SYMBOL_WIFI));
         } else if (i == SET_ABOUT) {
             tile_icon(t, icon_image(ui_logo(lv_layer_sys(), LOGO_D)));
-        } else if (i == SET_LAB || i == SET_LAB_TOOLS) {
-            lv_obj_t *c = ctl_rect(lv_layer_sys(), ICON_D, ICON_D, LV_RADIUS_CIRCLE, COL_FROST, LV_OPA_20);
-            lv_obj_center(ctl_label(c, FONT_TITLE, COL_TEXT, i == SET_LAB ? "LAB" : "TOOLS"));
+        } else if (i == SET_LAB) {
+            lv_obj_t *c = ctl_rect(lv_layer_sys(), ICON_D, ICON_D, LV_RADIUS_CIRCLE, COL_FROST, LV_OPA_10);
+            /* Three mixer sliders, drawn once into the tile snapshot. */
+            static const int offsets[] = { -18, 18, -6 };
+            for (int j = 0; j < 3; j++) {
+                lv_coord_t y = (j - 1) * 30;
+                lv_obj_t *rail = ctl_rect(c, 86, 6, LV_RADIUS_CIRCLE, COL_FROST, LV_OPA_80);
+                lv_obj_align(rail, LV_ALIGN_CENTER, 0, y);
+                lv_obj_t *knob = ctl_rect(c, 20, 20, LV_RADIUS_CIRCLE, COL_PSN_HI, LV_OPA_COVER);
+                lv_obj_align(knob, LV_ALIGN_CENTER, offsets[j], y);
+            }
             tile_icon(t, icon_image(c));
         } else {
             tile_icon(t, icon_circle(COL_FROST, COL_FROST, LV_OPA_20, sym[i]));
@@ -469,9 +478,11 @@ static void hero_state(const app_host_t *h) {
                                       : "On your PSN account: plays over the internet");
             break;
     }
-    switch (config_get()->lab.route) {
+    const lab_settings_t *lab = &config_get()->lab;
+    switch (lab->core ? LAB_LAN_ONLY : lab->route) {
         case LAB_LAN_ONLY:
-            if (!h->lan) snprintf(buf, sizeof(buf), "LAN only needs a PIN pairing");
+            if (!h->lan && lab->core) snprintf(buf, sizeof(buf), "Pair by PIN or select Lab X in Settings > Lab");
+            else if (!h->lan) snprintf(buf, sizeof(buf), "LAN only needs a PIN pairing");
             else if (h->state == HOST_OFFLINE) snprintf(buf, sizeof(buf), "LAN only " BULLET " Console not found");
             break;
         case LAB_PREFER_LAN:
@@ -497,8 +508,10 @@ static void hero_set(bool anim) {
         else
             lv_label_set_text_fmt(g.h_over, "PLAYSTATION %s   " LV_SYMBOL_BULLET "   %s", h->ps5 ? "5" : "4",
                                   h->lan ? h->addr : "VIA PSN");
-        int route = config_get()->lab.route;
-        if (route != LAB_AUTO)
+        const lab_settings_t *lab = &config_get()->lab;
+        int route = lab->route;
+        if (lab->core) lv_label_set_text(g.h_over, "CORE #54" BULLET "LAN ONLY" BULLET "SETTINGS > LAB");
+        else if (route != LAB_AUTO)
             lv_label_set_text_fmt(g.h_over, "PLAYSTATION %s" BULLET "%s" BULLET "SETTINGS > LAB", h->ps5 ? "5" : "4",
                                   route == LAB_LAN_ONLY     ? "LAN ONLY"
                                   : route == LAB_PREFER_LAN ? "PREFER LAN"
@@ -509,13 +522,15 @@ static void hero_set(bool anim) {
         lv_obj_set_x(g.h_meta, 30);
         lv_obj_clear_flag(g.actions, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(g.cards, LV_OBJ_FLAG_HIDDEN);
-        if (route == LAB_AUTO && h->lan && h->psn) lv_obj_clear_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
+        if (!lab->core && route == LAB_AUTO && h->lan && h->psn)
+            lv_obj_clear_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
         route_text();
     } else { /* the tile itself opens Add a console; the stream settings belong to a console */
         lv_label_set_text(g.h_over, "NEW CONSOLE");
         lv_label_set_text(g.h_title, "Add a console");
-        lv_label_set_text(g.h_meta, "Pair a PS5 or PS4 with its PIN, or sign in to PSN");
+        lv_label_set_text(g.h_meta, config_get()->lab.core ? "Pair with a PIN for Core #54. Use Lab X for PSN."
+                                                           : "Pair a PS5 or PS4 with its PIN, or sign in to PSN");
         lv_obj_add_flag(g.h_dot, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_x(g.h_meta, 0);
         lv_obj_add_flag(g.actions, LV_OBJ_FLAG_HIDDEN);
@@ -573,7 +588,8 @@ static lv_obj_t *quick_card(int i, const char *title) {
 static void cards_refresh(void) {
     const stream_settings_t *s = &config_get()->stream;
     lv_label_set_text_fmt(g.card_val[CARD_QUALITY], "%dp" BULLET "%d fps", s->height, s->fps);
-    if (s->smooth_ms) lv_label_set_text_fmt(g.card_val[CARD_SMOOTH], "%d ms", s->smooth_ms);
+    if (config_get()->lab.adaptive) lv_label_set_text(g.card_val[CARD_SMOOTH], "Auto");
+    else if (s->smooth_ms) lv_label_set_text_fmt(g.card_val[CARD_SMOOTH], "%d ms", s->smooth_ms);
     else lv_label_set_text(g.card_val[CARD_SMOOTH], "Off");
     pad_state_t st = input_pad_state();
     lv_label_set_text(g.card_val[CARD_PAD], st == PAD_ONLINE ? input_pad_title() : "No controller");

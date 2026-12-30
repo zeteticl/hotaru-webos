@@ -146,8 +146,9 @@ Settings. The TV remote's arrows, OK and Back do the same.
 - **Log**: what just happened (the right stick scrolls it).
 - **About** shows the version, the network and **Extra diagnostics**. The latter adds input categories and frame
   timing when **Log stream metrics** is enabled.
-- **Lab** controls the route and packet recovery for the next session. **Lab tools** controls the overlay and
-  local logging. See the [Lab X guide](lab-x.md) for defaults, timing and how to compare two runs.
+- **Lab** puts engine selection, playback options, Stream Health and Lab X networking on one screen.
+  Use arrows to move through the grid, then press OK or Cross to change the highlighted value.
+  See the [Lab X2 guide](lab-x2.md) for defaults and how to compare two runs.
 
 ## Troubleshooting
 
@@ -161,8 +162,8 @@ Settings. The TV remote's arrows, OK and Back do the same.
 - **The picture stutters**: connect the TV with an Ethernet cable if you can: TV Wi-Fi can pause for a moment
   several times a second, which no setting fully hides. On Wi-Fi, raise Smooth playback or lower the bitrate.
 - **A controller's buttons are wrong**. Report the controller model, connection type and which actions
-  you expected and saw. Lab X records input categories without raw key values.
-- **Reporting a stream issue**. Enable **Settings > Lab tools > Log stream metrics** and reproduce the problem.
+  you expected and saw. Extra diagnostics records input categories without raw key values.
+- **Reporting a stream issue**. Enable **Settings > Lab > Log stream metrics** and reproduce the problem.
   `scripts/tv.sh save` copies `/tmp/hotaru-labx.log` from the TV. Review the
   [diagnostic fields](lab-x.md#read-the-results) and share only relevant, redacted measurements.
 

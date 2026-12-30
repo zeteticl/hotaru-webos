@@ -1,6 +1,7 @@
+/* chiaki/lab_metrics.c - publish stream samples without rendering on worker threads. */
 #include "lab_metrics.h"
 #include <SDL.h>
-#include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
 static SDL_SpinLock lock;
@@ -9,11 +10,14 @@ static struct {
     unsigned bad, attempts;
     uint32_t last_request;
     bool enabled, pending, cooling;
-} m;
+} m = { .s = { .queued = -1, .delay_ms = -1, .udp_delta = -1, .codec = UINT_MAX } };
+
 void lab_reset(bool recovery) {
     SDL_AtomicLock(&lock);
     memset(&m, 0, sizeof(m));
-    m.s.queued = -1;
+    m.s.queued = m.s.delay_ms = -1;
+    m.s.udp_delta = -1;
+    m.s.codec = UINT_MAX;
     m.enabled = recovery;
     SDL_AtomicUnlock(&lock);
 }
@@ -24,15 +28,63 @@ void lab_snapshot(lab_snapshot_t *out) {
     SDL_AtomicUnlock(&lock);
 }
 
-static unsigned field(const char *msg, const char *key) {
+void lab_playback(bool core, int delay_ms, unsigned restarts) {
+    SDL_AtomicLock(&lock);
+    m.s.has_playback = true;
+    m.s.core = core;
+    m.s.delay_ms = delay_ms;
+    m.s.restarts = restarts;
+    SDL_AtomicUnlock(&lock);
+}
+
+void lab_udp(int64_t delta) {
+    SDL_AtomicLock(&lock);
+    m.s.udp_delta = delta >= 0 ? delta : -1;
+    SDL_AtomicUnlock(&lock);
+}
+
+/* Keep a missing, malformed or out-of-range field distinct from a real zero.
+ * Parse outside the spin lock, including the paired counters in a single report. */
+static bool field(const char *msg, const char *key, unsigned *out) {
     const char *p = strstr(msg, key);
-    return p ? (unsigned)strtoul(p + strlen(key), NULL, 10) : 0;
+    if (!p) return false;
+    p += strlen(key);
+    if (*p < '0' || *p > '9') return false;
+    unsigned n = 0;
+    do {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (n > (UINT_MAX - digit) / 10) return false;
+        n = n * 10 + digit;
+    } while (*p >= '0' && *p <= '9');
+    if (*p && *p != ' ') return false;
+    *out = n;
+    return true;
 }
 
 void lab_record(const char *msg, uint32_t now) {
-    if (!strncmp(msg, "HL reorder ", 11)) {
-        unsigned jitter = field(msg, " jitter_us="), timeouts = field(msg, " timeouts=");
-        unsigned budget = field(msg, " budget_ms="), ms = field(msg, " ms=");
+    if (!strncmp(msg, "HL quality ", 11)) {
+        unsigned mask, target = 0;
+        bool valid = field(msg, " mask=", &mask) && (mask & 1u) && field(msg, " target=", &target);
+        SDL_AtomicLock(&lock);
+        m.s.has_target = valid;
+        m.s.target_bitrate = target;
+        m.s.target_at = now;
+        SDL_AtomicUnlock(&lock);
+    } else if (!strncmp(msg, "HL cc ", 6)) {
+        unsigned a, b, windows = 0;
+        bool valid = field(msg, " a_lost=", &a) && field(msg, " b_lost=", &b);
+        field(msg, " windows=", &windows);
+        SDL_AtomicLock(&lock);
+        m.s.has_cc = valid;
+        m.s.cc_windows = windows;
+        m.s.loss_delta = valid ? (int64_t)a - b : 0;
+        m.s.cc_at = now;
+        SDL_AtomicUnlock(&lock);
+    } else if (!strncmp(msg, "HL reorder ", 11)) {
+        unsigned jitter, timeouts, budget, ms;
+        if (!field(msg, " jitter_us=", &jitter) || !field(msg, " timeouts=", &timeouts) ||
+            !field(msg, " budget_ms=", &budget) || !field(msg, " ms=", &ms))
+            return;
         SDL_AtomicLock(&lock);
         m.s.has_window = true;
         m.s.reordered_at = now;
@@ -42,25 +94,37 @@ void lab_record(const char *msg, uint32_t now) {
         m.s.window_ms = ms;
         SDL_AtomicUnlock(&lock);
     } else if (!strncmp(msg, "HL frames ", 10)) {
-        unsigned missing = field(msg, " missing="), recovered = field(msg, " recovered=");
+        unsigned missing, recovered;
+        if (!field(msg, " missing=", &missing) || !field(msg, " recovered=", &recovered)) return;
         SDL_AtomicLock(&lock);
+        m.s.has_frames = true;
         m.s.missing += missing;
         m.s.recovered += recovered;
         SDL_AtomicUnlock(&lock);
     } else if (!strncmp(msg, "HL audio ", 9)) {
-        unsigned dup = field(msg, " frame_dup="), late = field(msg, " frame_late=");
+        unsigned dup, late;
+        if (!field(msg, " frame_dup=", &dup) || !field(msg, " frame_late=", &late)) return;
         SDL_AtomicLock(&lock);
+        m.s.has_audio = true;
         m.s.dup += dup;
         m.s.late += late;
         SDL_AtomicUnlock(&lock);
     } else if (!strncmp(msg, "HL profile ", 11)) {
-        unsigned rate = field(msg, " kbps="), codec = field(msg, " codec=");
+        unsigned rate = 0, codec = UINT_MAX, w = 0, h = 0;
+        field(msg, " kbps=", &rate);
+        field(msg, " codec=", &codec);
+        field(msg, " width=", &w);
+        field(msg, " height=", &h);
         SDL_AtomicLock(&lock);
         m.s.target_kbps = rate;
         m.s.codec = codec;
+        m.s.requested_width = w;
+        m.s.requested_height = h;
         SDL_AtomicUnlock(&lock);
     } else if (!strncmp(msg, "HL display ", 11)) {
-        unsigned w = field(msg, " width="), h = field(msg, " height=");
+        unsigned w = 0, h = 0;
+        field(msg, " width=", &w);
+        field(msg, " height=", &h);
         SDL_AtomicLock(&lock);
         m.s.width = w;
         m.s.height = h;

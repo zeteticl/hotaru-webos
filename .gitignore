@@ -5,6 +5,12 @@ dist/
 # LVGL is fetched by ./build.sh (and CI) at the pinned tag
 third_party/
 
+# Local TV settings, the private pre-upgrade copy and diagnostic logs
+hotaru.conf
+hotaru.conf.before-x2
+hotaru.conf.tmp
+hotaru-labx.log
+
 # macOS
 .DS_Store
 

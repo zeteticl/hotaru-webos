@@ -1,0 +1,20 @@
+diff --git a/src/core/net/protocol/takion/control_codec.cpp b/src/core/net/protocol/takion/control_codec.cpp
+--- a/src/core/net/protocol/takion/control_codec.cpp
++++ b/src/core/net/protocol/takion/control_codec.cpp
+@@ -14,5 +14,7 @@
+ #include <utility>
+ #include <variant>
+ #include <vector>
+-
++
++extern "C" void hotaru_core_target(bool has_value, std::uint32_t target) noexcept;
++
+ namespace libchiaking::net::protocol::takion {
+@@ -981,6 +983,7 @@
+         return failure(ControlCodecErrorReason::missing_payload);
+       const auto& payload = message.connection_quality_payload;
+       ConnectionQuality result;
++      hotaru_core_target(payload.has_target_bitrate, payload.has_target_bitrate ? payload.target_bitrate : 0);
+       if (payload.has_target_bitrate)
+         result.target_bitrate = payload.target_bitrate;
+       if (payload.has_upstream_bitrate)

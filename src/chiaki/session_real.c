@@ -56,6 +56,10 @@
 #include "../input/haptic.h"
 #include "../input/input.h"
 #include "lab_metrics.h"
+#include "socket_drops.h"
+#ifdef HOTARU_HAVE_CORE
+#include "core_loader.h"
+#endif
 #include "../log.h"
 #include "../media/feeder.h"
 #include "../media/ndl.h"
@@ -112,6 +116,10 @@ static const char *motion_jumped(const session_pad_t *pad) {
 }
 
 static config_host_t g_host;
+static bool g_using_core; /* session owner, main thread only */
+#ifdef HOTARU_HAVE_CORE
+static const session_core_api_t *g_core;
+#endif
 static session_pad_t g_last_pad; /* last pad state, for tests/diagnostics */
 static session_event_t g_sessq[EV_QUEUE];
 static unsigned g_sess_head, g_sess_tail;
@@ -268,7 +276,8 @@ static void reg_push(const session_reg_event_t *ev) {
 /* ---------- stream stats (counted on libchiaki's threads, logged by session_poll) ---------- */
 
 static struct {
-    bool connected; /* counting starts at CHIAKI_EVENT_CONNECTED */
+    bool connected; /* counting starts at the active engine's connected event */
+    session_socket_t socket_id;
     unsigned report_id;
     uint32_t since_ms;
     unsigned frames, frames_lost, recovered, fec_failures, idr_requests;
@@ -302,15 +311,25 @@ static uint32_t g_audio_channels = 2;
 static pacer_t g_vpace; /* video feeder thread only */
 static double g_frame_ms = 1000.0 / 60;
 static SDL_atomic_t g_av_delay_ms; /* the video delay the pacer adds right now, for the audio side */
+/* Pass all three knobs to both feeder threads as one atomic snapshot. */
+enum { PACE_LIMIT = 511, PACE_AUTO = 512, PACE_IMPROVED = 1024 };
+static SDL_atomic_t g_pace;
+static void sync_playback(void) {
+    const config_t *c = config_get();
+    int bits =
+        (c->stream.smooth_ms & PACE_LIMIT) | (c->lab.adaptive ? PACE_AUTO : 0) | (c->lab.improved ? PACE_IMPROVED : 0);
+    if (SDL_AtomicGet(&g_pace) != bits) SDL_AtomicSet(&g_pace, bits);
+}
 static bool g_audio_refill = true; /* audio feeder thread: build the queue up before playing */
 
 /* video feeder thread: the still-encoded NAL units go to the TV's hardware decoder */
 static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms, void *user) {
     (void)tag;
     (void)user;
-    int smooth = config_get()->stream.smooth_ms;
-    if (smooth > 0) {
-        double due = pacer_schedule(&g_vpace, pushed_ms, g_frame_ms, smooth);
+    int mode = SDL_AtomicGet(&g_pace);
+    if (mode & (PACE_AUTO | PACE_LIMIT)) {
+        double due = pacer_schedule_x2(&g_vpace, pushed_ms, g_frame_ms, mode & PACE_LIMIT, (mode & PACE_IMPROVED) != 0,
+                                       (mode & PACE_AUTO) != 0);
         SDL_AtomicSet(&g_av_delay_ms, (int)g_vpace.delay_ms);
         int32_t wait = (int32_t)(due - (double)SDL_GetTicks());
         if (wait > 0) SDL_Delay((Uint32)wait);
@@ -341,7 +360,7 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
 static bool audio_pace(void) {
     int delay = SDL_AtomicGet(&g_av_delay_ms) - NDL_AUDIO_HELD_MS;
     unsigned want = delay > 0 ? (unsigned)(delay / AUDIO_PACKET_MS) : 0;
-    if (config_get()->stream.smooth_ms <= 0 || !want) {
+    if (!(SDL_AtomicGet(&g_pace) & (PACE_AUTO | PACE_LIMIT)) || !want) {
         g_audio_refill = true;
         return true;
     }
@@ -483,15 +502,18 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
     (void)user;
     session_event_t ev = { 0 };
     switch (event->type) {
-        case CHIAKI_EVENT_CONNECTED:
+        case CHIAKI_EVENT_CONNECTED: {
             log_msg("HL connection connected=1");
             stream_socket_tune(); /* the session thread, before the video starts */
+            session_socket_t id = session_socket_id(g_session.stream_connection.takion.sock);
             if (g_lock) SDL_LockMutex(g_lock);
+            g_stats.socket_id = id;
             g_stats.connected = true;
             if (g_lock) SDL_UnlockMutex(g_lock);
             ev.type = SESSION_EV_CONNECTED;
             ev.progress = 100;
             break;
+        }
         case CHIAKI_EVENT_VIDEO_IDR_RETRY_SENT:
             lab_idr_sent(SDL_GetTicks());
             if (g_lock) SDL_LockMutex(g_lock);
@@ -866,6 +888,173 @@ static bool session_start_psn(const config_host_t *host, const stream_settings_t
     return true;
 }
 
+#ifdef HOTARU_HAVE_CORE
+static void core_event(const session_event_t *event) {
+    SDL_LockMutex(g_lock);
+    if (event->type == SESSION_EV_CONNECTED) {
+        if (!g_stats.connected) log_msg("HL connection connected=1 core=1");
+        if (g_stats.connected) {
+            SDL_UnlockMutex(g_lock);
+            return;
+        }
+        g_stats.connected = true;
+    }
+    if (event->type == SESSION_EV_QUIT) g_stats.connected = false;
+    sess_push_locked(event);
+    SDL_UnlockMutex(g_lock);
+}
+
+static atomic_bool audio_ready;
+
+static void stream_progress(int progress, void *token) {
+    (void)token;
+    session_event_t ev = { .type = SESSION_EV_PROGRESS, .progress = progress };
+    core_event(&ev);
+}
+
+static void stream_event(Result result, int detail, void *token) {
+    (void)token;
+    session_event_t ev = { 0 };
+    if (result == LIVE) {
+        ev.type = SESSION_EV_CONNECTED;
+        ev.progress = 100;
+    } else if (result == LOGIN_PIN || result == BAD_LOGIN_PIN) {
+        ev.type = SESSION_EV_LOGIN_PIN;
+    } else {
+        ev.type = SESSION_EV_QUIT;
+        ev.unreachable = result == RP_TIMEOUT || result == RP_REFUSED;
+        const char *why = "The session ended";
+        switch (result) {
+            case RP_IN_USE: why = "Remote Play is in use"; break;
+            case RP_VERSION: why = "The console needs a different Remote Play version"; break;
+            case RP_TIMEOUT: why = "The console did not answer"; break;
+            case RP_REFUSED: why = "The console refused the connection"; break;
+            case REQUEST_FAILED: why = "Could not start Remote Play"; break;
+            case VIDEO_FAIL: why = "The media stream failed"; break;
+            default: break;
+        }
+        snprintf(ev.reason, sizeof(ev.reason), "%s", why);
+        log_msg("HL connection core=1 result=%d detail=%d", (int)result, detail);
+    }
+    core_event(&ev);
+}
+
+static bool stream_video(const uint8_t *data, size_t size, int32_t lost, bool repaired, uint16_t frame, void *token) {
+    (void)frame;
+    (void)token;
+    return video_sample_cb((uint8_t *)data, size, lost, repaired, NULL);
+}
+
+static void stream_format(CoreAudioFormat format, void *token) {
+    (void)token;
+    audio_ready = false;
+    if (format.raw_pcm || format.channels != 2 || format.rate != 48000 || !format.frames || format.frames > 5760)
+        return;
+    ChiakiAudioHeader h = { 0 };
+    chiaki_audio_header_set(&h, 2, 16, 48000, format.frames);
+    audio_ready = feeder_push(g_audio_feed, AUDIO_HEADER, (const uint8_t *)&h, sizeof(h));
+}
+
+static bool stream_audio(const uint8_t *data, size_t size, void *token) {
+    (void)token;
+    return audio_ready && feeder_push(g_audio_feed, AUDIO_FRAME, data, size);
+}
+
+static void stream_haptics(const uint8_t *data, size_t size, void *token) {
+    (void)token;
+    haptics_frame_cb((uint8_t *)data, size, NULL);
+}
+
+static void stream_rumble(uint8_t left, uint8_t right, void *token) {
+    (void)token;
+    session_event_t ev = { .type = SESSION_EV_RUMBLE, .rumble_left = left, .rumble_right = right };
+    core_event(&ev);
+}
+
+static void stream_triggers(const TriggerEffects *effects, void *token) {
+    (void)token;
+    session_event_t ev = { .type = SESSION_EV_TRIGGERS };
+    memcpy(ev.trigger_left, effects->left, sizeof(ev.trigger_left));
+    memcpy(ev.trigger_right, effects->right, sizeof(ev.trigger_right));
+    core_event(&ev);
+}
+
+static void stream_power(unsigned level, void *token) {
+    (void)token;
+    static const int power[] = { TRIG_POWER_OFF, TRIG_POWER_STRONG, TRIG_POWER_MEDIUM, TRIG_POWER_WEAK };
+    if (level >= sizeof(power) / sizeof(*power)) return;
+    session_event_t ev = { .type = SESSION_EV_TRIGGER_POWER, .trigger_power = power[level] };
+    core_event(&ev);
+}
+
+static Pair pairing(const config_host_t *h) {
+    Pair p = { 0 };
+    snprintf(p.ip, sizeof(p.ip), "%s", h->addr);
+    memcpy(p.mac, h->server_mac, sizeof(p.mac));
+    memcpy(p.account, h->psn_account_id, sizeof(p.account));
+    memcpy(p.registration, h->rp_regist_key, sizeof(p.registration));
+    memcpy(p.key, h->rp_key, sizeof(p.key));
+    return p;
+}
+
+/* Core #54 gets a volatile copy of a local pairing. Never use its persistent PSN stores. */
+static bool start_core(const config_host_t *host, const stream_settings_t *stream) {
+    if (!g_lock || !session_core_eligible(host)) {
+        log_event(LOG_ERR, "NET",
+                  "Core needs a local PIN pairing and a numeric LAN address. Lab X still supports PSN.");
+        return false;
+    }
+    g_core = session_core_local();
+    if (!g_core) {
+        log_event(LOG_ERR, "NET", "Core #54 could not load. Select Lab X in Settings > Lab.");
+        return false;
+    }
+    static const CoreCallbacks sink = { .event = stream_event,
+                                        .progress = stream_progress,
+                                        .video = stream_video,
+                                        .format = stream_format,
+                                        .audio = stream_audio,
+                                        .haptics = stream_haptics,
+                                        .rumble = stream_rumble,
+                                        .triggers = stream_triggers,
+                                        .trigger_power = stream_power };
+    Pair local = pairing(host);
+    g_core->set_ps4(!host->is_ps5);
+    audio_ready = false;
+    stream_settings_t effective = *stream;
+    if (!host->is_ps5 || ndl_h264_only()) effective.codec = CODEC_H264;
+    else if (stream->hdr) effective.codec = CODEC_H265_HDR;
+    effective.hdr = effective.codec == CODEC_H265_HDR;
+    g_haptic_logged = false;
+    haptics_clear();
+    char msg[148];
+    snprintf(msg, sizeof(msg), "HL profile kbps=%d width=%d height=%d fps=%d codec=%d", effective.bitrate_kbps,
+             effective.width, effective.height, effective.fps, (int)effective.codec);
+    lab_record(msg, SDL_GetTicks());
+    log_msg("HL profile kbps=%d width=%d height=%d fps=%d codec=%d", effective.bitrate_kbps, effective.width,
+            effective.height, effective.fps, (int)effective.codec);
+    media_begin(&effective);
+    Result result = IO_ERROR;
+    if (g_video_feed && g_audio_feed)
+        result = g_core->start(&local, effective.height, effective.fps, effective.bitrate_kbps, effective.codec, &sink,
+                               NULL);
+    if (result != WAIT) {
+        media_end();
+        SDL_LockMutex(g_lock);
+        g_sess_head = g_sess_tail;
+        SDL_UnlockMutex(g_lock);
+        log_msg("HL connection core=1 start_error=%d", (int)result);
+        log_event(LOG_ERR, "NET", "Core #54 could not start. Check the local pairing or select Lab X.");
+        return false;
+    }
+    g_host = *host;
+    g_using_core = true;
+    g_session_active = true;
+    log_msg("session: started with Core LAN");
+    return true;
+}
+#endif
+
 bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     lib_init();
     if (g_lock) SDL_LockMutex(g_lock);
@@ -873,6 +1062,21 @@ bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     if (g_lock) SDL_UnlockMutex(g_lock);
     if (busy || !host || !stream) return false;
     const lab_settings_t *lab = &config_get()->lab;
+    sync_playback();
+    g_using_core = false;
+    lab_reset(!lab->core && lab->recovery);
+    lab_playback(lab->core, 0, 0);
+    log_msg("HL session core=%d improved=%d adaptive=%d udp_exact=%d smooth=%d", lab->core, lab->improved,
+            lab->adaptive, lab->udp_exact, stream->smooth_ms);
+    if (lab->core) {
+#ifdef HOTARU_HAVE_CORE
+        log_msg("HL route psn=0 policy=%d core=1", LAB_LAN_ONLY);
+        return start_core(host, stream);
+#else
+        log_event(LOG_ERR, "NET", "This build has no Core module. Choose Lab X in Settings > Lab.");
+        return false;
+#endif
+    }
     char wait[12];
     snprintf(wait, sizeof(wait), "%d", lab->reorder_ms);
     if (SDL_setenv("HOTARU_LAB_FEEDBACK", lab->feedback ? "1" : "0", 1) ||
@@ -881,7 +1085,6 @@ bool session_start(const config_host_t *host, const stream_settings_t *stream) {
         log_event(LOG_ERR, "NET", "Could not apply Lab settings. Restart Hotaru and try again.");
         return false;
     }
-    lab_reset(lab->recovery);
     log_msg("HL route psn=%d policy=%d reorder_ms=%d feedback=%d audio_fec=%d recovery=%d",
             !!(host->via_psn && !host->addr[0]), lab->route, lab->reorder_ms, (int)lab->feedback, (int)lab->audio_fec,
             (int)lab->recovery);
@@ -900,9 +1103,16 @@ void session_stop(void) {
     if (g_lock) SDL_UnlockMutex(g_lock);
     if (!g_session_active) return;
     log_msg("HL connection stop=1");
-    chiaki_session_stop(&g_session);
-    chiaki_session_join(&g_session);
-    chiaki_session_fini(&g_session);
+#ifdef HOTARU_HAVE_CORE
+    if (g_using_core) g_core->stop();
+    else
+#endif
+    {
+        chiaki_session_stop(&g_session);
+        chiaki_session_join(&g_session);
+        chiaki_session_fini(&g_session);
+    }
+    g_using_core = false;
     media_end();
     if (g_lock) SDL_LockMutex(g_lock);
     g_sess_head = g_sess_tail; /* discard events queued during join before restart or fallback */
@@ -915,7 +1125,7 @@ void session_stop(void) {
 
 /* the kernel's drop counter for the stream socket (the last column of /proc/net/udp[6]): packets
  * that arrived while its receive buffer was full. -1 where there is no such file (macOS) */
-static long stream_socket_drops(void) {
+static long legacy_socket_drops(void) {
     struct sockaddr_storage a;
     socklen_t len = sizeof(a);
     if (getsockname(g_session.stream_connection.takion.sock, (struct sockaddr *)&a, &len) != 0) return -1;
@@ -937,20 +1147,45 @@ static long stream_socket_drops(void) {
     return drops;
 }
 
+static int64_t stream_socket_drops(session_socket_t stream) {
+    if (g_using_core) return -1;
+    if (!config_get()->lab.udp_exact) return legacy_socket_drops();
+    if (!stream.inode) return -1;
+    FILE *f = fopen(stream.ipv6 ? "/proc/net/udp6" : "/proc/net/udp", "r");
+    if (!f) return -1;
+    int64_t drops = session_socket_drops(stream, f);
+    fclose(f);
+    return drops;
+}
+
 /* main thread: one line every STATS_MS while streaming */
 static void stats_tick(void) {
-    static long sock_drops_prev = -1; /* the socket's drop counter at the previous line */
+    static int64_t sock_drops_prev = -1; /* the socket's drop counter at the previous line */
     if (!g_session_active || !g_lock) return;
     uint32_t now = SDL_GetTicks();
+#ifdef HOTARU_HAVE_CORE
+    if (g_using_core) {
+        uint32_t target;
+        int status = g_core->read_target(&target);
+        if (status) {
+            char line[112];
+            snprintf(line, sizeof(line), "HL quality mask=%d target=%u core=1", status > 0, target);
+            lab_record(line, now);
+            log_msg("HL quality mask=%d target=%u core=1", status > 0, target);
+        }
+    }
+#endif
     SDL_LockMutex(g_lock);
+    session_socket_t stream = g_stats.socket_id;
     if (!g_stats.connected || !g_stats.since_ms) {
         bool start = g_stats.connected;
         if (start) g_stats.since_ms = now ? now : 1;
         SDL_UnlockMutex(g_lock);
-        if (start) sock_drops_prev = stream_socket_drops();
+        if (start) sock_drops_prev = stream_socket_drops(stream);
         return;
     }
     /* the live rate session_stats() hands the menu: a LIVE_MS window over the totals, smoothed */
+    bool updated = false;
     if (!g_stats.live_ms) {
         g_stats.live_ms = now ? now : 1;
         g_stats.live_bytes = g_stats.total_bytes;
@@ -968,13 +1203,16 @@ static void stats_tick(void) {
             g_stats.live_valid = true;
         }
         g_stats.live_ms = now;
+        updated = true;
         g_stats.live_bytes = g_stats.total_bytes;
         g_stats.live_frames = g_stats.total_frames;
     }
 
+    unsigned paced = g_stats.pace_restarts;
     uint32_t dt = now - g_stats.since_ms;
     if (dt < STATS_MS) {
         SDL_UnlockMutex(g_lock);
+        if (updated) lab_playback(g_using_core, SDL_AtomicGet(&g_av_delay_ms), paced);
         return;
     }
     unsigned frames = g_stats.frames, lost = g_stats.frames_lost, rec = g_stats.recovered;
@@ -998,12 +1236,20 @@ static void stats_tick(void) {
     /* Read the clock after the snapshot so a newly received frame cannot underflow the age. */
     log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u", (int)seen_video,
             seen_video ? (unsigned)(SDL_GetTicks() - last) : 0U, vrej, arej, report_id);
-    long drops = stream_socket_drops();
-    char sock[64] = "socket drops n/a";
-    if (drops >= 0 && sock_drops_prev >= 0)
-        snprintf(sock, sizeof(sock), "socket drops %ld (total %ld)", drops - sock_drops_prev, drops);
-    else if (drops >= 0) snprintf(sock, sizeof(sock), "socket drops total %ld", drops);
+    int64_t drops = stream_socket_drops(stream);
+    int64_t delta = session_socket_drop_delta(sock_drops_prev, drops);
+    char sock[80] = "socket drops n/a";
+    if (delta >= 0) snprintf(sock, sizeof(sock), "socket drops %u (total %u)", (unsigned)delta, (unsigned)drops);
+    else if (drops >= 0) snprintf(sock, sizeof(sock), "socket drops total %u", (unsigned)drops);
     sock_drops_prev = drops;
+    lab_playback(g_using_core, SDL_AtomicGet(&g_av_delay_ms), restarts);
+    lab_udp(delta);
+    if (g_using_core) {
+        char line[128];
+        snprintf(line, sizeof(line), "HL frames missing=%u recovered=%u core=1", lost, rec);
+        lab_record(line, now);
+        log_msg("HL frames missing=%u recovered=%u core=1", lost, rec);
+    }
     feeder_stats_t vs, as;
     feeder_stats(g_video_feed, &vs, true);
     feeder_stats(g_audio_feed, &as, true);
@@ -1016,7 +1262,10 @@ static void stats_tick(void) {
             gap, push, vbuf, abuf, vs.depth_max, feeder_slots(g_video_feed), as.depth_max, feeder_slots(g_audio_feed),
             vs.dropped, as.dropped, report_id);
     int smooth = config_get()->stream.smooth_ms;
-    if (smooth > 0)
+    if (config_get()->lab.adaptive)
+        log_msg("stats: smoothing Auto, adding %d ms now, %u late frame(s) so far", SDL_AtomicGet(&g_av_delay_ms),
+                restarts);
+    else if (smooth > 0)
         log_msg("stats: smoothing up to %d ms, adding %d ms now, %u restart(s) so far (a stall longer than the delay)",
                 smooth, SDL_AtomicGet(&g_av_delay_ms), restarts);
 }
@@ -1044,8 +1293,9 @@ static void lab_poll_recovery(void) {
 
 bool session_poll(session_event_t *out) {
     lock_init();
+    if (g_session_active) sync_playback();
     stats_tick();
-    lab_poll_recovery();
+    if (!g_using_core) lab_poll_recovery();
     bool got = false;
     if (g_lock) SDL_LockMutex(g_lock);
     if (g_sess_head != g_sess_tail) {
@@ -1091,6 +1341,12 @@ void session_set_pad(const session_pad_t *pad) {
     if (!pad) return;
     g_last_pad = *pad;
     if (!g_session_active) return;
+#ifdef HOTARU_HAVE_CORE
+    if (g_using_core) {
+        g_core->pad(pad);
+        return;
+    }
+#endif
     ChiakiControllerState st;
     chiaki_controller_state_set_idle(&st);
     st.buttons = chiaki_buttons(pad->buttons);
@@ -1144,6 +1400,12 @@ bool session_stats(session_stats_t *out) {
 
 void session_set_login_pin(const char *pin) {
     if (!g_session_active || !pin) return;
+#ifdef HOTARU_HAVE_CORE
+    if (g_using_core) {
+        g_core->pin(pin);
+        return;
+    }
+#endif
     chiaki_session_set_login_pin(&g_session, (const uint8_t *)pin, strlen(pin));
 }
 
@@ -1170,6 +1432,9 @@ bool session_wakeup(const config_host_t *host) {
 
 bool session_sleep(void) {
     if (!g_session_active) return false;
+#ifdef HOTARU_HAVE_CORE
+    if (g_using_core) return g_core->sleep();
+#endif
     ChiakiErrorCode err = chiaki_session_goto_bed(&g_session);
     if (err != CHIAKI_ERR_SUCCESS) {
         log_msg("session: rest request to %s failed: %s", g_host.nickname, chiaki_error_string(err));

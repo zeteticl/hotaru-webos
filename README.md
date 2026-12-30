@@ -7,17 +7,25 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X
+# Hotaru Lab X2 · 0.5.2
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
 > It uses the **same app ID** as Hotaru. Installing it replaces the current copy and may require pairing again.
-> Read the [Lab settings, test procedure and log guide](docs/lab-x.md) before testing.
-> The badges, releases and original screenshots on this page refer to upstream Hotaru.
+> Read the [Lab X2 guide](docs/lab-x2.md) before testing. Keep your existing console entry when switching engines.
+> The badges, releases and original screenshots refer to upstream Hotaru. The Lab X2 preview below is a simulated TV screen.
 
 PlayStation Remote Play for LG webOS TVs. A native app built on [chiaki-ng](https://github.com/streetpea/chiaki-ng)'s
 libchiaki that streams a PS5 or PS4 to the TV with hardware decoding, played with a DualShock 4 and driven by the
 TV remote or the controller.
+
+### One Lab screen for both engines
+
+Open **Settings > Lab**. The arrows move between the two columns. **OK** or **Cross** changes
+the selected value. Switch between Lab X and Core #54 for your next connection, adjust smoothing
+and choose the size and opacity of Stream Health. Core uses a local PIN pairing. Select Lab X for PSN.
+
+![Lab X2 settings showing the engine, playback, Stream Health and saved Lab X network options](screenshots/lab-x2.png)
 
 > [!NOTE]
 > This is an early beta, built and tested on one TV (an LG 50UP75003LF on webOS 6). Things may break and other
@@ -79,8 +87,7 @@ The name is Japanese: hotaru (蛍) is a firefly, a small light glowing in anothe
   sticks, D-pad and analog triggers the same way (Select + Start for the menu); it has no touchpad and, on a TV
   whose kernel leaves hid-sony's force feedback out, no rumble. A DualSense on webOS 11 also sends its touches and
   its motion sensors (gyro aiming and motion controls)
-- **Lab and Lab tools** control the connection route, packet handling, recovery, performance overlay and local
-  stream measurements. Extra diagnostics adds event categories and frame timing when logging is enabled.
+- **Lab** groups engine selection, playback, connection, recovery, Stream Health and local stream measurements. Extra diagnostics adds event categories and frame timing when logging is enabled.
 
 ## Supported Hardware
 
@@ -109,7 +116,7 @@ What is proven on the TV and what only in the tests is tracked in [docs/STATUS.m
 
 ### Quick Start for the upstream release
 
-For Lab X, [build from this branch](#building-from-source) and start at step 2. The app is named **Hotaru Lab X**.
+For Lab X2, [build from this branch](#building-from-source) and start at step 2. Select **Hotaru Lab X2** on the TV.
 
 1. Download `com.renjfk.hotaru_<version>_arm.ipk` from the
    [latest release](https://github.com/renjfk/hotaru-webos/releases/latest)
@@ -124,17 +131,24 @@ troubleshooting.
 
 ### Building from Source
 
-Run these steps on a host supported by `scripts/webos-sdk.sh`. Rebuild libchiaki when changing branches.
+For the dual-engine IPK use Linux with the webOS SDK and Zig 0.17.1. Replace /path/to/ziglang with the
+directory containing the Zig executable. The SDK installer supports Linux ARM64. On Linux x86-64
+skip the installer and set `TOOLCHAIN_DIR` and `ARES_BIN` to your matching SDK and packager directories.
+See [Lab X2 build notes](docs/lab-x2.md#build-on-linux).
+Rebuild libchiaki when changing branches.
 The build applies the Lab patch to a separate copy under `out/` and keeps the pinned submodule unchanged.
 
 ```bash
-git clone --branch lab-x --recurse-submodules=chiaki-ng https://github.com/zeteticl/hotaru-webos.git && cd hotaru-webos
+git clone --branch lab-x2 --recurse-submodules=chiaki-ng https://github.com/zeteticl/hotaru-webos.git && cd hotaru-webos
 scripts/webos-sdk.sh                 # webosbrew's toolchain and ares-cli-rs into ~/webos-sdk
 scripts/chiaki-lib-build-webos.sh    # libchiaki and its static dependencies (once)
-./build.sh                           # dist/com.renjfk.hotaru_<version>_arm.ipk
+git clone https://github.com/chiaki-ng/chiaki-ng-core.git out/chiaki-ng-core
+CHIAKI_CORE_SOURCE="$PWD/out/chiaki-ng-core" ZIG_DIR=/path/to/ziglang bash scripts/chiaki-core-build-webos.sh
+HOTARU_CORE_STAGING="$PWD/out/chiaki-core-webos/staging" ./build.sh
 ```
 
-Without the libchiaki step the app builds with a simulated session backend, which is handy for UI work.
+The dual-engine build requires both staged libraries. Building without Core staging leaves Core unavailable.
+Without the libchiaki step the app builds with a simulated session backend for UI work.
 
 ## Contributing
 

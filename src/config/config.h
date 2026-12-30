@@ -53,7 +53,7 @@ typedef struct {
     int bitrate_kbps;
     bool hdr;
     bool custom;   /* the Stream panel's Custom mode: show the fine rows, the values are not a preset */
-    int smooth_ms; /* playout buffer that hides Wi-Fi stalls: 0 (off) .. 300; applies live */
+    int smooth_ms; /* last manual playout limit, 0 (off) .. 300 ms. Lab Auto temporarily overrides it. */
 } stream_settings_t;
 
 typedef struct {
@@ -76,6 +76,10 @@ typedef struct {
     int reorder_ms; /* zero selects adaptive packet reordering */
     bool feedback, audio_fec, recovery;
     bool overlay, logging;
+    bool core;                 /* select Core #54 on LAN, preserving the Lab X connection policy */
+    bool improved, adaptive;   /* frame pacing and automatic playout delay for both engines */
+    bool udp_exact;            /* Lab X per-socket drop statistics when readable */
+    bool compact, transparent; /* Stream Health presentation */
 } lab_settings_t;
 
 typedef struct {

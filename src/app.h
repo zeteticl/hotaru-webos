@@ -30,7 +30,7 @@
  * console is stored in config (and saved), selected, and the list changes
  * (APP_CHANGED_HOSTS).
  *
- * Hotaru Lab X does not start the upstream release check.
+ * Hotaru Lab X2 does not start the upstream release check.
  */
 #ifndef HOTARU_APP_H
 #define HOTARU_APP_H

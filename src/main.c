@@ -21,6 +21,10 @@
 
 #include "app.h"
 #include "config/config.h"
+#ifdef HOTARU_HAVE_CORE
+#include "config/upgrade.h"
+#include "chiaki/core_loader.h"
+#endif
 #include "input/input.h"
 #include "log.h"
 #include "platform/display.h"
@@ -172,9 +176,9 @@ static void poll_sdl(void) {
 int main(int argc, char **argv) {
     log_init(LOG_PATH);
 #ifdef HOTARU_HAVE_LIBCHIAKI
-    log_msg("HL build variant=2 fix=%d", chiaki_lab_mode());
+    log_msg("HL build variant=3 fix=%d", chiaki_lab_mode());
 #endif
-    log_msg("Hotaru Lab X %s starting (LVGL %d.%d.%d)", HOTARU_VERSION, LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
+    log_msg("Hotaru Lab X2 %s starting (LVGL %d.%d.%d)", HOTARU_VERSION, LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
             LVGL_VERSION_PATCH);
 
 #ifndef HOTARU_SIM
@@ -189,7 +193,26 @@ int main(int argc, char **argv) {
         return 1;
     }
     theme_init(display_get());
+#ifdef HOTARU_HAVE_CORE
+    int backup = upgrade_snapshot(config_path());
+    bool loaded = config_load();
+    bool eligible = false;
+    for (int i = 0; i < config_host_count(); ++i) {
+        const config_host_t *h = config_host(i);
+        if (h && h->is_ps5 && session_core_eligible(h)) eligible = true;
+    }
+    /* Load only the bundled module, without starting a network session or signing in. */
+    bool available = session_core_local() != NULL;
+    log_msg("HL connection x2=1 module=%d loaded=%d snapshot=%d lan_ready=%d selected_core=%d", (int)available,
+            (int)loaded, backup, (int)eligible, (int)config_get()->lab.core);
+    if (backup < 0 || (backup > 0 && !loaded)) {
+        log_msg("HL connection x2_config_guard=1");
+        log_close();
+        return 1;
+    }
+#else
     config_load();
+#endif
     if (probe_requested(argc, argv)) app_probe_force();
     app_init(ui_app_changed);
     ui_create();

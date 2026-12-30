@@ -14,6 +14,8 @@
 #ifndef HOTARU_PACER_H
 #define HOTARU_PACER_H
 
+#include <stdbool.h>
+
 #define PACER_MARGIN_MS 15.0    /* lead kept in hand: stalls vary (109-142 ms seen on the TV) */
 #define PACER_WINDOW_MS 10000.0 /* how long a stall pattern is watched before the delay shrinks */
 #define PACER_MAX_SPEED 0.02    /* the cadence may run this much fast or slow */
@@ -24,12 +26,23 @@ typedef struct {
     double win_min;    /* smallest lead in the current window */
     double win_ms;     /* window length so far, in frame intervals */
     double delay_ms;   /* the delay the pacer currently adds (smoothed lead) */
-    unsigned restarts; /* frames that arrived after their slot */
+    unsigned restarts; /* late deadlines since reset, excluding small misses when improved is on */
+    bool improved;     /* tolerate a miss shorter than one interval */
+
+    /* Auto tracks arrival offsets from a source clock independent of the playout rate. */
+    double target_ms; /* zero in manual mode */
+    double source_ms, low_ms, high_ms;
+    double last_ms, batch_ms;
 } pacer_t;
 
 void pacer_reset(pacer_t *p);
 /* the time the frame that arrived at arrival_ms should be shown; interval_ms is the frame
  * period, max_ms the most delay to add (> 0) */
 double pacer_schedule(pacer_t *p, double arrival_ms, double interval_ms, double max_ms);
+
+/* #49 tolerates sub-frame misses. #52 learns a delay starting at 150 ms, capped at 200 ms,
+ * and ignores max_ms (including zero). The switches can change on any frame. */
+double pacer_schedule_x2(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved,
+                         bool adaptive);
 
 #endif

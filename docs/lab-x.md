@@ -40,12 +40,12 @@ once. With varying numbers of source units per packet, the remaining missing uni
    three decoder rejections or a stall after video submission has started.
 3. Start with **Corrected loss reports** on. To compare the legacy estimator, change only that switch and
    reconnect. Lab options apply to the next connection. Switch corrected reports back on after the comparison.
-4. **Settings > Lab tools > Performance overlay** takes effect immediately. With **Resume** selected in the
+4. **Settings > Lab > Stream Health** takes effect immediately. With **Resume** selected in the
    stream menu, R1 shows it and L1 hides it. Without a controller, use Down and Up. **Set** is the requested
    bitrate. **Video RX** measures incoming video payload over time, which varies with scene content.
    A missing sensor reads `--`. Zone 0 may represent a sensor other than the CPU.
-5. **Restore Lab defaults** resets the two choices to Auto, hides the overlay and enables the other Lab
-   switches. It keeps accounts, pairings and Stream settings.
+5. **Restore Lab defaults** selects Lab X, resets both columns, enables logging and turns off Stream Health
+   and Auto smoothing. It keeps accounts, pairings and manual stream settings.
 
 ## Read the results
 

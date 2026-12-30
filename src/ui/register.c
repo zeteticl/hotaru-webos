@@ -296,7 +296,7 @@ static lv_obj_t *illus_psn(lv_obj_t *aside) {
 static void build_method(void) {
     lv_obj_t *m = col(REG_METHOD);
     title(m, "Add a console");
-    text(m, "Use a PIN for local play or sign in for PSN. Settings > Lab controls which connection to try.");
+    text(m, "Pair with a PIN for LAN. For PSN, choose Lab X in Settings > Lab and sign in.");
     space(m, 6);
     R.opt[BY_PIN] = option(m, ICON_LAN, "LOCAL NETWORK", "With the console's PIN",
                            "Pair on this network so the TV can wake the console from rest mode.");

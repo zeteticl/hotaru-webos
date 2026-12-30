@@ -17,7 +17,14 @@
 /* where the source of what runs is (AGPL-3.0 section 6), and its releases */
 #define HOME_SOURCE_URL "github.com/renjfk/hotaru-webos"
 
-enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET_LAB, SET_LAB_TOOLS, SET__N };
+enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET_LAB, SET__N };
+
+/* home_lab.c: the two-column Lab grid shares Home's focus and key sink. */
+void home_settings_lab_changed(void); /* update the related Stream and Home controls */
+void home_lab_build(lv_obj_t *panel);
+void home_lab_refresh(void);
+void home_lab_focus(int row);
+bool home_lab_key(int *row, uint32_t key);
 
 /* home_settings.c: the panels under the Settings row, one per tile */
 void home_settings_build(lv_obj_t *parent);

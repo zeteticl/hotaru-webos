@@ -63,7 +63,7 @@ void splash_show(void) {
     lv_obj_set_style_pad_row(g_root, SP_2XL, 0);
 
     ui_logo(g_root, MARK);
-    ui_text(g_root, TXT_DISPLAY, "Hotaru Lab X");
+    ui_text(g_root, TXT_DISPLAY, "Hotaru Lab X2");
     lv_obj_t *sub = ui_text(g_root, TXT_CAPTION, "PlayStation Remote Play");
     lv_obj_set_style_text_color(sub, C(COL_MUTED), 0);
 

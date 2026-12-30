@@ -28,7 +28,13 @@
              .audio_fec = true,                                                                                        \
              .recovery = true,                                                                                         \
              .overlay = false,                                                                                         \
-             .logging = true }
+             .logging = true,                                                                                          \
+             .core = false,                                                                                            \
+             .improved = true,                                                                                         \
+             .adaptive = false,                                                                                        \
+             .udp_exact = true,                                                                                        \
+             .compact = true,                                                                                          \
+             .transparent = true }
 
 static const config_t g_defaults = { DEFAULT_CONFIG };
 static config_t g_config = { DEFAULT_CONFIG };
@@ -134,6 +140,12 @@ static void write_all(FILE *f) {
     put_int(f, "lab.recovery", c->lab.recovery);
     put_int(f, "lab.overlay", c->lab.overlay);
     put_int(f, "lab.logging", c->lab.logging);
+    put_int(f, "lab.core", c->lab.core);
+    put_int(f, "lab.improved", c->lab.improved);
+    put_int(f, "lab.adaptive", c->lab.adaptive);
+    put_int(f, "lab.udp_exact", c->lab.udp_exact);
+    put_int(f, "lab.compact", c->lab.compact);
+    put_int(f, "lab.transparent", c->lab.transparent);
     for (int i = 0; i < g_psn_count; i++) {
         const config_psn_t *p = &g_psn[i];
         char key[48];
@@ -332,6 +344,12 @@ static void apply(const char *k, const char *v, config_host_t *hosts, bool *seen
     else if (!strcmp(k, "lab.recovery")) get_bool(v, &g_config.lab.recovery);
     else if (!strcmp(k, "lab.overlay")) get_bool(v, &g_config.lab.overlay);
     else if (!strcmp(k, "lab.logging")) get_bool(v, &g_config.lab.logging);
+    else if (!strcmp(k, "lab.core")) get_bool(v, &g_config.lab.core);
+    else if (!strcmp(k, "lab.improved")) get_bool(v, &g_config.lab.improved);
+    else if (!strcmp(k, "lab.adaptive")) get_bool(v, &g_config.lab.adaptive);
+    else if (!strcmp(k, "lab.udp_exact")) get_bool(v, &g_config.lab.udp_exact);
+    else if (!strcmp(k, "lab.compact")) get_bool(v, &g_config.lab.compact);
+    else if (!strcmp(k, "lab.transparent")) get_bool(v, &g_config.lab.transparent);
     else if (!strncmp(k, "psn.", 4)) apply_psn(k + 4, v);
 }
 

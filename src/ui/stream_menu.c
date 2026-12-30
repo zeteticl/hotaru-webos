@@ -11,6 +11,7 @@
 #include "art.h"
 #include "controls.h"
 #include "motion.h"
+#include "smooth.h"
 #include "ui.h"
 
 #define SHEET_H   404
@@ -23,8 +24,6 @@
 #define BATT_H    10
 
 enum { C_RESUME, C_QUALITY, C_SMOOTH, C_PAD, C_DISCONNECT, C__N };
-
-static const int g_smooth_ms[] = { 0, 100, 150, 200 };
 
 static struct {
     lv_obj_t *sheet, *art_box, *name, *time, *chips, *chip[4], *cards[C__N], *vals[C__N], *note, *pad_art;
@@ -44,30 +43,24 @@ static int quality_index(void) {
     return (s->height >= 1080) * 2 + (s->fps >= 60);
 }
 
-static int smooth_index(void) {
-    int ms = config_get()->stream.smooth_ms, best = 0;
-    for (int i = 1; i < 4; i++)
-        if (ms >= g_smooth_ms[i]) best = i;
-    return best;
-}
-
 static const char *card_value(int i) {
     static char buf[80];
     const config_t *c = config_get();
     char v[48];
     bool left = false, right = false; /* the directions the value can still step */
     switch (i) {
-        case C_RESUME: return config_get()->lab.overlay ? "Monitor on" : "Monitor off";
+        case C_RESUME: return c->lab.overlay ? "Stream Health on" : "Stream Health off";
         case C_QUALITY:
             snprintf(v, sizeof(v), "%dp" BULLET "%d fps", c->stream.height, c->stream.fps);
             left = quality_index() > 0;
             right = quality_index() < 3;
             break;
         case C_SMOOTH:
-            if (c->stream.smooth_ms) snprintf(v, sizeof(v), "%d ms", c->stream.smooth_ms);
+            if (c->lab.adaptive) snprintf(v, sizeof(v), "Auto");
+            else if (c->stream.smooth_ms) snprintf(v, sizeof(v), "%d ms", c->stream.smooth_ms);
             else snprintf(v, sizeof(v), "Off");
-            left = smooth_index() > 0;
-            right = smooth_index() < 3;
+            left = ui_smooth_index(c) > 0;
+            right = ui_smooth_index(c) < SMOOTH_COUNT - 1;
             break;
         case C_PAD:
             snprintf(v, sizeof(v), "Rumble %s", c->input.rumble ? "on" : "off");
@@ -96,7 +89,9 @@ static void chips_refresh(void) {
                                  : s->hdr || s->codec == CODEC_H265_HDR ? "H.265 HDR"
                                                                         : config_codec_name(s->codec));
     lv_label_set_text_fmt(g.chip[2], "Set %d Mbps", s->bitrate_kbps / 1000);
-    lv_label_set_text(g.chip[3], app_conn_over_psn() ? "Over PSN" : "Local network");
+    lv_label_set_text(g.chip[3], app_conn_over_psn()      ? "Lab X / PSN"
+                                 : config_get()->lab.core ? "Core #54 / LAN"
+                                                          : "Lab X / LAN");
 }
 
 static void values_refresh(void) {
@@ -134,14 +129,14 @@ static void paint(void) {
 }
 
 /* The bottom hints follow the focused card: only cards with a Cross action show it, and only
- * Resume controls the monitor. The remote's Up/Down change values only when no pad is in use;
+ * Resume controls Stream Health. The remote's Up/Down change values only when no pad is in use;
  * otherwise the pad's own D-pad and stick would change them by accident. */
 static void hints_refresh(void) {
     if (!g.hints) return;
     const char *change = input_pad_state() == PAD_ONLINE ? "L1/R1" : "Up/Down";
     lv_obj_clean(g.hints);
     ctl_hint_key(g.hints, LV_SYMBOL_LEFT " " LV_SYMBOL_RIGHT, "Move");
-    ctl_hint_key(g.hints, change, g.focus == C_RESUME ? "Monitor" : "Change");
+    ctl_hint_key(g.hints, change, g.focus == C_RESUME ? "Stream Health" : "Change");
     if (g.focus == C_RESUME) ctl_hint(g.hints, PS_CROSS, "Resume");
     else if (g.focus == C_DISCONNECT) ctl_hint(g.hints, PS_CROSS, "Disconnect");
     ctl_hint(g.hints, PS_CIRCLE, "Back to the game");
@@ -224,13 +219,16 @@ static void adjust(int dir) {
         motion_roll_text(g.note, LV_SYMBOL_REFRESH "   The stream restarts with the new quality when the menu closes",
                          1);
     } else if (g.focus == C_SMOOTH) {
-        int cur = smooth_index(), i = LV_CLAMP(0, cur + dir, 3);
+        int cur = ui_smooth_index(config_get()), i = LV_CLAMP(0, cur + dir, SMOOTH_COUNT - 1);
         if (i == cur) {
             motion_from(g.cards[g.focus], MO_TX, dir * 14, 0, 380, 0, motion_shake);
             return;
         }
-        s->smooth_ms = g_smooth_ms[i];
-        motion_roll_text(g.note, "Smooth playback applies right away", 1);
+        ui_smooth_select(config_get(), i);
+        motion_roll_text(g.note,
+                         config_get()->lab.adaptive ? "Auto adjusts the delay up to 200 ms"
+                                                    : "Smooth playback applies right away",
+                         1);
     } else if (g.focus == C_PAD) {
         bool rumble = dir > 0;
         if (rumble == config_get()->input.rumble) {

@@ -1,0 +1,5 @@
+/* cmake/core/exports.map - expose only the C session adapter to the app. */
+{
+    global: core_x2_abi; core_read_target; core_set_ps4; core_start; core_stop; core_input; core_pin; core_rest;
+    local: *;
+};

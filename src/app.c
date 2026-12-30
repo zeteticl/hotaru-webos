@@ -466,7 +466,7 @@ static void set_conn(conn_state_t s) {
 }
 
 void app_set_route(host_route_t route) {
-    if (config_get()->lab.route != LAB_AUTO) return;
+    if (config_get()->lab.core || config_get()->lab.route != LAB_AUTO) return;
     app_host_t *h = g_selected >= 0 && g_selected < g_host_count ? &g_hosts[g_selected] : NULL;
     if (!h || h->route == route || (route == ROUTE_LAN && !h->lan) || (route == ROUTE_PSN && !h->psn)) return;
     h->route = route;
@@ -566,14 +566,15 @@ void app_connect(void) {
         log_event(LOG_WARN, "HOST", "No console yet: pair one with Add a console");
         return;
     }
-    g_conn_policy = config_get()->lab.route;
+    g_conn_policy = config_get()->lab.core ? LAB_LAN_ONLY : config_get()->lab.route;
     host_route_t route = h->route;
     if (g_conn_policy == LAB_LAN_ONLY || (g_conn_policy == LAB_PREFER_LAN && h->lan)) route = ROUTE_LAN;
     if (g_conn_policy == LAB_PSN_ONLY) route = ROUTE_PSN;
     if (!route_entry_for(g_selected, route, &ch)) {
         conn_fail(route == ROUTE_LAN ? "No local pairing" : "No PSN route",
-                  route == ROUTE_LAN ? "Pair with a PIN or change Settings > Lab > Connection"
-                                     : "Link the PSN account or change Settings > Lab > Connection");
+                  config_get()->lab.core ? "Core needs a PIN pairing. For PSN, select Lab X in Settings > Lab."
+                  : route == ROUTE_LAN   ? "Pair with a PIN or change Settings > Lab > Connection"
+                                         : "Link the PSN account or change Settings > Lab > Connection");
         notify(APP_CHANGED_CONN);
         return;
     }
@@ -620,7 +621,9 @@ void app_connect(void) {
     }
     if (!started) {
         log_event(LOG_ERR, "NET", "Could not start the session with %s", h->name);
-        conn_fail("Could not connect", "The session could not start");
+        conn_fail(config_get()->lab.core ? "Core could not start" : "Could not connect",
+                  config_get()->lab.core ? "Check the LAN pairing or select Lab X in Settings > Lab."
+                                         : "The session could not start");
         notify(APP_CHANGED_CONN);
         return;
     }
@@ -642,7 +645,9 @@ static void wake_tick(void) {
             return;
         }
         if (g_conn_policy == LAB_PREFER_LAN && fall_back_to_psn("did not start after waking")) return;
-        conn_fail("Could not connect", "The session could not start");
+        conn_fail(config_get()->lab.core ? "Core could not start" : "Could not connect",
+                  config_get()->lab.core ? "Check the LAN pairing or select Lab X in Settings > Lab."
+                                         : "The session could not start");
         set_conn(CONN_IDLE);
     } else if ((Sint32)(now - g_wake.until) >= 0) {
         g_wake.on = false;

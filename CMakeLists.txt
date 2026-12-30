@@ -44,6 +44,35 @@ if(CHIAKI_LIB_STAGING)
     target_link_libraries(hotaru PRIVATE ${CHIAKI_LINK_ARGS})
 endif()
 
+# Optional C++23 component, built separately from the SDK's C toolchain.
+# Keep libchiaki for pairing, PSN and the user-selectable Lab X engine.
+set(HOTARU_CORE_STAGING "" CACHE PATH "Optional LAN player built from cmake/core")
+if(HOTARU_CORE_STAGING)
+    set(core_module "${HOTARU_CORE_STAGING}/lib/libhotaru-core.so")
+    if(NOT CHIAKI_LIB_STAGING OR NOT EXISTS "${core_module}")
+        message(FATAL_ERROR "Core playback requires both CHIAKI_LIB_STAGING and a staged lib/libhotaru-core.so")
+    endif()
+    target_compile_definitions(hotaru PRIVATE HOTARU_HAVE_CORE=1)
+    target_link_libraries(hotaru PRIVATE ${CMAKE_DL_LIBS})
+    set_property(TARGET hotaru APPEND PROPERTY LINK_DEPENDS "${core_module}")
+    if(CMAKE_CROSSCOMPILING)
+        foreach(notice chiaki-core core-openssl core-curl core-runtime)
+            if(NOT EXISTS "${HOTARU_CORE_STAGING}/licenses/${notice}.txt")
+                message(FATAL_ERROR "Missing Core license: ${notice}.txt")
+            endif()
+        endforeach()
+        add_custom_command(TARGET hotaru PRE_LINK
+            COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}" "-DWEBOS_SYSROOT=${CMAKE_SYSROOT}"
+                "-DLIBRARY=${core_module}" -P "${CMAKE_SOURCE_DIR}/cmake/core/check-webos.cmake"
+            VERBATIM)
+        install(FILES "${core_module}" DESTINATION .)
+        install(DIRECTORY "${HOTARU_CORE_STAGING}/licenses/" DESTINATION licenses/chiaki-core)
+    else()
+        add_custom_command(TARGET hotaru POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${core_module}" "$<TARGET_FILE_DIR:hotaru>/libhotaru-core.so" VERBATIM)
+    endif()
+endif()
+
 if(CMAKE_CROSSCOMPILING)
     # NDL DirectMedia: the TV's hardware video/audio pipeline. Headers + lib ship in the SDK
     # sysroot (usr/include/libndl-media, lib/libNDL_directmedia); media/ndl.c opens the lib at

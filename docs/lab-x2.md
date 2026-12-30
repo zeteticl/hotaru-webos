@@ -1,0 +1,79 @@
+# Hotaru Lab X2 · 0.5.2
+
+Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
+[Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
+
+## Before updating
+
+This IPK updates `com.renjfk.hotaru` in place. End the stream and keep the previous IPK.
+Uninstalling or clearing data can erase the pairing and the local backup. An update can still
+require pairing again. On first launch with a saved configuration, X2 makes and checks a private
+copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
+Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
+
+## One Lab screen
+
+Open **Settings > Lab** and press Down. All 14 controls are visible. Use the arrows to move between rows
+and columns. Press OK on the remote or Cross on the controller to cycle a value or toggle a switch.
+The upper card explains the selected setting. Back returns to the Lab tile.
+
+- The left column selects the engine, playback timing, Stream Health presentation and local logging.
+- The right column keeps the six Lab X network and recovery preferences. With Core selected, edits
+  here are saved for the next Lab X connection.
+- **Restore Lab defaults** asks for confirmation and affects both columns. It selects Lab X,
+  turns logging on and hides Stream Health. Pairings, accounts and manual stream values are preserved.
+
+## A/B test
+
+1. In Settings → Lab, leave Streaming engine on **Lab X**. For a fair comparison use LAN
+   on both runs. Keep resolution, codec, frame rate, bitrate and smoothing unchanged.
+2. Enable **Stream Health** in Settings → Lab. **Compact view** and **Transparent
+   background** start enabled. Both work independently. In the stream menu highlight Resume
+   and press R1 to show or L1 to hide. Without a controller use Down or Up respectively.
+3. Try the same scene with camera movement for at least as long as the usual time to blurring.
+   Record the elapsed time, Video RX, Console target and fps before and after the change.
+4. Disconnect, select **Core #54**, then reconnect to the same saved console. Changes take
+   effect on the next connection. The adapter uses an existing local PIN pairing in memory.
+   Use Lab X for PSN, discovery and registration. Core has no PSN credential migration or
+   silent fallback to Lab X. If the local connection fails, switch back without deleting the console.
+
+Set is the requested rate. Video RX is the smoothed received video payload rate, measured
+from byte differences × 8 / elapsed seconds / 1,000,000. Console target is an estimate from
+the latest console quality report divided by 1,000,000. A missing or 15-second-old report
+shows --. Low RX alone can reflect a static scene. Compare similar motion. System CPU is
+system load and Zone 0 is a sensor reading if available. Neither establishes thermal throttling.
+
+## Independent controls
+
+- Lab → Precise UDP drops [#46](https://github.com/renjfk/hotaru-webos/pull/46)
+  (on) matches the Lab X stream socket. A TV socket drop is only one possible source of loss.
+  Unsupported measurements and Lab X-only statistics on Core show --.
+- Lab → Improved frame pacing [#49](https://github.com/renjfk/hotaru-webos/pull/49)
+  (on) changes frame scheduling when smoothing is enabled.
+- Lab → Adaptive smoothing [#52](https://github.com/renjfk/hotaru-webos/pull/52)
+  (off) starts at 150 ms and can increase to 200 ms. Extra buffering can delay controls.
+  Turn it off to return to the saved manual setting. Both playback options work with either engine.
+- The LAN adapter combines the optional module design from [#53](https://github.com/renjfk/hotaru-webos/pull/53)
+  and Core integration from [#54](https://github.com/renjfk/hotaru-webos/pull/54).
+  X2 adds its own module ABI, read-only console target monitoring, private startup snapshot,
+  saved engine selection and session-specific statistics.
+
+## Build on Linux
+
+Use the webOS SDK and ares-package described in the [README](../README.md).
+Initialize the pinned submodules and obtain the local [Core repository](https://github.com/chiaki-ng/chiaki-ng-core)
+including commit `4e685d3f1cf3fc4cf0e1dcb80d5bafe230bd0d94`.
+The script exports this commit and applies the telemetry patch in the build directory only.
+Use Zig 0.17.1 for the ARM soft-float C++23 adapter.
+
+```sh
+git submodule update --init --recursive
+bash scripts/chiaki-lib-build-webos.sh
+CHIAKI_CORE_SOURCE=/path/to/chiaki-ng-core ZIG_DIR=/path/to/ziglang BUILD_TESTING=ON \
+  bash scripts/chiaki-core-build-webos.sh
+HOTARU_CORE_STAGING="$PWD/out/chiaki-core-webos/staging" bash build.sh
+```
+
+Check that the IPK contains both `hotaru` and `libhotaru-core.so`.
+The ARM bridge test in `out/chiaki-core-webos/hotaru-core-test` uses simulated sessions.
+Run it with an ARM EABI runtime. It does not test a live console, Wi-Fi or hardware decoding.

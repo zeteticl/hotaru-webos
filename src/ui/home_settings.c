@@ -1,9 +1,8 @@
-/* ui/home_settings.c - Home's settings panels: Stream, Controller, PSN account, Log, About.
+/* ui/home_settings.c - Home's settings panels, including the Lab X2 engine and playback controls.
  *
- * Each panel is big rows on the left and a summary card on the right. A row's value changes
- * in place: LEFT/RIGHT step a segmented choice, the bitrate bar or a toggle, Cross cycles or
- * flips it, or runs an action row. Every edit goes straight to config_get() and is saved
- * debounced (app_settings_changed()).
+ * Apart from Lab's two-column grid, each panel is big rows on the left and a summary card on the right. A row's value
+ * changes in place: LEFT/RIGHT step a segmented choice, the bitrate bar or a toggle, Cross cycles or flips it, or runs
+ * an action row. Every edit goes straight to config_get() and is saved debounced (app_settings_changed()).
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -22,6 +21,7 @@
 #include "logo.h"
 #include "motion.h"
 #include "register.h"
+#include "smooth.h"
 
 #define MAX_ROWS   5
 #define SUM_X      (HOME_PROW_W + 40)
@@ -37,7 +37,7 @@
 #define PAD_BATT_Y 326
 
 typedef enum { ROW_SEG, ROW_METER, ROW_TOGGLE, ROW_ACTION, ROW_INFO, ROW_ACCOUNT } row_kind_t;
-typedef enum { ACT_NONE, ACT_ADD_ACCOUNT, ACT_RESET_LAB } row_action_t;
+typedef enum { ACT_NONE, ACT_ADD_ACCOUNT } row_action_t;
 
 typedef struct {
     lv_obj_t *row, *caption;
@@ -49,15 +49,10 @@ typedef struct {
     ctl_toggle_t tgl;
 } prow_t;
 
-static const char *const g_names[SET__N] = {
-    "Stream", "Controller", "PSN account", "Log", "About", "Lab", "Lab tools"
-};
-static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055, 0x27406a, 0x0a645e, 0x493b88 };
-static const char *const g_lab_routes[] = { "Auto", "LAN only", "Prefer LAN", "PSN only" };
-static const char *const g_lab_windows[] = { "Auto", "8 ms", "16 ms", "24 ms", "32 ms" };
-static const int g_smooth_ms[] = { 0, 100, 150, 200 };
+static const char *const g_names[SET__N] = { "Stream", "Controller", "PSN account", "Log", "About", "Lab" };
+static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055, 0x27406a, 0x0c5059 };
 static const char *const g_codec_opts[] = { "H.264", "H.265", "HDR" };
-static const char *const g_smooth_opts[] = { "Off", "100 ms", "150 ms", "200 ms" };
+static const char *const g_smooth_opts[SMOOTH_COUNT] = { "Off", "100 ms", "150 ms", "200 ms", "Auto" };
 
 /* The curated choices, as the official Remote Play clients have: one row picks the picture and
  * the bandwidth together. Balanced is the app's default and the official app's default rate.
@@ -100,13 +95,6 @@ uint32_t home_settings_tint(int panel) { return panel >= 0 && panel < SET__N ? g
 lv_obj_t *home_settings_log(void) { return g.shown == SET_LOG ? g.log : NULL; }
 
 /* ---------- stream settings <-> controls ---------- */
-
-static int smooth_index(int ms) {
-    int best = 0;
-    for (int i = 1; i < (int)(sizeof(g_smooth_ms) / sizeof(g_smooth_ms[0])); i++)
-        if (ms >= g_smooth_ms[i]) best = i;
-    return best;
-}
 
 /* "HDR" is the H.265 HDR profile; the old separate HDR switch meant the same. The TV is an
  * HDR10 set and the PS5 sends HDR10, so it stays a first-class choice; a PS4 streams H.264/SDR
@@ -152,7 +140,7 @@ static void stream_controls_refresh(void) {
     ctl_seg_select(&r[ST_QUALITY].seg, quality_index(s));
     ctl_seg_select(&r[ST_CODEC].seg, app_stream_h264_only() ? 0 : codec_index(s));
     ctl_meter_set(&r[ST_BITRATE].meter, s->bitrate_kbps / 1000);
-    ctl_seg_select(&r[ST_SMOOTH].seg, smooth_index(s->smooth_ms));
+    ctl_seg_select(&r[ST_SMOOTH].seg, ui_smooth_index(config_get()));
     lv_coord_t y = 0;
     for (int i = 0; i < g.nrows[SET_STREAM]; i++) {
         bool fine = i == ST_QUALITY || i == ST_BITRATE;
@@ -188,7 +176,7 @@ static void stream_apply(int row, int v) {
             s->custom = true;
             s->bitrate_kbps = v * 1000;
             break;
-        case ST_SMOOTH: s->smooth_ms = g_smooth_ms[v]; break;
+        case ST_SMOOTH: ui_smooth_select(config_get(), v); break;
         default: return;
     }
     app_settings_changed();
@@ -258,8 +246,8 @@ static void build_stream(void) {
     r->kind = ROW_METER;
     ctl_meter_create(&r->meter, r->row, 300, 2, 50, s->bitrate_kbps / 1000, "%d Mbps");
     lv_obj_align(r->meter.box, LV_ALIGN_RIGHT_MID, -36, 0);
-    row_seg(add_row(SET_STREAM, "Smooth playback", "Hides Wi-Fi stalls, adds this much delay"), g_smooth_opts, 4,
-            smooth_index(s->smooth_ms), 130);
+    row_seg(add_row(SET_STREAM, "Smooth playback", "Auto adjusts the delay up to 200 ms"), g_smooth_opts, SMOOTH_COUNT,
+            ui_smooth_index(config_get()), 116);
     stream_controls_refresh();
 
     lv_obj_t *c = summary(SET_STREAM, "WHAT THE CONSOLE SENDS");
@@ -472,69 +460,21 @@ static void build_log(void) {
     g.nrows[SET_LOG] = 1; /* the console itself: UP/DOWN scroll it */
 }
 
-static void lab_note(int panel, const char *title, const char *body) {
-    lv_obj_t *c = summary(panel, title);
-    lv_obj_t *d = ctl_label(c, FONT_CAPTION, COL_SUBTLE, body);
-    lv_obj_set_width(d, SUM_CW);
-    lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(d, 0, 48);
-}
-
-static void build_lab(void) {
-    lab_settings_t *lab = &config_get()->lab;
-    row_seg(add_row(SET_LAB, "Connection", "How to reach the console"), g_lab_routes, 4, lab->route, 166);
-    row_seg(add_row(SET_LAB, "Packet reordering", "How long to wait for late packets"), g_lab_windows, 5,
-            lab->reorder_ms / 8, 120);
-    row_toggle(add_row(SET_LAB, "Corrected loss reports", "Allow late audio to arrive before reporting loss"),
-               &lab->feedback);
-    row_toggle(add_row(SET_LAB, "Audio recovery", "Try to recover missing sound from the next packet first"),
-               &lab->audio_fec);
-    row_toggle(add_row(SET_LAB, "Extra video recovery", "Request a fresh frame after a stall or 3 decoder rejects"),
-               &lab->recovery);
-    lab_note(SET_LAB, "NEXT CONNECTION",
-             "Auto follows the saved route for each console. If LAN fails, Auto may use PSN.\n\n"
-             "Prefer LAN retries once, then asks before using PSN if available. LAN only and PSN only never switch.\n\n"
-             "Auto adjusts the packet wait. A longer wait can cover Wi-Fi delays but adds lag.\n\n"
-             "Turn off corrected reports to compare with the older loss estimate.");
-
-    row_toggle(add_row(SET_LAB_TOOLS, "Performance overlay", "Show target and received Mbps, frame rate and delays"),
-               &lab->overlay);
-    row_toggle(add_row(SET_LAB_TOOLS, "Log stream metrics", "Save performance readings on this TV in " LOG_PATH),
-               &lab->logging);
-    row_action(add_row(SET_LAB_TOOLS, "Restore Lab defaults", "Keep pairings, accounts and Stream settings"),
-               ACT_RESET_LAB, LV_SYMBOL_REFRESH, false);
-    lab_note(SET_LAB_TOOLS, "DURING PLAY",
-             "On Resume, press R1 to show the overlay or L1 to hide it. With no pad, use Down or Up.\n\n"
-             "Changes apply immediately. Logging off keeps version, route and error entries. Turn on logging to use "
-             "Extra diagnostics.\n\n"
-             "Restore sets both Lab choices to Auto, turns the overlay off and all other Lab switches on.");
-}
-
-static void reset_lab(void *user) {
-    (void)user;
-    config_reset_lab();
-    ctl_seg_select(&g.rows[SET_LAB][0].seg, config_get()->lab.route);
-    ctl_seg_select(&g.rows[SET_LAB][1].seg, config_get()->lab.reorder_ms / 8);
-    for (int p = SET_LAB; p <= SET_LAB_TOOLS; p++)
-        for (int i = 0; i < g.nrows[p]; i++) {
-            prow_t *r = &g.rows[p][i];
-            if (r->kind == ROW_TOGGLE) ctl_toggle_set(&r->tgl, *r->flag);
-        }
-    app_settings_changed();
-    home_values_changed();
-}
-
 static void build_about(void) {
     char ver[64];
     snprintf(ver, sizeof(ver), "LVGL %d.%d.%d, SDL2, libchiaki from chiaki-ng", LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
              LVGL_VERSION_PATCH);
-    prow_t *app = add_row(SET_ABOUT, "Hotaru Lab X " HOTARU_VERSION, "");
+    prow_t *app = add_row(SET_ABOUT, "Hotaru Lab X2 " HOTARU_VERSION, "");
     app->kind = ROW_INFO;
     g.about_ver = app->caption;
+#ifdef HOTARU_HAVE_CORE
+    add_row(SET_ABOUT, "Remote Play", "Lab X for LAN and PSN. Core #54 for PIN-paired LAN play.")->kind = ROW_INFO;
+#else
     add_row(SET_ABOUT, "Remote Play",
             session_available() ? "libchiaki: real sessions and registration"
                                 : "Simulated sessions (libchiaki not linked)")
         ->kind = ROW_INFO;
+#endif
     prow_t *net = add_row(SET_ABOUT, "Network", "");
     net->kind = ROW_INFO;
     g.about_net = net->caption;
@@ -544,7 +484,7 @@ static void build_about(void) {
     lv_obj_t *c = summary(SET_ABOUT, "ABOUT");
     lv_obj_t *logo = ui_logo(c, 140);
     lv_obj_set_pos(logo, 0, 50);
-    lv_obj_t *n = ctl_label(c, FONT_TITLE, COL_TEXT, "Hotaru Lab X");
+    lv_obj_t *n = ctl_label(c, FONT_TITLE, COL_TEXT, "Hotaru Lab X2");
     lv_obj_set_pos(n, 0, 220);
     lv_obj_t *d = ctl_label(c, FONT_CAPTION, COL_MUTED,
                             "Open source (AGPL-3.0), built on chiaki-ng. "
@@ -567,7 +507,7 @@ void home_settings_build(lv_obj_t *parent) {
     build_account();
     build_log();
     build_about();
-    build_lab();
+    home_lab_build(g.panel[SET_LAB]);
     home_settings_refresh();
 }
 
@@ -577,6 +517,7 @@ static void refresh_stream(void) {
     const stream_settings_t *s = &config_get()->stream;
     int kbps = s->bitrate_kbps;
     stream_controls_refresh();
+    if (g.shown == SET_LAB) home_lab_refresh();
     lv_label_set_text_fmt(g.sum_big, "%dp%d", s->height, s->fps);
     bool h264 = app_stream_h264_only();
     lv_label_set_text_fmt(g.sum_txt, "%s" BULLET "%s" BULLET "%d Mbps",
@@ -650,6 +591,11 @@ static void refresh_account(void) {
     account_summary_refresh();
 }
 
+void home_settings_lab_changed(void) {
+    refresh_stream();
+    home_values_changed();
+}
+
 void home_settings_refresh(void) {
     refresh_stream();
     refresh_pad();
@@ -670,12 +616,13 @@ void home_settings_show(int panel, bool anim) {
     if (panel < 0 || panel >= SET__N) return;
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
     if (anim) motion_enter(g.panel[panel], 40, 28);
+    if (panel == SET_LAB) home_lab_refresh();
     if (panel == SET_LOG) lv_obj_scroll_to_y(g.log, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
 /* the first row the focus can take: info rows are only read */
 int home_settings_first_row(int panel) {
-    if (panel == SET_LOG) return 0;
+    if (panel == SET_LOG || panel == SET_LAB) return 0;
     for (int i = 0; panel >= 0 && panel < SET__N && i < g.nrows[panel]; i++)
         if (g.rows[panel][i].kind != ROW_INFO) return i;
     return -1;
@@ -684,6 +631,7 @@ int home_settings_first_row(int panel) {
 bool home_settings_enterable(int panel) { return home_settings_first_row(panel) >= 0; }
 
 void home_settings_focus(int panel, int row) {
+    home_lab_focus(panel == SET_LAB ? row : -1);
     for (int p = 0; p < SET__N; p++) {
         if (p == SET_LOG) {
             bool on = p == panel && row >= 0;
@@ -767,10 +715,6 @@ static void account_menu_choose(void) {
 static void run_action(prow_t *r) {
     switch (r->action) {
         case ACT_ADD_ACCOUNT: ui_register_open_psn_add(); break;
-        case ACT_RESET_LAB:
-            ui_confirm_restore("Restore Lab defaults?",
-                               "Reset Lab and Lab tools only. Pairings, accounts and Stream settings stay.", reset_lab);
-            break;
         case ACT_NONE: break;
     }
 }
@@ -793,11 +737,6 @@ static void edit_row(int panel, int row, uint32_t key) {
             }
             ctl_seg_select(&r->seg, s);
             if (panel == SET_STREAM) stream_apply(row, s);
-            else if (panel == SET_LAB) {
-                if (row == 0) config_get()->lab.route = s;
-                else config_get()->lab.reorder_ms = 8 * s;
-                app_settings_changed();
-            }
             break;
         }
         case ROW_METER: {
@@ -846,6 +785,7 @@ static void edit_row(int panel, int row, uint32_t key) {
 }
 
 bool home_settings_key(int panel, int *row, uint32_t key) {
+    if (panel == SET_LAB) return home_lab_key(row, key);
     if (panel == SET_ACCOUNT && g_acc_menu.card) { /* the account's menu takes every key */
         if (key == LV_KEY_UP) ctl_menu_move(&g_acc_menu, -1);
         else if (key == LV_KEY_DOWN) ctl_menu_move(&g_acc_menu, 1);
@@ -894,8 +834,7 @@ const char *home_settings_caption(int panel) {
         }
         case SET_LOG: return "What just happened";
         case SET_ABOUT: return "Versions, network, diagnostics";
-        case SET_LAB: return "Connection and recovery";
-        case SET_LAB_TOOLS: return "Overlay, logging and reset";
+        case SET_LAB: return config_get()->lab.core ? "Core #54" BULLET "LAN only" : "Lab X" BULLET "LAN or PSN";
     }
     return "";
 }

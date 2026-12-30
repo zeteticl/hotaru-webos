@@ -592,11 +592,17 @@ static void test_persistence(void) {
     snprintf(acc_cfg.access_token, sizeof(acc_cfg.access_token), "access=token");
     snprintf(acc_cfg.refresh_token, sizeof(acc_cfg.refresh_token), "refresh-token");
     config_psn_add(&acc_cfg);
+    c->lab.core = c->lab.adaptive = true;
+    c->lab.improved = c->lab.udp_exact = c->lab.compact = c->lab.transparent = false;
     expect(config_save(), "config_save() writes the file");
 
     c->stream.bitrate_kbps = 5000; /* change memory: what comes back must be the file */
     config_host_remove(0);
     bool loaded = config_load();
+    expect(loaded && c->lab.core && c->lab.adaptive && !c->lab.improved && !c->lab.udp_exact && !c->lab.compact &&
+               !c->lab.transparent,
+           "X2 preferences persist beside the original pairing");
+    config_reset_lab();
     const config_host_t *r = config_host(0);
     const config_psn_t *p = config_psn_at(0);
     expect(loaded && c->stream.codec == CODEC_H264 && c->stream.height == 720 && c->stream.bitrate_kbps == 23000 &&
@@ -1489,28 +1495,92 @@ int main(int argc, char **argv) {
         pump(650);
         home_check("lab-settings");
         expect(home_index() == 5 && home_item() == 0 && lab->route == LAB_AUTO && lab->feedback && lab->audio_fec &&
-                   lab->recovery && !lab->reorder_ms,
-               "Lab opens on Auto with corrections enabled");
+                   lab->recovery && !lab->reorder_ms && !lab->overlay && lab->logging,
+               "One Lab tile opens on the engine with the saved defaults");
+        expect(!lab->core && lab->improved && !lab->adaptive && lab->udp_exact && lab->compact && lab->transparent,
+               "Existing users keep Lab X with compact, transparent Health when enabled");
+        expect(find_visible_text(lv_scr_act(), "Streaming engine") && find_visible_text(lv_scr_act(), "Connection") &&
+                   find_visible_text(lv_scr_act(), "Stream Health") &&
+                   find_visible_text(lv_scr_act(), "Restore Lab defaults"),
+               "Both columns are visible without scrolling");
+        key(SDLK_LEFT);
+        expect(home_item() == 0 && !lab->core, "Left edge does not edit the engine");
+        pad_btn(0x131);
+        /* Exercise every edge and help panel without changing any preference. */
+        lab_settings_t unchanged = *lab;
+        bool reachable = true;
+        for (int i = 0; i < 7; ++i) {
+            if (i) key(SDLK_DOWN);
+            overflow_check(lv_scr_act());
+            reachable = reachable && home_item() == i;
+            key(SDLK_RIGHT);
+            overflow_check(lv_scr_act());
+            reachable = reachable && home_item() == i + 7;
+            key(SDLK_LEFT);
+        }
+        expect(reachable && !memcmp(&unchanged, lab, sizeof(unchanged)),
+               "All 14 Lab controls are reachable without edits");
+        for (int i = 0; i < 6; ++i) key(SDLK_UP);
+        home_check("lab-engine");
+        expect(lab->core && find_visible_text(lv_scr_act(), "Saved for Lab X"), "Core explains when LAN options apply");
         key(SDLK_RIGHT);
+        key(SDLK_RIGHT);
+        expect(home_item() == 7 && lab->route == LAB_AUTO, "Arrows move to Connection without changing it");
+        key(SDLK_UP);
+        expect(home_zone() == HOME_ROW, "Up leaves the second column at the top");
+        key(SDLK_RIGHT);
+        expect(home_index() == 5, "Lab is the last settings tile");
+        home_check("lab-overview");
+        key(SDLK_DOWN);
+        key(SDLK_DOWN);
+        key(SDLK_DOWN);
+        key(SDLK_RETURN);
+        key(SDLK_DOWN);
+        key(SDLK_RETURN);
+        home_check("lab-grid");
+        key(SDLK_RETURN);
+        key(SDLK_UP);
+        key(SDLK_RETURN);
+        pad_btn(0x132);
+        expect(!lab->adaptive && !lab->overlay && lab->core, "Remote OK changes and restores only the selected switch");
         key(SDLK_DOWN);
         key(SDLK_RIGHT);
-        for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < 5; ++i) key(SDLK_RETURN);
+        expect(lab->route == LAB_LAN_ONLY && lab->core, "OK cycles all four routes and retains the selected engine");
+        key(SDLK_DOWN);
+        for (int i = 0; i < 6; ++i) pad_btn(0x131);
+        home_check("lab-network");
+        expect(lab->reorder_ms == 8 && lab->route == LAB_LAN_ONLY, "Cross cycles reordering from Auto through 32 ms");
+        for (int i = 0; i < 4; ++i) {
             key(SDLK_DOWN);
             pad_btn(0x131);
+            overflow_check(lv_scr_act());
         }
-        expect(lab->route == LAB_LAN_ONLY && lab->reorder_ms == 8 && !lab->feedback && !lab->audio_fec &&
-                   !lab->recovery,
-               "Lab controls are independent");
-        pad_btn(0x132);
+        expect(!lab->feedback && !lab->audio_fec && !lab->recovery && !lab->udp_exact && lab->core,
+               "Lab X switches are independent and editable with Core selected");
+        key(SDLK_LEFT);
+        expect(home_item() == 5, "Left keeps the same grid row");
+        pad_btn(0x131);
+        key(SDLK_UP);
+        pad_btn(0x131);
+        expect(!lab->compact && !lab->transparent && !lab->overlay, "Presentation toggles do not enable Stream Health");
+        key(SDLK_UP);
+        pad_btn(0x131);
+        home_check("lab-health");
+        key(SDLK_UP);
+        pad_btn(0x131);
+        home_check("lab-playback");
+        key(SDLK_UP);
+        pad_btn(0x131);
+        expect(!lab->improved && lab->adaptive && config_get()->stream.smooth_ms == saved.smooth_ms,
+               "Auto leaves manual timing intact with improved pacing disabled");
+        for (int i = 0; i < 5; i++) key(SDLK_DOWN);
+        pad_btn(0x131);
+        home_check("lab-logging");
         key(SDLK_RIGHT);
         key(SDLK_DOWN);
-        pump(650);
-        home_check("lab-tools");
-        expect(home_index() == 6 && !lab->overlay && lab->logging, "Lab tools defaults");
-        pad_btn(0x131);
-        key(SDLK_DOWN);
-        pad_btn(0x131);
-        key(SDLK_DOWN);
+        expect(home_item() == 13 && lab->overlay && !lab->logging, "Last row stops before opening the restore prompt");
+        home_check("lab-defaults");
         pad_btn(0x131);
         pump(550);
         shot("lab-restore");
@@ -1522,12 +1592,17 @@ int main(int argc, char **argv) {
         key(SDLK_RIGHT);
         pad_btn(0x131);
         pump(550);
+        expect(!lab->core && !lab->adaptive && lab->improved && lab->udp_exact && lab->compact && lab->transparent,
+               "Restore resets engine, monitoring and playback extensions");
         expect(!lab->overlay && lab->logging && lab->feedback && lab->audio_fec && lab->recovery &&
                    lab->route == LAB_AUTO && !lab->reorder_ms && !memcmp(&saved, &config_get()->stream, sizeof(saved)),
                "Confirm restores only Lab settings");
+        expect(find_visible_text(lv_scr_act(), "Lab X only") != NULL, "Restore refreshes the Lab X status");
         pad_btn(0x132);
         key(SDLK_LEFT);
         key(SDLK_LEFT);
+        expect(home_index() == 3 && !find_visible_text(lv_scr_act(), "Streaming engine"),
+               "Back leaves Lab and removes its help card");
     }
     pad_btn(0x134);
     pump(400);
@@ -2979,7 +3054,7 @@ int main(int argc, char **argv) {
                fb_alpha((lv_coord_t)(resume->coords.x1 + 16),
                         (lv_coord_t)((resume->coords.y1 + resume->coords.y2) / 2)) == LV_OPA_COVER,
            "the video shows above the menu and through its sheet, not through the focused card");
-    expect(stream_menu_hint_has("Resume") && stream_menu_hint_has("Monitor"),
+    expect(stream_menu_hint_has("Resume") && stream_menu_hint_has("Stream Health"),
            "Resume shows both the overlay shortcut and Cross action");
     fails0 = g_fail;
     overflow_check(lv_scr_act());
@@ -2987,6 +3062,9 @@ int main(int argc, char **argv) {
     stream_menu_adjust(1);
     expect(config_get()->lab.overlay, "R1 on Resume enables overlay");
     lab_reset(true);
+    lab_playback(false, 132, 2);
+    lab_udp(7);
+    config_get()->lab.compact = false;
     lab_record("HL profile kbps=15000 codec=1", g_now);
     lab_record("HL display profile=0 width=1920 height=1080", g_now);
     for (int j = 0; j < 65; j++) {
@@ -2994,6 +3072,8 @@ int main(int argc, char **argv) {
         snprintf(sample, sizeof(sample), "HL reorder ms=2010 jitter_us=%d timeouts=%d budget_ms=16",
                  800 + j * 19 % 450 + (j == 48 ? 5500 : 0), j == 48 ? 3 : 0);
         lab_record(sample, g_now);
+        lab_record("HL quality mask=1 target=14563000", g_now);
+        lab_record("HL cc windows=5 a_lost=123 b_lost=6", g_now);
         lab_video(true, j % 7 == 0 ? 4 : 2, g_now);
         ui_perf_tick(true);
         g_now += 1000;
@@ -3007,6 +3087,44 @@ int main(int argc, char **argv) {
            "Lab live sample parsing and trend wrap");
     pump(500);
     shot_ex("lab-monitor", true);
+    expect(snap.has_target && snap.target_bitrate == 14563000 && snap.has_cc && snap.loss_delta == 117 &&
+               snap.udp_delta == 7 && snap.restarts == 2 && snap.delay_ms == 132 && !snap.core,
+           "Health differentiates counters and bitrate");
+    overflow_check(lv_layer_top());
+    config_get()->lab.compact = true;
+    ui_perf_tick(true);
+    pump(100);
+    shot_ex("lab-mini", true);
+    overflow_check(lv_layer_top());
+    int translucent = fb_alpha(45, 85);
+    config_get()->lab.transparent = false;
+    ui_perf_tick(true);
+    pump(100);
+    expect(translucent > 0 && translucent < 255 && fb_alpha(45, 85) == 255, "Independent background opacity");
+    shot_ex("lab-opaque", true);
+    config_get()->lab.core = true;
+    stream_menu_refresh();
+    lab_reset(false);
+    lab_playback(true, 120, 0);
+    lab_record("HL profile kbps=15000 width=1920 height=1080 codec=1", g_now);
+    lab_video(true, 3, g_now);
+    lab_snapshot(&snap);
+    expect(snap.core && !snap.has_target && !snap.has_cc && !snap.has_window && snap.udp_delta < 0,
+           "Switching to Core clears unavailable Lab X diagnostics");
+    config_get()->lab.transparent = true;
+    config_get()->lab.compact = false;
+    ui_perf_tick(true);
+    pump(100);
+    lab_record("HL quality mask=1 target=12340000", g_now);
+    lab_snapshot(&snap);
+    expect(snap.core && snap.has_target && snap.target_bitrate == 12340000 && !snap.has_cc,
+           "Core reports its own console target without Lab X loss counters");
+    g_now += 1000; /* next one-second health poll */
+    ui_perf_tick(true);
+    pump(100);
+    shot_ex("lab-core", true);
+    config_get()->lab.core = false;
+    config_get()->lab.compact = true;
     overflow_check(lv_layer_top());
     stream_menu_adjust(-1);
     expect(!config_get()->lab.overlay && !ui_perf_tick(true), "L1 on Resume hides overlay");

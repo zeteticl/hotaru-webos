@@ -276,7 +276,7 @@ void log_msg(const char *fmt, ...) {
             enqueue("gamepad grabbed", false);
             return;
         }
-        if (!(starts(fmt, "stats: ") || starts(fmt, "UI created (") || starts(fmt, "Hotaru Lab X ") ||
+        if (!(starts(fmt, "stats: ") || starts(fmt, "UI created (") || starts(fmt, "Hotaru Lab X2 ") ||
               starts(fmt, "indev ready") || starts(fmt, "stream: socket receive buffer ") ||
               starts(fmt, "media: feeder thread failed") || !strcmp(fmt, "exiting")))
             return;
