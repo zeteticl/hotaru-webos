@@ -69,11 +69,21 @@ typedef struct {
     bool probe; /* Settings > About > Diagnostics: log what the TV checks need (log.h log_probe) */
 } debug_settings_t;
 
+enum { LAB_AUTO, LAB_LAN_ONLY, LAB_PREFER_LAN, LAB_PSN_ONLY };
+
+typedef struct {
+    int route;      /* Lab override. Auto uses the saved route for each console. */
+    int reorder_ms; /* zero selects adaptive packet reordering */
+    bool feedback, audio_fec, recovery;
+    bool overlay, logging;
+} lab_settings_t;
+
 typedef struct {
     stream_settings_t stream;
     input_settings_t input;
     session_settings_t session;
     debug_settings_t debug;
+    lab_settings_t lab;
 } config_t;
 
 /* a console paired via Remote Play registration (keys come from libchiaki), or
@@ -103,6 +113,7 @@ typedef struct {
 } config_psn_t;
 
 config_t *config_get(void);
+void config_reset_lab(void);
 const char *config_codec_name(video_codec_t codec);
 
 bool config_load(void);        /* defaults, then the file; false if there was no readable file */

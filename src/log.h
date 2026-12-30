@@ -1,10 +1,10 @@
 /* log.h - the app's single logging facility.
  *
- * Everything goes to LOG_PATH (there is no journald on the TV; read it over
- * SSH), every line prefixed with the local time ("HH:MM:SS.mmm "). Entry points:
+ * A bounded worker queue passes selected non-personal diagnostics to LOG_PATH
+ * with a local timestamp ("HH:MM:SS.mmm "). Entry points:
  *   log_msg()   lifecycle/diagnostic lines, file only ("display ... ready").
- *   log_event() user-visible events, written as "ui: [TAG] msg" and forwarded
- *               to the registered sink (the on-screen Log panel).
+ *   log_event() user-visible events to the on-screen Log panel. Only error
+ *               tags are retained in the file, never the UI messages.
  *   log_probe() diagnostics for checking the hardware on the TV, written as
  *               "probe: msg" only while probe mode is on (log_set_probe).
  * Any thread may log. The sink is only ever called on the main thread: events
@@ -16,7 +16,7 @@
 
 #include <stdbool.h>
 
-#define LOG_PATH "/tmp/hotaru.log"
+#define LOG_PATH "/tmp/hotaru-labx.log"
 
 typedef enum { LOG_INFO, LOG_OK, LOG_WARN, LOG_ERR } log_level_t;
 
@@ -25,14 +25,14 @@ typedef void (*log_sink_t)(log_level_t level, const char *tag, const char *msg);
 
 void log_init(const char *path); /* on the main thread */
 void log_close(void);
+void log_lab_metrics(bool enabled); /* omit measurements, retain version, route and error markers */
 void log_set_sink(log_sink_t sink);
 void log_pump(void); /* main thread: hand events from other threads to the sink */
 
 void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_event(log_level_t level, const char *tag, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
-/* probe mode: raw input, discovery answers, the network and the frame timing, for the checks
- * that only the TV can answer (docs/TV-CHECKS.md) */
+/* Extra diagnostics records event types and frame timing without input values. */
 void log_set_probe(bool on);
 bool log_probe_on(void);
 void log_probe(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

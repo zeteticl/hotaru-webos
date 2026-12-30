@@ -5,9 +5,8 @@
  *
  * Probe mode (log.h) is forced on for the run by HOTARU_PROBE=1, by the flag file
  * PROBE_FLAG (touch it over SSH before launching), or by a launch parameter
- * {"probe": true} (webOS hands a native app its parameters on the command line; every
- * argument is logged at startup to confirm how). In probe mode the loop also logs every
- * SDL event and, every PROBE_FRAME_MS, how many frames were drawn and what they cost.
+ * {"probe": true}. The logger keeps input event categories and frame timing.
+ * It discards launch arguments, typed text and key values.
  */
 #include <SDL.h>
 #include <lvgl.h>
@@ -27,11 +26,18 @@
 #include "platform/display.h"
 #include "platform/tv.h"
 #include "ui/batt_notice.h"
+#include "ui/perf.h"
+#ifdef HOTARU_HAVE_LIBCHIAKI
+#include <chiaki/packetstats.h>
+#ifndef HOTARU_FIX_STATS
+#error "Lab X requires a fresh libchiaki build. Run scripts/chiaki-lib-build-webos.sh first."
+#endif
+#endif
 #include "ui/splash.h"
 #include "ui/theme.h"
 #include "ui/ui.h"
 
-#define PROBE_FLAG     "/tmp/hotaru-probe"
+#define PROBE_FLAG     "/tmp/hotaru-labx-probe"
 #define PROBE_FRAME_MS 5000
 
 static bool probe_requested(int argc, char **argv) {
@@ -165,10 +171,11 @@ static void poll_sdl(void) {
 
 int main(int argc, char **argv) {
     log_init(LOG_PATH);
-    tv_identity_log(); /* model and webOS version first: a report that names them needs no follow-up question */
-    log_msg("Hotaru %s starting (LVGL %d.%d.%d)", HOTARU_VERSION, LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
+#ifdef HOTARU_HAVE_LIBCHIAKI
+    log_msg("HL build variant=2 fix=%d", chiaki_lab_mode());
+#endif
+    log_msg("Hotaru Lab X %s starting (LVGL %d.%d.%d)", HOTARU_VERSION, LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
             LVGL_VERSION_PATCH);
-    for (int i = 1; i < argc; i++) log_msg("argument %d: %s", i, argv[i]);
 
 #ifndef HOTARU_SIM
     /* the TV keeps the Back key for itself unless the app claims it; after this the
@@ -177,7 +184,10 @@ int main(int argc, char **argv) {
 #endif
 
     lv_init();
-    if (!display_init()) return 1;
+    if (!display_init()) {
+        log_close();
+        return 1;
+    }
     theme_init(display_get());
     config_load();
     if (probe_requested(argc, argv)) app_probe_force();
@@ -214,9 +224,10 @@ int main(int argc, char **argv) {
          * once when it changes (nothing when neither shows) */
         bool streaming = app_conn_state() == CONN_STREAMING;
         display_set_video(streaming);
+        bool monitor = ui_perf_tick(streaming);
         batt_notice_tick(streaming); /* a low-battery pill over the stream, a few seconds at a time */
         display_set_repaint(ui_overlay_open());
-        display_set_draw(!streaming || ui_overlay_open() || batt_notice_visible());
+        display_set_draw(!streaming || monitor || ui_overlay_open() || batt_notice_visible());
         Uint64 t0 = SDL_GetPerformanceCounter();
         lv_timer_handler();
         probe_frame((double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency());

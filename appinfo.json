@@ -4,11 +4,11 @@
   "main": "hotaru",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
-  "iconColor": "#1A61BC",
-  "title": "Hotaru",
-  "appDescription": "PlayStation Remote Play for LG webOS",
-  "version": "0.1.0",
-  "vendor": "renjfk",
+  "iconColor": "#086B70",
+  "title": "Hotaru Lab X",
+  "appDescription": "Unofficial test build using Hotaru settings. Change stream options and local diagnostics in Settings > Lab and Lab tools.",
+  "version": "0.5.0",
+  "vendor": "Local diagnostic build based on renjfk Hotaru",
   "resolution": "1920x1080",
   "requiredPermissions": [ "network.http", "network.https" ]
 }

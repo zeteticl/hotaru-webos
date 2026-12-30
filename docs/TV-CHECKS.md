@@ -1,5 +1,9 @@
 # TV checks
 
+> These are upstream testing notes. Lab X uses `/tmp/hotaru-labx-probe` and `/tmp/hotaru-labx.log`.
+> It filters raw input, addresses and launch arguments. For this branch, follow the
+> [Lab X diagnostics guide](lab-x.md) and keep raw logs private.
+
 What the host tests and the simulator cannot prove, checked on a TV before a release. Each check says what to do,
 what the log shows, and what in the code depends on the answer.
 

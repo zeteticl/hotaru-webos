@@ -48,16 +48,19 @@ static int g_host_count;
 static int g_selected = -1;
 static conn_state_t g_conn = CONN_IDLE;
 static int g_progress;
-static bool g_login_pin;                        /* the console asked for the login PIN; the UI shows a prompt */
-static Uint32 g_save_at;                        /* 0 = no settings edit pending */
-static Uint32 g_pad_next;                       /* throttle for forwarding the pad to a running session */
-static bool g_pad_live;                         /* the last forward had a pad: send it released when the pad goes */
-static bool g_pad_fwd;                          /* the pad was being forwarded: send it released when that stops */
-static stream_settings_t g_stream_used;         /* the video settings the running session started with */
-static int g_conn_host = -1;                    /* the console it runs with */
-static config_host_t g_conn_cfg;                /* ... and the entry it was started from (route applied) */
-static bool g_conn_fallback;                    /* that entry is the PSN fallback after the local network failed */
-static bool g_conn_local;                       /* this connect made a local-network attempt (wake or session) */
+static bool g_login_pin;                /* the console asked for the login PIN; the UI shows a prompt */
+static Uint32 g_save_at;                /* 0 = no settings edit pending */
+static Uint32 g_pad_next;               /* throttle for forwarding the pad to a running session */
+static bool g_pad_live;                 /* the last forward had a pad: send it released when the pad goes */
+static bool g_pad_fwd;                  /* the pad was being forwarded: send it released when that stops */
+static stream_settings_t g_stream_used; /* the video settings the running session started with */
+static int g_conn_host = -1;            /* the console it runs with */
+static config_host_t g_conn_cfg;        /* ... and the entry it was started from (route applied) */
+static bool g_conn_fallback;            /* that entry is the PSN fallback after the local network failed */
+static bool g_conn_local;               /* this connect made a local-network attempt (wake or session) */
+static int g_conn_policy;               /* snapshot: never overwrite the per-console preference */
+static bool g_psn_offer, g_lan_retried;
+static Uint32 g_lan_retry_at;
 static char g_conn_error_what[CONN_ERROR_WHAT]; /* the last failure, "" when nothing failed */
 static char g_conn_error_why[CONN_ERROR_WHY];
 static unsigned g_conn_error_gen; /* counts failures: the UI shows each one once, the same text included */
@@ -347,22 +350,16 @@ const app_found_t *app_found(int index) {
 }
 
 /* the entry a host connects with over a route, as session_start() must see it: a PSN route on an
- * entry that also has an address loses the address, so the session goes over PSN. A route the
- * host lacks falls back to the one it has. */
+ * entry that also has an address loses the address, so the session goes over PSN. Only the
+ * connection policy below may choose a different route. */
 static bool route_entry_for(int host, host_route_t route, config_host_t *out) {
     if (!app_host(host)) return false;
     int e = route == ROUTE_PSN ? g_routes[host].psn : g_routes[host].lan;
-    if (e < 0) e = g_routes[host].lan >= 0 ? g_routes[host].lan : g_routes[host].psn;
     const config_host_t *c = config_host(e);
-    if (!c) return false;
+    if (!c || (route == ROUTE_PSN ? !has_psn(c) : !has_lan(c))) return false;
     *out = *c;
-    if (e == g_routes[host].psn && (route == ROUTE_PSN || g_routes[host].lan < 0)) out->addr[0] = '\0';
+    if (route == ROUTE_PSN) out->addr[0] = '\0';
     return true;
-}
-
-static bool route_entry(int host, config_host_t *out) {
-    const app_host_t *h = app_host(host);
-    return h && route_entry_for(host, h->route, out);
 }
 
 /* ---------- probe mode ---------- */
@@ -386,11 +383,12 @@ static void probe_network(void) {
 }
 
 static void probe_apply(void) {
+    log_lab_metrics(config_get()->lab.logging);
     bool on = g_probe_forced || config_get()->debug.probe;
     if (on == log_probe_on()) return;
     log_set_probe(on);
     log_event(on ? LOG_WARN : LOG_INFO, "PROBE", "Diagnostics %s",
-              on ? "on: raw input, discovery and timing are logged" : "off");
+              on ? "on: input event types and timing are logged" : "off");
     if (on) probe_network();
 }
 
@@ -411,7 +409,7 @@ void app_init(app_listener_t listener) {
     hosts_sync();
     probe_apply();
     disc_set(true);
-    update_start();
+    /* Upstream releases use the same package ID and do not include the Lab changes. */
     /* no avatar fetch here: the stored token has mostly expired by the next start (it lasts about an
      * hour), so the kept pictures show and sign-in or Refresh consoles fetch a new one */
 }
@@ -451,7 +449,11 @@ int app_conn_progress(void) { return g_progress; }
 
 static void set_conn(conn_state_t s) {
     g_conn = s;
-    if (s != CONN_CONNECTING) g_wake.on = false;
+    if (s != CONN_CONNECTING) {
+        g_wake.on = false;
+        g_lan_retry_at = 0;
+        g_psn_offer = false;
+    }
     disc_set(s != CONN_STREAMING); /* broadcasts every 500 ms would cost the stream Wi-Fi airtime */
     if (s == CONN_IDLE) g_progress = 0;
     if (s == CONN_STREAMING) {
@@ -464,6 +466,7 @@ static void set_conn(conn_state_t s) {
 }
 
 void app_set_route(host_route_t route) {
+    if (config_get()->lab.route != LAB_AUTO) return;
     app_host_t *h = g_selected >= 0 && g_selected < g_host_count ? &g_hosts[g_selected] : NULL;
     if (!h || h->route == route || (route == ROUTE_LAN && !h->lan) || (route == ROUTE_PSN && !h->psn)) return;
     h->route = route;
@@ -486,7 +489,9 @@ static void conn_fail(const char *what, const char *why) {
     g_conn_error_gen++;
 }
 
-bool app_conn_over_psn(void) { return g_conn != CONN_IDLE && !g_conn_cfg.addr[0]; }
+bool app_psn_offer(void) { return g_conn == CONN_CONNECTING && g_psn_offer; }
+bool app_lan_retry_pending(void) { return g_conn == CONN_CONNECTING && g_lan_retry_at != 0; }
+bool app_conn_over_psn(void) { return g_conn != CONN_IDLE && !g_psn_offer && !g_conn_cfg.addr[0]; }
 bool app_conn_fallback(void) { return g_conn != CONN_IDLE && g_conn_fallback; }
 bool app_conn_local_tried(void) { return g_conn != CONN_IDLE && g_conn_local; }
 bool app_conn_waking(void) { return g_conn == CONN_CONNECTING && g_wake.on; }
@@ -495,14 +500,21 @@ bool app_conn_waking(void) { return g_conn == CONN_CONNECTING && g_wake.on; }
  * refused it): try the same console over PSN, once per connect. Needs the console's PSN entry and a
  * signed-in account (an expired access token is refreshed by the backend). The saved route stays as
  * it is: at home the PIN pairing wins again. */
-static bool fall_back_to_psn(const char *why) {
+static bool psn_fallback(const char *why, bool confirmed) {
+    if (g_conn_policy != LAB_AUTO && g_conn_policy != LAB_PREFER_LAN) return false;
     const app_host_t *h = app_host(g_conn_host);
-    const config_host_t *psn_entry = g_conn_host >= 0 ? config_host(g_routes[g_conn_host].psn) : NULL;
+    const config_host_t *psn_entry = h ? config_host(g_routes[g_conn_host].psn) : NULL;
     const config_psn_t *psn = psn_entry ? entry_account(psn_entry) : NULL;
     config_host_t ch;
-    if (!h || !h->psn || !g_conn_cfg.addr[0] || g_conn_fallback || !psn ||
-        (!psn->access_token[0] && !psn->refresh_token[0]) || !route_entry_for(g_conn_host, ROUTE_PSN, &ch))
+    if (!h || !h->psn || g_conn_fallback || !psn || (!psn->access_token[0] && !psn->refresh_token[0]) ||
+        !route_entry_for(g_conn_host, ROUTE_PSN, &ch))
         return false;
+    if (g_conn_policy == LAB_PREFER_LAN && !confirmed) {
+        g_psn_offer = true;
+        g_progress = 0;
+        if (g_conn == CONN_CONNECTING) notify(APP_CHANGED_PROGRESS);
+        return true;
+    }
     log_event(LOG_WARN, "NET", "%s %s: trying over PSN", h->name, why);
     if (!session_start(&ch, &config_get()->stream)) return false;
     g_conn_cfg = ch;
@@ -512,16 +524,57 @@ static bool fall_back_to_psn(const char *why) {
     return true;
 }
 
+static bool fall_back_to_psn(const char *why) {
+    if (!g_conn_cfg.addr[0] || g_conn_fallback) return false;
+    if (g_conn_policy == LAB_PREFER_LAN && !g_lan_retried) {
+        g_lan_retried = true;
+        g_lan_retry_at = SDL_GetTicks() + 1500;
+        if (!g_lan_retry_at) g_lan_retry_at = 1;
+        g_progress = 0;
+        log_event(LOG_INFO, "NET", "Prefer LAN: retrying locally once in 1.5 seconds");
+        if (g_conn == CONN_CONNECTING) notify(APP_CHANGED_PROGRESS);
+        return true;
+    }
+    return psn_fallback(why, false);
+}
+
+void app_accept_psn(void) {
+    if (!app_psn_offer() || g_conn_policy != LAB_PREFER_LAN) return;
+    g_psn_offer = false;
+    if (psn_fallback("has permission for this session", true)) return;
+    conn_fail("Could not connect over PSN", "Check the linked account in Settings");
+    set_conn(CONN_IDLE);
+}
+
+static void lan_retry_tick(void) {
+    if (!app_lan_retry_pending() || (Sint32)(SDL_GetTicks() - g_lan_retry_at) < 0) return;
+    g_lan_retry_at = 0;
+    if (session_start(&g_conn_cfg, &config_get()->stream)) {
+        notify(APP_CHANGED_PROGRESS);
+        return;
+    }
+    if (fall_back_to_psn("could not retry locally")) return;
+    conn_fail("Could not connect", "Check the console and local network");
+    set_conn(CONN_IDLE);
+}
+
 void app_connect(void) {
     if (g_conn != CONN_IDLE) return;
     const app_host_t *h = app_host(g_selected);
     config_host_t ch;
-    if (!h || !route_entry(g_selected, &ch)) {
+    if (!h) {
         log_event(LOG_WARN, "HOST", "No console yet: pair one with Add a console");
         return;
     }
-    if (!ch.addr[0] && !ch.via_psn) {
-        log_event(LOG_WARN, "NET", "%s has no address yet", h->name);
+    g_conn_policy = config_get()->lab.route;
+    host_route_t route = h->route;
+    if (g_conn_policy == LAB_LAN_ONLY || (g_conn_policy == LAB_PREFER_LAN && h->lan)) route = ROUTE_LAN;
+    if (g_conn_policy == LAB_PSN_ONLY) route = ROUTE_PSN;
+    if (!route_entry_for(g_selected, route, &ch)) {
+        conn_fail(route == ROUTE_LAN ? "No local pairing" : "No PSN route",
+                  route == ROUTE_LAN ? "Pair with a PIN or change Settings > Lab > Connection"
+                                     : "Link the PSN account or change Settings > Lab > Connection");
+        notify(APP_CHANGED_CONN);
         return;
     }
     g_conn_error_what[0] = g_conn_error_why[0] = '\0';
@@ -535,8 +588,18 @@ void app_connect(void) {
     g_conn_cfg = ch;
     g_conn_fallback = false;
     g_conn_local = false;
+    g_lan_retried = g_psn_offer = false;
+    g_lan_retry_at = 0;
     g_stream_used = config_get()->stream;
     g_progress = 0;
+    if (g_conn_policy == LAB_PREFER_LAN && !ch.addr[0]) {
+        if (psn_fallback("has no LAN pairing", false)) set_conn(CONN_CONNECTING);
+        else {
+            conn_fail("No local pairing", "Pair with a PIN or sign in to PSN in Settings");
+            notify(APP_CHANGED_CONN);
+        }
+        return;
+    }
     if (ch.addr[0] && h->state == HOST_STANDBY) { /* in rest mode: wake it, start once it answers ready */
         log_event(LOG_INFO, "NET", "Waking up %s (%s)", h->name, ch.addr);
         g_wake.start = SDL_GetTicks();
@@ -548,7 +611,8 @@ void app_connect(void) {
         return;
     }
     /* not on this network while discovery hears others: over PSN at once, if it has that route */
-    bool started = ch.addr[0] && h->state == HOST_OFFLINE && g_disc.heard && fall_back_to_psn("is not on this network");
+    bool started = g_conn_policy == LAB_AUTO && ch.addr[0] && h->state == HOST_OFFLINE && g_disc.heard &&
+                   fall_back_to_psn("is not on this network");
     if (!started) {
         log_event(LOG_INFO, "NET", "Connecting to %s (%s)", h->name, ch.addr[0] ? ch.addr : "over PSN");
         g_conn_local = ch.addr[0] != '\0';
@@ -577,6 +641,7 @@ static void wake_tick(void) {
             notify(APP_CHANGED_PROGRESS); /* waking -> connecting */
             return;
         }
+        if (g_conn_policy == LAB_PREFER_LAN && fall_back_to_psn("did not start after waking")) return;
         conn_fail("Could not connect", "The session could not start");
         set_conn(CONN_IDLE);
     } else if ((Sint32)(now - g_wake.until) >= 0) {
@@ -1161,6 +1226,7 @@ static void session_ev(const session_event_t *ev) {
             g_restart_tries = 0;
             if (g_conn == CONN_CONNECTING && ev->unreachable) {
                 session_stop();
+                g_login_pin = false;
                 if (fall_back_to_psn("did not start a session on the local network")) break;
             }
             if (g_conn != CONN_IDLE) {
@@ -1183,6 +1249,7 @@ void app_tick(void) {
     log_pump();
     disc_poll();
     wake_tick();
+    lan_retry_tick();
     session_event_t ev;
     while (session_poll(&ev)) session_ev(&ev);
     session_reg_event_t rev;

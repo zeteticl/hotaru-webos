@@ -22,7 +22,7 @@ enum { F_CANCEL, F_OK, F_PAD };
 
 static struct {
     lv_obj_t *root, *scrim, *card, *btn[2];
-    bool passcode, closing;
+    bool passcode, closing, restore;
     int focus, digits;
     char code[PASS_MAX + 1];
     ctl_numpad_t np;
@@ -73,7 +73,8 @@ static void paint(void) {
         lv_obj_set_style_opa(D.btn[F_OK], (int)strlen(D.code) == D.digits ? LV_OPA_COVER : LV_OPA_50, 0);
     } else {
         ctl_button_focus(D.btn[F_CANCEL], D.focus == F_CANCEL);
-        ctl_button_danger_focus(D.btn[F_OK], D.focus == F_OK);
+        if (D.restore) ctl_button_focus(D.btn[F_OK], D.focus == F_OK);
+        else ctl_button_danger_focus(D.btn[F_OK], D.focus == F_OK);
     }
 }
 
@@ -93,10 +94,11 @@ static lv_obj_t *buttons(lv_obj_t *parent, const char *ok_icon, const char *ok) 
     return row;
 }
 
-void ui_confirm(const char *title, const char *message, const char *confirm_text, art_id_t art,
-                ui_confirm_cb_t on_confirm, void *user) {
+static void confirm_open(const char *title, const char *message, const char *confirm_text, art_id_t art,
+                         ui_confirm_cb_t on_confirm, void *user, bool restore) {
     if (D.root) return;
     memset(&D, 0, sizeof(D));
+    D.restore = restore;
     D.ccb = on_confirm;
     D.user = user;
     D.focus = F_CANCEL; /* the safe default for a destructive action */
@@ -128,12 +130,21 @@ void ui_confirm(const char *title, const char *message, const char *confirm_text
     lv_obj_set_pos(ttl, tx, CONFIRM_PAD + 4);
     lv_obj_set_parent(body_l, D.card);
     lv_obj_set_pos(body_l, tx, CONFIRM_PAD + 56);
-    lv_obj_align(buttons(D.card, LV_SYMBOL_TRASH, confirm_text ? confirm_text : "OK"), LV_ALIGN_BOTTOM_RIGHT,
-                 -CONFIRM_PAD, -40);
+    lv_obj_align(buttons(D.card, restore ? LV_SYMBOL_REFRESH : LV_SYMBOL_TRASH, confirm_text ? confirm_text : "OK"),
+                 LV_ALIGN_BOTTOM_RIGHT, -CONFIRM_PAD, -40);
     motion_from(D.card, MO_GROW, -40, 0, 420, 0, motion_spring);
     motion_from(D.card, MO_OPA, 0, 255, 220, 0, NULL);
     paint();
     log_event(LOG_INFO, "UI", "confirm: %s", title);
+}
+
+void ui_confirm(const char *title, const char *message, const char *confirm_text, art_id_t art,
+                ui_confirm_cb_t on_confirm, void *user) {
+    confirm_open(title, message, confirm_text, art, on_confirm, user, false);
+}
+
+void ui_confirm_restore(const char *title, const char *message, ui_confirm_cb_t on_confirm) {
+    confirm_open(title, message, "Restore", ART__N, on_confirm, NULL, true);
 }
 
 void ui_passcode(const char *title, const char *message, int digits, const char *ok_text, ui_passcode_cb_t on_done,

@@ -8,11 +8,12 @@
  * two accounts is two hosts, two tiles. One host can have two entries, a PIN pairing
  * (LAN) and that account's PSN device: they are one app host with two routes when the
  * PSN entry has the LAN entry's name and kind (chiaki-ng matches them the same way).
- * Connect uses the
- * host's route: the LAN when it has one, unless app_set_route() picked PSN (saved in
+ * Lab Auto uses the host's route: the LAN when it has one, unless app_set_route() picked PSN (saved in
  * config). When the LAN attempt never reaches the console (it is not on this network,
  * or asleep) and the host has a PSN route, the same connect carries on over PSN
- * (app_conn_fallback); the saved route does not change. Connecting goes through
+ * (app_conn_fallback). LAN only and PSN only are strict. Prefer LAN retries once after
+ * an unreachable local attempt, then asks before using PSN if available. These overrides
+ * leave the per-console preference alone. Connecting goes through
  * chiaki/session.h (session_start + the session_poll events).
  *
  * Discovery (session_discovery_*, paused while streaming) gives every console with a PIN
@@ -20,7 +21,7 @@
  * its firmware and what runs on it; and its address, followed when the router hands it a
  * new one (matched by MAC). Connecting acts on it: a console in rest mode is woken first and
  * the session starts once it answers ready; one that is offline while discovery hears other
- * consoles (so broadcasts work here) goes straight over PSN when it has that route.
+ * consoles (so broadcasts work here) can go straight over PSN in Auto.
  * Consoles found but not paired are offered to Add a console (app_found_*).
  *
  * Registration: app_reg_submit_*() start pairing (PIN, or PSN account via the
@@ -29,8 +30,7 @@
  * console is stored in config (and saved), selected, and the list changes
  * (APP_CHANGED_HOSTS).
  *
- * Updates: app_init() starts the one release check of the run (net/update.h); its answer is
- * announced as APP_CHANGED_UPDATE.
+ * Hotaru Lab X does not start the upstream release check.
  */
 #ifndef HOTARU_APP_H
 #define HOTARU_APP_H
@@ -52,7 +52,7 @@ typedef struct {
     host_state_t state;
     bool ps5;
     bool lan, psn;      /* the routes it has: a PIN pairing on the LAN, the PSN account's device */
-    host_route_t route; /* the one app_connect() uses */
+    host_route_t route; /* saved preference, used in Lab Auto */
     int account;        /* the linked PSN account this pairing belongs to, -1 when it has none or is signed out */
 } app_host_t;
 
@@ -99,10 +99,13 @@ const char *app_stream_blocked(void);
 
 /* true on a TV whose media API plays H.264 SDR only (webOS 4): Settings > Stream offers no other codec */
 bool app_stream_h264_only(void);
-bool app_conn_over_psn(void);    /* the session (or the attempt) runs over PSN */
-bool app_conn_fallback(void);    /* ... because the local attempt was skipped or did not start a session */
-bool app_conn_local_tried(void); /* this connect made a local-network attempt (wake or session) */
-bool app_conn_waking(void);      /* connecting: waiting for a console in rest mode to wake up */
+bool app_conn_over_psn(void);     /* the session (or the attempt) runs over PSN */
+bool app_conn_fallback(void);     /* ... because the local attempt was skipped or did not start a session */
+bool app_conn_local_tried(void);  /* this connect made a local-network attempt (wake or session) */
+bool app_conn_waking(void);       /* connecting: waiting for a console in rest mode to wake up */
+bool app_lan_retry_pending(void); /* Prefer LAN: one more local attempt is scheduled */
+bool app_psn_offer(void);         /* waiting for permission to use PSN this time */
+void app_accept_psn(void);        /* Back / app_disconnect() declines */
 
 /* The console negotiates the video settings when the session starts, so an edit made while
  * connected only applies through a restart: pending = they differ from what the session started

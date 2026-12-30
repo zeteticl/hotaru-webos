@@ -278,7 +278,8 @@ sync_chiaki_src() {
     for d in curl gf-complete jerasure nanopb; do
         ln -sfn "$CHIAKI_NG/third-party/$d" "$CHIAKI_SRC/third-party/$d"
     done
-    rsync -a --delete --exclude=/src/thread.c --exclude=/src/common.c "$CHIAKI_NG/lib/" "$CHIAKI_SRC/lib/"
+    rsync -a --delete --checksum --exclude=/src/thread.c --exclude=/src/common.c "$CHIAKI_NG/lib/" "$CHIAKI_SRC/lib/"
+    bash "$ROOT/scripts/apply-lab-x.sh" "$CHIAKI_SRC"
 
     # The SDK sysroot is glibc 2.12 (the floor for every binary built with it). It has neither
     # pthread_clockjoin_np (2.31) nor aligned_alloc (2.16). pthread_timedjoin_np takes a CLOCK_REALTIME

@@ -12,7 +12,7 @@
 #   scripts/tv.sh launch [--probe]     start it; --probe turns diagnostics on for this run
 #   scripts/tv.sh stop
 #   scripts/tv.sh running              is it running
-#   scripts/tv.sh log [-f]             print /tmp/hotaru.log (-f: follow it)
+#   scripts/tv.sh log [-f]             print /tmp/hotaru-labx.log (-f: follow it)
 #   scripts/tv.sh save                 copy the log to out/tv-logs/<time>.log
 #   scripts/tv.sh config [DIR]         copy the app's config (consoles, pairing keys, PSN tokens) to
 #                                      DIR/hotaru.conf, mode 0600 (default out/rplab/config, for rplab/run.sh)
@@ -28,9 +28,9 @@ WEBOS_PORT="${WEBOS_PORT:-9922}"
 WEBOS_USER="${WEBOS_USER:-prisoner}"
 WEBOS_KEY="${WEBOS_KEY:-$HOME/.ssh/webos_rsa}"
 TV_TMP="/media/developer/temp"
-TV_LOG="/tmp/hotaru.log"
+TV_LOG="/tmp/hotaru-labx.log"
 TV_CONF="/media/developer/apps/usr/palm/applications/$APP_ID/conf/hotaru.conf"
-PROBE_FLAG="/tmp/hotaru-probe"   # src/main.c: probe mode for the run when it exists
+PROBE_FLAG="/tmp/hotaru-labx-probe"   # src/main.c: probe mode for the run when it exists
 LUNA="/usr/bin/luna-send-pub"
 
 die() { echo "error: $*" >&2; exit 1; }

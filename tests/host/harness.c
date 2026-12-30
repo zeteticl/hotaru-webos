@@ -45,6 +45,8 @@
 #include "ui/register.h"
 #include "ui/splash.h"
 #include "ui/stream_menu.h"
+#include "ui/perf.h"
+#include "chiaki/lab_metrics.h"
 #include "ui/theme.h"
 #include "ui/ui.h"
 #include "ui/widgets.h"
@@ -236,6 +238,7 @@ static void shot_ex(const char *name, bool over_video) {
     pump(50);
     lv_obj_invalidate(lv_scr_act());
     lv_refr_now(NULL);
+    if (getenv("LAB_SELECTED") && strncmp(name, "lab-", 4)) return;
     char path[640];
     snprintf(path, sizeof(path), "%s/%s.ppm", g_shots_dir, name);
     FILE *f = fopen(path, "wb");
@@ -255,7 +258,7 @@ static void shot_ex(const char *name, bool over_video) {
         fwrite(rgb, 1, 3, f);
     }
     fclose(f);
-    if (over_video) shot_rgba(name);
+    if (over_video && !getenv("LAB_SELECTED")) shot_rgba(name);
 }
 static void shot(const char *name) { shot_ex(name, false); }
 static unsigned fb_alpha(lv_coord_t x, lv_coord_t y) { return fb[y * W + x] >> 24; }
@@ -1129,6 +1132,25 @@ static void test_update_versions(void) {
 }
 
 int main(int argc, char **argv) {
+    lab_reset(true);
+    expect(!lab_recovery_due(5000), "Lab never requests a keyframe before the first video submission");
+    lab_video(false, 1, 10);
+    lab_video(false, 2, 20);
+    expect(!lab_recovery_due(30), "Lab tolerates two rejected submissions");
+    lab_video(false, 3, 40);
+    expect(lab_recovery_pending(40) && lab_recovery_pending(41), "A busy sender does not spend a recovery attempt");
+    expect(lab_recovery_due(41) == 1 && !lab_recovery_due(2040) && lab_recovery_due(2041) == 2 &&
+               !lab_recovery_due(4050),
+           "Lab recovery respects cooldown and stall limit");
+    lab_video(true, 0, 6000);
+    lab_idr_sent(7700);
+    expect(!lab_recovery_due(7900) && lab_recovery_due(9700) == 2, "FEC IDR suppresses a simultaneous extra request");
+    lab_reset(true);
+    lab_video(true, 0, UINT32_MAX - 100);
+    expect(!lab_recovery_due(UINT32_MAX - 102) && lab_recovery_due(1700) == 2, "Lab clock race and wrap");
+    lab_reset(false);
+    for (int k = 0; k < 10; ++k) lab_video(false, 0, k);
+    expect(!lab_recovery_due(5000), "Lab recovery off ignores both rejection and stalling");
     bool v1_settings = argc > 1 && !strcmp(argv[1], "v1-settings");
     log_init("/dev/stdout");
     SDL_Init(SDL_INIT_TIMER);
@@ -1459,6 +1481,54 @@ int main(int argc, char **argv) {
     expect(left && home_item() == 4 && !log_probe_on() && !config_get()->debug.probe,
            "UP leaves the panel (only info rows above); back on Diagnostics, Cross turns it off again");
     pad_btn(0x132);
+    {
+        stream_settings_t saved = config_get()->stream;
+        lab_settings_t *lab = &config_get()->lab;
+        key(SDLK_RIGHT);
+        key(SDLK_DOWN);
+        pump(650);
+        home_check("lab-settings");
+        expect(home_index() == 5 && home_item() == 0 && lab->route == LAB_AUTO && lab->feedback && lab->audio_fec &&
+                   lab->recovery && !lab->reorder_ms,
+               "Lab opens on Auto with corrections enabled");
+        key(SDLK_RIGHT);
+        key(SDLK_DOWN);
+        key(SDLK_RIGHT);
+        for (int k = 0; k < 3; k++) {
+            key(SDLK_DOWN);
+            pad_btn(0x131);
+        }
+        expect(lab->route == LAB_LAN_ONLY && lab->reorder_ms == 8 && !lab->feedback && !lab->audio_fec &&
+                   !lab->recovery,
+               "Lab controls are independent");
+        pad_btn(0x132);
+        key(SDLK_RIGHT);
+        key(SDLK_DOWN);
+        pump(650);
+        home_check("lab-tools");
+        expect(home_index() == 6 && !lab->overlay && lab->logging, "Lab tools defaults");
+        pad_btn(0x131);
+        key(SDLK_DOWN);
+        pad_btn(0x131);
+        key(SDLK_DOWN);
+        pad_btn(0x131);
+        pump(550);
+        shot("lab-restore");
+        pad_btn(0x132);
+        pump(500);
+        expect(lab->overlay && !lab->logging && !lab->feedback, "Cancel keeps custom Lab choices");
+        pad_btn(0x131);
+        pump(550);
+        key(SDLK_RIGHT);
+        pad_btn(0x131);
+        pump(550);
+        expect(!lab->overlay && lab->logging && lab->feedback && lab->audio_fec && lab->recovery &&
+                   lab->route == LAB_AUTO && !lab->reorder_ms && !memcmp(&saved, &config_get()->stream, sizeof(saved)),
+               "Confirm restores only Lab settings");
+        pad_btn(0x132);
+        key(SDLK_LEFT);
+        key(SDLK_LEFT);
+    }
     pad_btn(0x134);
     pump(400);
 
@@ -2909,11 +2979,38 @@ int main(int argc, char **argv) {
                fb_alpha((lv_coord_t)(resume->coords.x1 + 16),
                         (lv_coord_t)((resume->coords.y1 + resume->coords.y2) / 2)) == LV_OPA_COVER,
            "the video shows above the menu and through its sheet, not through the focused card");
-    expect(stream_menu_hint_has("Resume") && !stream_menu_hint_has("Change"),
-           "Resume's hints have a Cross action and no Change");
+    expect(stream_menu_hint_has("Resume") && stream_menu_hint_has("Monitor"),
+           "Resume shows both the overlay shortcut and Cross action");
     fails0 = g_fail;
     overflow_check(lv_scr_act());
     expect(g_fail == fails0, "no overflow on the stream menu");
+    stream_menu_adjust(1);
+    expect(config_get()->lab.overlay, "R1 on Resume enables overlay");
+    lab_reset(true);
+    lab_record("HL profile kbps=15000 codec=1", g_now);
+    lab_record("HL display profile=0 width=1920 height=1080", g_now);
+    for (int j = 0; j < 65; j++) {
+        char sample[155];
+        snprintf(sample, sizeof(sample), "HL reorder ms=2010 jitter_us=%d timeouts=%d budget_ms=16",
+                 800 + j * 19 % 450 + (j == 48 ? 5500 : 0), j == 48 ? 3 : 0);
+        lab_record(sample, g_now);
+        lab_video(true, j % 7 == 0 ? 4 : 2, g_now);
+        ui_perf_tick(true);
+        g_now += 1000;
+    }
+    lab_record("HL audio frame_dup=14 frame_late=5", g_now);
+    lab_record("HL frames missing=3 recovered=12", g_now);
+    lab_snapshot_t snap;
+    lab_snapshot(&snap);
+    expect(ui_perf_tick(true) && snap.width == 1920 && snap.budget_ms == 16 && snap.dup == 14 && snap.late == 5 &&
+               snap.missing == 3 && snap.recovered == 12,
+           "Lab live sample parsing and trend wrap");
+    pump(500);
+    shot_ex("lab-monitor", true);
+    overflow_check(lv_layer_top());
+    stream_menu_adjust(-1);
+    expect(!config_get()->lab.overlay && !ui_perf_tick(true), "L1 on Resume hides overlay");
+    ui_perf_tick(false);
     ui_overlay_toggle();
     pump(400);
     expect(!ui_overlay_open() && g_in.streaming, "closing the stream menu gives the pad back to the console");

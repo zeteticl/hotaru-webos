@@ -57,7 +57,7 @@ static const char *card_value(int i) {
     char v[48];
     bool left = false, right = false; /* the directions the value can still step */
     switch (i) {
-        case C_RESUME: return "Back to the game";
+        case C_RESUME: return config_get()->lab.overlay ? "Monitor on" : "Monitor off";
         case C_QUALITY:
             snprintf(v, sizeof(v), "%dp" BULLET "%d fps", c->stream.height, c->stream.fps);
             left = quality_index() > 0;
@@ -95,7 +95,7 @@ static void chips_refresh(void) {
                                      ? config_codec_name(CODEC_H264) /* a v1 media TV decodes H.264 only */
                                  : s->hdr || s->codec == CODEC_H265_HDR ? "H.265 HDR"
                                                                         : config_codec_name(s->codec));
-    lv_label_set_text_fmt(g.chip[2], "%d Mbps", s->bitrate_kbps / 1000);
+    lv_label_set_text_fmt(g.chip[2], "Set %d Mbps", s->bitrate_kbps / 1000);
     lv_label_set_text(g.chip[3], app_conn_over_psn() ? "Over PSN" : "Local network");
 }
 
@@ -134,14 +134,14 @@ static void paint(void) {
 }
 
 /* The bottom hints follow the focused card: only cards with a Cross action show it, and only
- * Resume has no value to change. The remote's Up/Down change values only when no pad is in use;
+ * Resume controls the monitor. The remote's Up/Down change values only when no pad is in use;
  * otherwise the pad's own D-pad and stick would change them by accident. */
 static void hints_refresh(void) {
     if (!g.hints) return;
     const char *change = input_pad_state() == PAD_ONLINE ? "L1/R1" : "Up/Down";
     lv_obj_clean(g.hints);
     ctl_hint_key(g.hints, LV_SYMBOL_LEFT " " LV_SYMBOL_RIGHT, "Move");
-    if (g.focus != C_RESUME) ctl_hint_key(g.hints, change, "Change");
+    ctl_hint_key(g.hints, change, g.focus == C_RESUME ? "Monitor" : "Change");
     if (g.focus == C_RESUME) ctl_hint(g.hints, PS_CROSS, "Resume");
     else if (g.focus == C_DISCONNECT) ctl_hint(g.hints, PS_CROSS, "Disconnect");
     ctl_hint(g.hints, PS_CIRCLE, "Back to the game");
@@ -152,8 +152,8 @@ static void tick_cb(lv_timer_t *t) {
     uint32_t s = lv_tick_elaps(g.started) / 1000;
     char rate[64];
     session_stats_t st;
-    if (session_stats(&st)) snprintf(rate, sizeof(rate), BULLET "%.1f Mbps" BULLET "%.0f fps", st.mbps, st.fps);
-    else snprintf(rate, sizeof(rate), BULLET "-- Mbps" BULLET "-- fps");
+    if (session_stats(&st)) snprintf(rate, sizeof(rate), BULLET "RX %.1f Mbps" BULLET "%.0f fps", st.mbps, st.fps);
+    else snprintf(rate, sizeof(rate), BULLET "RX -- Mbps" BULLET "-- fps");
     lv_label_set_text_fmt(g.time, "Streaming" BULLET "%02u:%02u:%02u%s", (unsigned)(s / 3600), (unsigned)(s / 60 % 60),
                           (unsigned)(s % 60), rate);
 }
@@ -209,7 +209,10 @@ bool stream_menu_visible(void) { return g.sheet && !lv_obj_has_flag(g.sheet, LV_
  * Up/Down call the same; Cross is left for Resume and Disconnect. */
 static void adjust(int dir) {
     stream_settings_t *s = &config_get()->stream;
-    if (g.focus == C_QUALITY) {
+    if (g.focus == C_RESUME) {
+        if (config_get()->lab.overlay == (dir > 0)) return;
+        config_get()->lab.overlay = dir > 0;
+    } else if (g.focus == C_QUALITY) {
         int q = LV_CLAMP(0, quality_index() + dir, 3);
         if (q == quality_index()) {
             motion_from(g.cards[g.focus], MO_TX, dir * 14, 0, 380, 0, motion_shake);

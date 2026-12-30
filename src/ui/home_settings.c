@@ -37,7 +37,7 @@
 #define PAD_BATT_Y 326
 
 typedef enum { ROW_SEG, ROW_METER, ROW_TOGGLE, ROW_ACTION, ROW_INFO, ROW_ACCOUNT } row_kind_t;
-typedef enum { ACT_NONE, ACT_ADD_ACCOUNT } row_action_t;
+typedef enum { ACT_NONE, ACT_ADD_ACCOUNT, ACT_RESET_LAB } row_action_t;
 
 typedef struct {
     lv_obj_t *row, *caption;
@@ -49,8 +49,12 @@ typedef struct {
     ctl_toggle_t tgl;
 } prow_t;
 
-static const char *const g_names[SET__N] = { "Stream", "Controller", "PSN account", "Log", "About" };
-static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055, 0x27406a };
+static const char *const g_names[SET__N] = {
+    "Stream", "Controller", "PSN account", "Log", "About", "Lab", "Lab tools"
+};
+static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055, 0x27406a, 0x0a645e, 0x493b88 };
+static const char *const g_lab_routes[] = { "Auto", "LAN only", "Prefer LAN", "PSN only" };
+static const char *const g_lab_windows[] = { "Auto", "8 ms", "16 ms", "24 ms", "32 ms" };
 static const int g_smooth_ms[] = { 0, 100, 150, 200 };
 static const char *const g_codec_opts[] = { "H.264", "H.265", "HDR" };
 static const char *const g_smooth_opts[] = { "Off", "100 ms", "150 ms", "200 ms" };
@@ -468,11 +472,63 @@ static void build_log(void) {
     g.nrows[SET_LOG] = 1; /* the console itself: UP/DOWN scroll it */
 }
 
+static void lab_note(int panel, const char *title, const char *body) {
+    lv_obj_t *c = summary(panel, title);
+    lv_obj_t *d = ctl_label(c, FONT_CAPTION, COL_SUBTLE, body);
+    lv_obj_set_width(d, SUM_CW);
+    lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(d, 0, 48);
+}
+
+static void build_lab(void) {
+    lab_settings_t *lab = &config_get()->lab;
+    row_seg(add_row(SET_LAB, "Connection", "How to reach the console"), g_lab_routes, 4, lab->route, 166);
+    row_seg(add_row(SET_LAB, "Packet reordering", "How long to wait for late packets"), g_lab_windows, 5,
+            lab->reorder_ms / 8, 120);
+    row_toggle(add_row(SET_LAB, "Corrected loss reports", "Allow late audio to arrive before reporting loss"),
+               &lab->feedback);
+    row_toggle(add_row(SET_LAB, "Audio recovery", "Try to recover missing sound from the next packet first"),
+               &lab->audio_fec);
+    row_toggle(add_row(SET_LAB, "Extra video recovery", "Request a fresh frame after a stall or 3 decoder rejects"),
+               &lab->recovery);
+    lab_note(SET_LAB, "NEXT CONNECTION",
+             "Auto follows the saved route for each console. If LAN fails, Auto may use PSN.\n\n"
+             "Prefer LAN retries once, then asks before using PSN if available. LAN only and PSN only never switch.\n\n"
+             "Auto adjusts the packet wait. A longer wait can cover Wi-Fi delays but adds lag.\n\n"
+             "Turn off corrected reports to compare with the older loss estimate.");
+
+    row_toggle(add_row(SET_LAB_TOOLS, "Performance overlay", "Show target and received Mbps, frame rate and delays"),
+               &lab->overlay);
+    row_toggle(add_row(SET_LAB_TOOLS, "Log stream metrics", "Save performance readings on this TV in " LOG_PATH),
+               &lab->logging);
+    row_action(add_row(SET_LAB_TOOLS, "Restore Lab defaults", "Keep pairings, accounts and Stream settings"),
+               ACT_RESET_LAB, LV_SYMBOL_REFRESH, false);
+    lab_note(SET_LAB_TOOLS, "DURING PLAY",
+             "On Resume, press R1 to show the overlay or L1 to hide it. With no pad, use Down or Up.\n\n"
+             "Changes apply immediately. Logging off keeps version, route and error entries. Turn on logging to use "
+             "Extra diagnostics.\n\n"
+             "Restore sets both Lab choices to Auto, turns the overlay off and all other Lab switches on.");
+}
+
+static void reset_lab(void *user) {
+    (void)user;
+    config_reset_lab();
+    ctl_seg_select(&g.rows[SET_LAB][0].seg, config_get()->lab.route);
+    ctl_seg_select(&g.rows[SET_LAB][1].seg, config_get()->lab.reorder_ms / 8);
+    for (int p = SET_LAB; p <= SET_LAB_TOOLS; p++)
+        for (int i = 0; i < g.nrows[p]; i++) {
+            prow_t *r = &g.rows[p][i];
+            if (r->kind == ROW_TOGGLE) ctl_toggle_set(&r->tgl, *r->flag);
+        }
+    app_settings_changed();
+    home_values_changed();
+}
+
 static void build_about(void) {
     char ver[64];
     snprintf(ver, sizeof(ver), "LVGL %d.%d.%d, SDL2, libchiaki from chiaki-ng", LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR,
              LVGL_VERSION_PATCH);
-    prow_t *app = add_row(SET_ABOUT, "Hotaru " HOTARU_VERSION, "");
+    prow_t *app = add_row(SET_ABOUT, "Hotaru Lab X " HOTARU_VERSION, "");
     app->kind = ROW_INFO;
     g.about_ver = app->caption;
     add_row(SET_ABOUT, "Remote Play",
@@ -483,16 +539,16 @@ static void build_about(void) {
     net->kind = ROW_INFO;
     g.about_net = net->caption;
     add_row(SET_ABOUT, "Built with", ver)->kind = ROW_INFO;
-    row_toggle(add_row(SET_ABOUT, "Diagnostics", "Logs input, discovery and frame timing to /tmp/hotaru.log"),
+    row_toggle(add_row(SET_ABOUT, "Extra diagnostics", "Add input event types and frame timing to " LOG_PATH),
                &config_get()->debug.probe);
     lv_obj_t *c = summary(SET_ABOUT, "ABOUT");
     lv_obj_t *logo = ui_logo(c, 140);
     lv_obj_set_pos(logo, 0, 50);
-    lv_obj_t *n = ctl_label(c, FONT_TITLE, COL_TEXT, "Hotaru");
+    lv_obj_t *n = ctl_label(c, FONT_TITLE, COL_TEXT, "Hotaru Lab X");
     lv_obj_set_pos(n, 0, 220);
     lv_obj_t *d = ctl_label(c, FONT_CAPTION, COL_MUTED,
                             "Open source (AGPL-3.0), built on chiaki-ng. "
-                            "Source: " HOME_SOURCE_URL);
+                            "Based on " HOME_SOURCE_URL);
     lv_obj_set_width(d, SUM_CW);
     lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
     lv_obj_set_pos(d, 0, 266);
@@ -511,6 +567,7 @@ void home_settings_build(lv_obj_t *parent) {
     build_account();
     build_log();
     build_about();
+    build_lab();
     home_settings_refresh();
 }
 
@@ -599,7 +656,7 @@ void home_settings_refresh(void) {
     refresh_account();
     const char *update = app_update_version();
     if (update[0]) lv_label_set_text_fmt(g.about_ver, "Version %s is available at " HOME_SOURCE_URL, update);
-    else lv_label_set_text(g.about_ver, "PlayStation Remote Play for LG webOS TVs");
+    else lv_label_set_text(g.about_ver, "Test build for webOS. Automatic update checks are off.");
     lv_obj_set_style_text_color(g.about_ver, C(update[0] ? COL_ACCENT_HI : COL_MUTED), 0);
     char ifname[32], ip[64];
     if (app_local_ip(ifname, sizeof(ifname), ip, sizeof(ip))) lv_label_set_text_fmt(g.about_net, "%s  %s", ifname, ip);
@@ -710,6 +767,10 @@ static void account_menu_choose(void) {
 static void run_action(prow_t *r) {
     switch (r->action) {
         case ACT_ADD_ACCOUNT: ui_register_open_psn_add(); break;
+        case ACT_RESET_LAB:
+            ui_confirm_restore("Restore Lab defaults?",
+                               "Reset Lab and Lab tools only. Pairings, accounts and Stream settings stay.", reset_lab);
+            break;
         case ACT_NONE: break;
     }
 }
@@ -732,6 +793,11 @@ static void edit_row(int panel, int row, uint32_t key) {
             }
             ctl_seg_select(&r->seg, s);
             if (panel == SET_STREAM) stream_apply(row, s);
+            else if (panel == SET_LAB) {
+                if (row == 0) config_get()->lab.route = s;
+                else config_get()->lab.reorder_ms = 8 * s;
+                app_settings_changed();
+            }
             break;
         }
         case ROW_METER: {
@@ -828,6 +894,8 @@ const char *home_settings_caption(int panel) {
         }
         case SET_LOG: return "What just happened";
         case SET_ABOUT: return "Versions, network, diagnostics";
+        case SET_LAB: return "Connection and recovery";
+        case SET_LAB_TOOLS: return "Overlay, logging and reset";
     }
     return "";
 }

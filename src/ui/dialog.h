@@ -25,6 +25,7 @@ typedef void (*ui_passcode_cb_t)(const char *code, void *user); /* code NULL on 
 /* art: the console it is about, ART__N for none. No-op while a dialog is open */
 void ui_confirm(const char *title, const char *message, const char *confirm_text, art_id_t art,
                 ui_confirm_cb_t on_confirm, void *user);
+void ui_confirm_restore(const char *title, const char *message, ui_confirm_cb_t on_confirm);
 void ui_passcode(const char *title, const char *message, int digits, const char *ok_text, ui_passcode_cb_t on_done,
                  void *user);
 

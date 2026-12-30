@@ -1,0 +1,1137 @@
+diff --git a/lib/include/chiaki/audioreceiver.h b/lib/include/chiaki/audioreceiver.h
+--- a/lib/include/chiaki/audioreceiver.h
++++ b/lib/include/chiaki/audioreceiver.h
+@@ -28,4 +28,7 @@
+ } ChiakiAudioSink;
+ 
++/* A packet may carry 15 new and 15 redundant frames. Stage both before draining. */
++#define CHIAKI_AUDIO_JITTER_BUFFER_SIZE 40
++
+ typedef struct chiaki_audio_receiver_t
+ {
+@@ -37,12 +40,14 @@
+ 	bool next_frame_index_valid;
+ 	bool playback_started;
++	bool lab_fec_first;
+ 	bool frame_index_startup; // whether frame_index_prev has definitely not wrapped yet
+ 	ChiakiPacketStats *packet_stats;
+ 	struct {
+ 		bool occupied;
++		bool is_fec;
+ 		ChiakiSeqNum16 frame_index;
+ 		uint8_t *buf;
+ 		size_t buf_size;
+-	} jitter_buffer[8];
++	} jitter_buffer[CHIAKI_AUDIO_JITTER_BUFFER_SIZE];
+ 	size_t jitter_buffer_count;
+ } ChiakiAudioReceiver;
+diff --git a/lib/include/chiaki/frameprocessor.h b/lib/include/chiaki/frameprocessor.h
+--- a/lib/include/chiaki/frameprocessor.h
++++ b/lib/include/chiaki/frameprocessor.h
+@@ -35,4 +35,5 @@
+ 	size_t buf_size_per_unit;
+ 	size_t buf_stride_per_unit;
++	bool lab_no_wire_fec;
+ 	unsigned int units_source_expected;
+ 	unsigned int units_fec_expected;
+diff --git a/lib/include/chiaki/packetstats.h b/lib/include/chiaki/packetstats.h
+--- a/lib/include/chiaki/packetstats.h
++++ b/lib/include/chiaki/packetstats.h
+@@ -11,7 +11,44 @@
+ #endif
+ 
++/* Hotaru Lab A records both estimates and uses the upstream arithmetic.
++ * B changes only the feedback estimate. Rebuild the library and its consumers together. */
++#ifndef HOTARU_FIX_STATS
++#define HOTARU_FIX_STATS 1
++#endif
++
++/* Audio payload positions and transport packet IDs are separate sequence spaces. */
++typedef struct chiaki_lab_audio_t
++{
++	uint32_t packets, packet_dup, packet_old, packet_gap;
++	uint32_t missing, pending, recovered, fec, conceal, resync;
++	bool fec_first;
++} ChiakiLabAudio;
++
++typedef struct chiaki_lab_window_t
++{
++	uint64_t legacy_rx, legacy_lost, corrected_rx, corrected_lost;
++	uint64_t video_rx, video_missing;
++	uint32_t zero_fec_frames, duplicate, late, multi, wrapped;
++	ChiakiLabAudio audio;
++} ChiakiLabWindow;
++
+ typedef struct chiaki_packet_stats_t
+ {
+ 	ChiakiMutex mutex;
++	/* Unique forward audio positions in a single < 32768 unit reporting window. */
++	uint8_t lab_seen[4096];
++	/* Previous window holes stay provisional for one more 200 ms interval. */
++	uint8_t lab_prev_seen[4096];
++	uint16_t lab_prev_base, lab_prev_span, lab_pending;
++	uint8_t lab_prev_width;
++	ChiakiLabAudio lab_audio;
++	uint64_t lab_packet_bits;
++	uint16_t lab_packet_high;
++	bool lab_initialized;
++	bool lab_feedback, lab_fec_first;
++	uint16_t lab_base, lab_span, lab_unique;
++	uint16_t lab_packets;
++	uint8_t lab_width;
++	uint32_t lab_duplicates, lab_late, lab_multi, lab_no_fec;
+ 
+ 	// For generations of packets, i.e. where we know the number of expected packets per generation
+@@ -25,4 +62,5 @@
+ } ChiakiPacketStats;
+ 
++CHIAKI_EXPORT int chiaki_lab_mode(void);
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_packet_stats_init(ChiakiPacketStats *stats);
+ CHIAKI_EXPORT void chiaki_packet_stats_fini(ChiakiPacketStats *stats);
+@@ -30,4 +68,9 @@
+ CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost);
+ CHIAKI_EXPORT void chiaki_packet_stats_push_seq(ChiakiPacketStats *stats, ChiakiSeqNum16 seq_num);
++CHIAKI_EXPORT void chiaki_lab_audio_datagram(ChiakiPacketStats *stats, ChiakiSeqNum16 index, ChiakiSeqNum16 first, uint8_t units);
++CHIAKI_EXPORT void chiaki_lab_audio_playout(ChiakiPacketStats *stats, bool fec, bool conceal, bool resync);
++CHIAKI_EXPORT void chiaki_lab_push_audio(ChiakiPacketStats *stats, ChiakiSeqNum16 first, uint8_t units);
++CHIAKI_EXPORT void chiaki_lab_push_video(ChiakiPacketStats *stats, uint64_t received, uint64_t lost, bool zero_fec);
++CHIAKI_EXPORT void chiaki_lab_read(ChiakiPacketStats *stats, bool reset, ChiakiLabWindow *w);
+ CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost);
+ 
+diff --git a/lib/include/chiaki/reorderqueue.h b/lib/include/chiaki/reorderqueue.h
+--- a/lib/include/chiaki/reorderqueue.h
++++ b/lib/include/chiaki/reorderqueue.h
+@@ -108,5 +108,5 @@
+ 
+ /**
+- * Peek the element at a specific index inside the queue.
++ * Peek the element at a specific index inside the queue. Both output pointers are optional.
+  *
+  * @param index Offset to be added to the begin sequence number, this is NOT a sequence number itself! (0 <= index < count)
+diff --git a/lib/include/chiaki/session.h b/lib/include/chiaki/session.h
+--- a/lib/include/chiaki/session.h
++++ b/lib/include/chiaki/session.h
+@@ -172,4 +172,5 @@
+ 	CHIAKI_EVENT_TRIGGER_INTENSITY,
+ 	CHIAKI_EVENT_VIDEO_FEC_FAILURE,
++	CHIAKI_EVENT_VIDEO_IDR_RETRY_SENT, /* while skipping a P-frame, no new FEC failure */
+ } ChiakiEventType;
+ 
+diff --git a/lib/include/chiaki/takion.h b/lib/include/chiaki/takion.h
+--- a/lib/include/chiaki/takion.h
++++ b/lib/include/chiaki/takion.h
+@@ -154,4 +154,17 @@
+ 
+ 	ChiakiReorderQueue data_queue;
++	/* Owned by Takion's receive thread only. */
++	uint64_t lab_video_clock;
++	unsigned lab_video_packets, lab_timeouts, lab_skips, lab_late, lab_old, lab_depth;
++	unsigned lab_budget_ms, lab_stable, lab_late_returns, lab_near_returns;
++	bool lab_adaptive;
++	uint64_t lab_last_recv_us, lab_gap_us, lab_jitter_sum_us;
++	unsigned lab_jitter_count;
++	/* Recently skipped packet indices, indexed by low bits and tagged for wrap. */
++	struct {
++		uint32_t at_ms;
++		uint16_t index;
++		bool pending;
++	} lab_skipped[256];
+ 	ChiakiReorderQueue video_queue;
+ 	bool video_queue_initialized;
+diff --git a/lib/include/chiaki/videoreceiver.h b/lib/include/chiaki/videoreceiver.h
+--- a/lib/include/chiaki/videoreceiver.h
++++ b/lib/include/chiaki/videoreceiver.h
+@@ -40,4 +40,9 @@
+ 	uint64_t idr_request_last_ms; // when the IDR being waited for was last requested
+ 	ChiakiMutex frames_lost_mutex;
++	/* Receive-thread diagnostics. Missing frames have no known on-wire unit count. */
++	uint64_t lab_frame_clock;
++	bool lab_frame_valid;
++	unsigned lab_missing, lab_recovered, lab_fec_ok, lab_fec_fail;
++	unsigned lab_idr_sent, lab_idr_wait_drop, lab_ref_failed;
+ } ChiakiVideoReceiver;
+ 
+diff --git a/lib/src/audioreceiver.c b/lib/src/audioreceiver.c
+--- a/lib/src/audioreceiver.c
++++ b/lib/src/audioreceiver.c
+@@ -8,9 +8,9 @@
+ 
+ #define CHIAKI_AUDIO_JITTER_PREFILL 3
+-#define CHIAKI_AUDIO_JITTER_BUFFER_SIZE 8
++#define CHIAKI_AUDIO_CONCEAL_LIMIT 8 /* cap PLC after a discontinuity */
+ 
+ static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, bool is_haptics, uint8_t *buf, size_t buf_size);
+ static void chiaki_audio_receiver_clear_jitter_buffer(ChiakiAudioReceiver *audio_receiver);
+-static bool chiaki_audio_receiver_store_audio_frame_locked(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, const uint8_t *buf, size_t buf_size);
++static bool chiaki_audio_receiver_store_audio_frame_locked(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, const uint8_t *buf, size_t buf_size, bool is_fec);
+ static int chiaki_audio_receiver_find_audio_slot(const ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index);
+ static int chiaki_audio_receiver_find_oldest_audio_slot(const ChiakiAudioReceiver *audio_receiver);
+@@ -22,4 +22,5 @@
+ 	audio_receiver->log = session->log;
+ 	audio_receiver->packet_stats = packet_stats;
++	audio_receiver->lab_fec_first = !packet_stats || packet_stats->lab_fec_first;
+ 
+ 	audio_receiver->frame_index_prev = 0;
+@@ -119,22 +120,45 @@
+ 		audio_receiver->frame_index_startup = false;
+ 
++	if(audio_receiver->packet_stats && !packet->is_haptics)
++		chiaki_lab_audio_datagram(audio_receiver->packet_stats, packet->packet_index, packet->frame_index, source_units_count);
++
++	/* Stage every unit under one lock. Releasing before the redundant tail is
++	 * available can synthesize silence for a frame carried in this very packet. */
++	if(!packet->is_haptics && chiaki_mutex_lock(&audio_receiver->mutex) != CHIAKI_ERR_SUCCESS)
++		return;
+ 	for(size_t i = 0; i < source_units_count + fec_units_count; i++)
+ 	{
++		bool is_fec = i >= source_units_count;
+ 		ChiakiSeqNum16 frame_index;
+-		if(i < source_units_count)
++		if(!is_fec)
+ 			frame_index = packet->frame_index + i;
+ 		else
+ 		{
+ 			size_t fec_index = i - source_units_count;
+-			if(audio_receiver->frame_index_startup && packet->frame_index + fec_index < fec_units_count + 1)
++			if(audio_receiver->frame_index_startup && packet->frame_index + fec_index < (size_t)fec_units_count + 1)
+ 				continue;
+ 			frame_index = packet->frame_index - fec_units_count + fec_index;
+ 		}
+ 
+-		chiaki_audio_receiver_frame(audio_receiver, frame_index, packet->is_haptics, packet->data + unit_size * i, unit_size);
+-	}
+-
+-	if(audio_receiver->packet_stats)
+-		chiaki_packet_stats_push_seq(audio_receiver->packet_stats, packet->frame_index);
++		uint8_t *data = packet->data + unit_size * i;
++		if(packet->is_haptics)
++			chiaki_audio_receiver_frame(audio_receiver, frame_index, true, data, unit_size);
++		else if(!audio_receiver->next_frame_index_valid || !chiaki_seq_num_16_lt(frame_index, audio_receiver->next_frame_index))
++		{
++			bool stored = chiaki_audio_receiver_store_audio_frame_locked(audio_receiver, frame_index, data, unit_size, is_fec);
++			if(stored && !audio_receiver->lab_fec_first)
++			{
++				/* Compatibility mode drains each source before the redundant tail. */
++				chiaki_mutex_unlock(&audio_receiver->mutex);
++				chiaki_audio_receiver_frame(audio_receiver, 0, false, NULL, 0);
++				if(chiaki_mutex_lock(&audio_receiver->mutex) != CHIAKI_ERR_SUCCESS) return;
++			}
++		}
++	}
++	if(!packet->is_haptics)
++	{
++		chiaki_mutex_unlock(&audio_receiver->mutex);
++		chiaki_audio_receiver_frame(audio_receiver, 0, false, NULL, 0);
++	}
+ }
+ 
+@@ -148,4 +172,5 @@
+ 		size_t deliver_buf_size = 0;
+ 		bool deliver_owned_buf = false;
++		bool is_fec = false, conceal = false, resync = false;
+ 
+ 		ChiakiErrorCode err = chiaki_mutex_lock(&audio_receiver->mutex);
+@@ -177,15 +202,4 @@
+ 		}
+ 
+-		if(buf)
+-		{
+-			if(audio_receiver->next_frame_index_valid && chiaki_seq_num_16_lt(frame_index, audio_receiver->next_frame_index))
+-				goto unlock_and_exit;
+-
+-			if(!chiaki_audio_receiver_store_audio_frame_locked(audio_receiver, frame_index, buf, buf_size))
+-				goto unlock_and_exit;
+-			buf = NULL;
+-			buf_size = 0;
+-		}
+-
+ 		if(!audio_receiver->playback_started && audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
+ 		{
+@@ -209,4 +223,5 @@
+ 				deliver_buf_size = audio_receiver->jitter_buffer[slot].buf_size;
+ 				deliver_owned_buf = true;
++				is_fec = audio_receiver->jitter_buffer[slot].is_fec;
+ 				audio_receiver->jitter_buffer[slot].buf = NULL;
+ 				audio_receiver->jitter_buffer[slot].buf_size = 0;
+@@ -222,16 +237,18 @@
+ 				bool newer_audio_buffered = oldest >= 0
+ 					&& chiaki_seq_num_16_gt(audio_receiver->jitter_buffer[oldest].frame_index, audio_receiver->next_frame_index);
++				/* With a short gap, wait for up to three newer frame positions.
++				 * Keep a discontinuity from generating an unbounded PLC burst. */
+ 				bool can_conceal_loss = false;
+ 				if(newer_audio_buffered && newest >= 0)
+ 				{
+-					if(audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
++					uint16_t gap = (uint16_t)(audio_receiver->jitter_buffer[oldest].frame_index - audio_receiver->next_frame_index);
++					uint16_t ahead = (uint16_t)(audio_receiver->jitter_buffer[newest].frame_index - audio_receiver->next_frame_index);
++					if(gap > CHIAKI_AUDIO_CONCEAL_LIMIT)
+ 					{
+-						ChiakiSeqNum16 required_lookahead = audio_receiver->next_frame_index + CHIAKI_AUDIO_JITTER_PREFILL;
+-						can_conceal_loss = chiaki_seq_num_16_gt(audio_receiver->jitter_buffer[newest].frame_index, required_lookahead - 1);
++						audio_receiver->next_frame_index = audio_receiver->jitter_buffer[oldest].frame_index;
++						resync = true;
+ 					}
+-					else
+-					{
+-						can_conceal_loss = true;
+-					}
++					else can_conceal_loss = ahead >= CHIAKI_AUDIO_JITTER_PREFILL ||
++						(!audio_receiver->lab_fec_first && audio_receiver->jitter_buffer_count < CHIAKI_AUDIO_JITTER_PREFILL);
+ 				}
+ 				if(can_conceal_loss)
+@@ -240,4 +257,5 @@
+ 					frame_cb_user = audio_receiver->session->audio_sink.user;
+ 					deliver_buf = NULL;
++					conceal = true;
+ 					deliver_buf_size = 0;
+ 					audio_receiver->frame_index_prev = audio_receiver->next_frame_index;
+@@ -247,5 +265,4 @@
+ 		}
+ 
+-unlock_and_exit:
+ 		err = chiaki_mutex_unlock(&audio_receiver->mutex);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+@@ -257,7 +274,13 @@
+ 		}
+ 
++		if(audio_receiver->packet_stats && (resync || (frame_cb && (is_fec || conceal))))
++			chiaki_lab_audio_playout(audio_receiver->packet_stats, is_fec, conceal, resync);
++		if(resync)
++			continue;
+ 		if(!frame_cb)
++		{
++			if(deliver_owned_buf) free(deliver_buf);
+ 			return;
+-
++		}
+ 		frame_cb(deliver_buf, deliver_buf_size, frame_cb_user);
+ 		if(deliver_owned_buf)
+@@ -316,8 +339,19 @@
+ }
+ 
+-static bool chiaki_audio_receiver_store_audio_frame_locked(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, const uint8_t *buf, size_t buf_size)
+-{
+-	if(chiaki_audio_receiver_find_audio_slot(audio_receiver, frame_index) >= 0)
+-		return false;
++static bool chiaki_audio_receiver_store_audio_frame_locked(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, const uint8_t *buf, size_t buf_size, bool is_fec)
++{
++	int existing = chiaki_audio_receiver_find_audio_slot(audio_receiver, frame_index);
++	if(existing >= 0)
++	{
++		if(is_fec || !audio_receiver->jitter_buffer[existing].is_fec) return false;
++		uint8_t *copy = malloc(buf_size);
++		if(!copy) return false;
++		memcpy(copy, buf, buf_size);
++		free(audio_receiver->jitter_buffer[existing].buf);
++		audio_receiver->jitter_buffer[existing].buf = copy;
++		audio_receiver->jitter_buffer[existing].buf_size = buf_size;
++		audio_receiver->jitter_buffer[existing].is_fec = false;
++		return true;
++	}
+ 
+ 	int free_slot = -1;
+@@ -356,4 +390,5 @@
+ 
+ 	audio_receiver->jitter_buffer[free_slot].occupied = true;
++	audio_receiver->jitter_buffer[free_slot].is_fec = is_fec;
+ 	audio_receiver->jitter_buffer[free_slot].frame_index = frame_index;
+ 	audio_receiver->jitter_buffer[free_slot].buf = copy;
+diff --git a/lib/src/congestioncontrol.c b/lib/src/congestioncontrol.c
+--- a/lib/src/congestioncontrol.c
++++ b/lib/src/congestioncontrol.c
+@@ -4,4 +4,23 @@
+ 
+ #define CONGESTION_CONTROL_INTERVAL_MS 200
++
++/* Apply the exact same reporting cap and integer conversion to both estimates.
++ * Only the selected result is sent. Count a failed send separately. */
++static ChiakiTakionCongestionPacket lab_feedback_packet(uint64_t received, uint64_t lost, double cap,
++	double *raw_fraction, bool *clamped)
++{
++	ChiakiTakionCongestionPacket packet = { 0 };
++	uint64_t total = received + lost;
++	*raw_fraction = total ? (double)lost / total : 0;
++	*clamped = *raw_fraction > cap;
++	if(*clamped)
++	{
++		lost = (uint64_t)(total * cap);
++		received = total - lost;
++	}
++	packet.received = (uint16_t)(received > UINT16_MAX ? UINT16_MAX : received);
++	packet.lost = (uint16_t)(lost > UINT16_MAX ? UINT16_MAX : lost);
++	return packet;
++}
+ 
+ static void *congestion_control_thread_func(void *user)
+@@ -14,4 +33,12 @@
+ 		return NULL;
+ 
++	unsigned id = 0;
++	const bool corrected = control->stats->lab_feedback;
++	unsigned windows = 0, clamped = 0, errors = 0, divergent = 0;
++	unsigned a_rx = 0, a_lost = 0, b_rx = 0, b_lost = 0;
++	ChiakiLabAudio audio = { 0 };
++	uint64_t legacy_rx = 0, legacy_lost = 0, corrected_rx = 0, corrected_lost = 0;
++	uint64_t vrecv = 0, vmiss = 0;
++	unsigned sent_rx = 0, sent_loss = 0, no_fec = 0, duplicate = 0, late = 0, multi = 0, wrap = 0;
+ 	while(true)
+ 	{
+@@ -20,22 +47,70 @@
+ 			break;
+ 
+-		uint64_t received;
+-		uint64_t lost;
+-		chiaki_packet_stats_get(control->stats, true, &received, &lost);
+-		ChiakiTakionCongestionPacket packet = { 0 };
+-		uint64_t total = received + lost;
+-		control->packet_loss = total > 0 ? (double)lost / total : 0;
+-		if(control->packet_loss > control->packet_loss_max)
+-		{
+-			CHIAKI_LOGD(control->takion->log, "Clamping reported packet loss: measured=%.1f%% reported_max=%.1f%%",
+-				control->packet_loss * 100.0, control->packet_loss_max * 100.0);
+-			lost = total * control->packet_loss_max;
+-			received = total - lost;
+-		}
+-		packet.received = (uint16_t)received;
+-		packet.lost = (uint16_t)lost;
++		ChiakiLabWindow w;
++		chiaki_lab_read(control->stats, true, &w);
++		if(w.legacy_rx != w.corrected_rx || w.legacy_lost != w.corrected_lost) divergent++;
++		legacy_rx += w.legacy_rx;
++		if(!w.wrapped) legacy_lost += w.legacy_lost; /* preserve the original non-wrap diagnostic field */
++		corrected_rx += w.corrected_rx;
++		corrected_lost += w.corrected_lost;
++		vrecv += w.video_rx;
++		vmiss += w.video_missing;
++		no_fec += w.zero_fec_frames;
++		duplicate += w.duplicate;
++		late += w.late;
++		multi += w.multi;
++		wrap += w.wrapped;
++		audio.packets += w.audio.packets;
++		audio.packet_dup += w.audio.packet_dup;
++		audio.packet_old += w.audio.packet_old;
++		audio.packet_gap += w.audio.packet_gap;
++		audio.missing += w.audio.missing;
++		audio.pending = w.audio.pending; /* gauge, not an event count */
++		audio.recovered += w.audio.recovered;
++		audio.fec += w.audio.fec;
++		audio.conceal += w.audio.conceal;
++		audio.resync += w.audio.resync;
++
++		double loss_a, loss_b;
++		bool clamp_a, clamp_b;
++		ChiakiTakionCongestionPacket a = lab_feedback_packet(w.legacy_rx, w.legacy_lost,
++			control->packet_loss_max, &loss_a, &clamp_a);
++		ChiakiTakionCongestionPacket b = lab_feedback_packet(w.corrected_rx, w.corrected_lost,
++			control->packet_loss_max, &loss_b, &clamp_b);
++		a_rx += a.received;
++		a_lost += a.lost;
++		b_rx += b.received;
++		b_lost += b.lost;
++		control->packet_loss = corrected ? loss_b : loss_a;
++		clamped += corrected ? clamp_b : clamp_a;
++		ChiakiTakionCongestionPacket packet = corrected ? b : a;
+ 		CHIAKI_LOGV(control->takion->log, "Sending Congestion Control Packet, received: %u, lost: %u",
+ 			(unsigned int)packet.received, (unsigned int)packet.lost);
+-		chiaki_takion_send_congestion(control->takion, &packet);
++		if(chiaki_takion_send_congestion(control->takion, &packet) != CHIAKI_ERR_SUCCESS) errors++;
++		else { sent_rx += packet.received; sent_loss += packet.lost; }
++		if(++windows == 5)
++		{
++			++id;
++			CHIAKI_LOGI(control->takion->log, "HL cc fix=%u windows=%u different=%u clamped=%u failures=%u "
++				"old_rx=%llu old_lost_no_wrap=%llu new_rx=%llu new_lost=%llu sent_rx=%u sent_lost=%u "
++				"id=%u a_rx=%u a_lost=%u b_rx=%u b_lost=%u",
++				(unsigned)corrected, windows, divergent, clamped, errors,
++				(unsigned long long)legacy_rx, (unsigned long long)legacy_lost,
++				(unsigned long long)corrected_rx, (unsigned long long)corrected_lost, sent_rx, sent_loss,
++				id, a_rx, a_lost, b_rx, b_lost);
++			CHIAKI_LOGI(control->takion->log, "HL sources video_rx=%llu video_miss=%llu zero_fec=%u "
++				"duplicate=%u late=%u multi=%u wrap=%u id=%u", (unsigned long long)vrecv, (unsigned long long)vmiss,
++				no_fec, duplicate, late, multi, wrap, id);
++			CHIAKI_LOGI(control->takion->log, "HL audio id=%u packets=%u packet_dup=%u packet_old=%u packet_gap=%u "
++				"frame_dup=%u frame_late=%u missing=%u pending=%u recovered=%u fec=%u conceal=%u resync=%u fec_first=%u",
++				id, audio.packets, audio.packet_dup, audio.packet_old, audio.packet_gap,
++				duplicate, late, audio.missing, audio.pending, audio.recovered, audio.fec, audio.conceal,
++				audio.resync, (unsigned)w.audio.fec_first);
++			audio = (ChiakiLabAudio){ 0 };
++			a_rx = a_lost = b_rx = b_lost = 0;
++			windows = clamped = errors = divergent = 0;
++			legacy_rx = legacy_lost = corrected_rx = corrected_lost = vrecv = vmiss = 0;
++			sent_rx = sent_loss = no_fec = duplicate = late = multi = wrap = 0;
++		}
+ 	}
+ 
+diff --git a/lib/src/frameprocessor.c b/lib/src/frameprocessor.c
+--- a/lib/src/frameprocessor.c
++++ b/lib/src/frameprocessor.c
+@@ -49,4 +49,5 @@
+ 	frame_processor->buf_size_per_unit = 0;
+ 	frame_processor->buf_stride_per_unit = 0;
++	frame_processor->lab_no_wire_fec = false;
+ 	frame_processor->units_source_expected = 0;
+ 	frame_processor->units_fec_expected = 0;
+@@ -75,4 +76,5 @@
+ 	frame_processor->flushed = false;
+ 	frame_processor->units_source_expected = packet->units_in_frame_total - packet->units_in_frame_fec;
++	frame_processor->lab_no_wire_fec = packet->units_in_frame_fec == 0;
+ 	frame_processor->units_fec_expected = packet->units_in_frame_fec;
+ 	if(frame_processor->units_fec_expected < 1)
+@@ -201,5 +203,5 @@
+ 	uint64_t received = frame_processor->units_source_received + frame_processor->units_fec_received;
+ 	uint64_t expected = frame_processor->units_source_expected + frame_processor->units_fec_expected;
+-	chiaki_packet_stats_push_generation(packet_stats, received, expected - received);
++	chiaki_lab_push_video(packet_stats, received, expected - received, frame_processor->lab_no_wire_fec);
+ }
+ 
+@@ -275,4 +277,7 @@
+ 	if(frame_processor->units_source_expected == 0 || frame_processor->flushed)
+ 		return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED;
++	/* After flush, late parity may still improve the reception counters, but it
++	 * must not modify the assembled output or trigger a second decode. */
++	frame_processor->flushed = true;
+ 
+ 	//CHIAKI_LOGD(NULL, "source: %u, fec: %u",
+@@ -283,5 +288,7 @@
+ 	if(frame_processor->units_source_received < frame_processor->units_source_expected)
+ 	{
+-		ChiakiErrorCode err = chiaki_frame_processor_fec(frame_processor);
++		unsigned missing = frame_processor->units_source_expected - frame_processor->units_source_received;
++		ChiakiErrorCode err = (frame_processor->lab_no_wire_fec || missing > frame_processor->units_fec_received)
++				? CHIAKI_ERR_FEC_FAILED : chiaki_frame_processor_fec(frame_processor);
+ 		if(err == CHIAKI_ERR_SUCCESS)
+ 			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS;
+diff --git a/lib/src/packetstats.c b/lib/src/packetstats.c
+--- a/lib/src/packetstats.c
++++ b/lib/src/packetstats.c
+@@ -4,7 +4,16 @@
+ #include <chiaki/log.h>
+ #include <assert.h>
++#include <string.h>
++#include <stdlib.h>
++
++CHIAKI_EXPORT int chiaki_lab_mode(void) { return HOTARU_FIX_STATS; }
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_packet_stats_init(ChiakiPacketStats *stats)
+ {
++	memset(stats, 0, sizeof(*stats));
++	const char *feedback = getenv("HOTARU_LAB_FEEDBACK");
++	stats->lab_feedback = feedback ? strcmp(feedback, "0") != 0 : HOTARU_FIX_STATS != 0;
++	const char *fec = getenv("HOTARU_LAB_AUDIO_FEC");
++	stats->lab_fec_first = !fec || strcmp(fec, "0") != 0;
+ 	ChiakiErrorCode err = chiaki_mutex_init(&stats->mutex, false);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+@@ -30,4 +39,17 @@
+ 	stats->gen_received = 0;
+ 	stats->gen_lost = 0;
++	stats->lab_prev_base = stats->lab_base;
++	stats->lab_prev_span = stats->lab_span;
++	stats->lab_prev_width = stats->lab_width;
++	stats->lab_pending = stats->lab_span - stats->lab_unique;
++	if(stats->lab_pending)
++		memcpy(stats->lab_prev_seen, stats->lab_seen, (size_t)(stats->lab_span >> 3) + 1);
++	stats->lab_base = (uint16_t)(stats->lab_base + stats->lab_span);
++	memset(&stats->lab_audio, 0, sizeof(stats->lab_audio));
++	stats->lab_span = stats->lab_unique = 0;
++	stats->lab_width = 0;
++	stats->lab_packets = 0;
++	stats->lab_duplicates = stats->lab_late = stats->lab_multi = stats->lab_no_fec = 0;
++	memset(stats->lab_seen, 0, sizeof(stats->lab_seen));
+ 	stats->seq_min = stats->seq_max;
+ 	stats->seq_received = 0;
+@@ -38,46 +60,160 @@
+ 	chiaki_mutex_lock(&stats->mutex);
+ 	reset_stats(stats);
++	stats->lab_pending = 0; /* explicit reset, not a feedback tick */
+ 	chiaki_mutex_unlock(&stats->mutex);
+ }
+ 
+-CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost)
++CHIAKI_EXPORT void chiaki_lab_push_video(ChiakiPacketStats *stats, uint64_t received, uint64_t lost, bool zero_fec)
+ {
+ 	chiaki_mutex_lock(&stats->mutex);
+ 	stats->gen_received += received;
+ 	stats->gen_lost += lost;
++	if(zero_fec && lost) stats->lab_no_fec++;
+ 	chiaki_mutex_unlock(&stats->mutex);
+ }
+ 
++CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost)
++{
++	chiaki_lab_push_video(stats, received, lost, false);
++}
++
++static void push_audio_locked(ChiakiPacketStats *s, ChiakiSeqNum16 first, uint8_t units)
++{
++	/* Original estimator, serialized with the read/reset for both variants. */
++	s->seq_received++;
++	if(chiaki_seq_num_16_gt(first, s->seq_max)) s->seq_max = first;
++	if(units > 1) s->lab_multi++;
++	if(units && !s->lab_initialized)
++	{
++		s->lab_base = (uint16_t)(first - 1);
++		s->lab_initialized = true;
++	}
++	uint16_t unique_before = s->lab_unique;
++	bool new_packet = false, advanced = false;
++	for(unsigned i = 0; i < units; i++)
++	{
++		uint16_t pos = (uint16_t)(first + i - s->lab_base);
++		if(!pos || pos >= 32768)
++		{
++			s->lab_late++;
++			uint16_t prev = (uint16_t)(first + i - s->lab_prev_base);
++			if(s->lab_pending && prev && prev <= s->lab_prev_span)
++			{
++				uint8_t *bits = &s->lab_prev_seen[prev >> 3];
++				uint8_t mask = (uint8_t)(1u << (prev & 7));
++				if(!(*bits & mask))
++				{
++					*bits |= mask;
++					s->lab_pending--;
++					s->lab_audio.recovered++;
++					new_packet = true;
++				}
++			}
++			continue;
++		}
++		unsigned char *b = &s->lab_seen[pos >> 3];
++		unsigned char mask = (unsigned char)(1u << (pos & 7));
++		if(*b & mask) { s->lab_duplicates++; continue; }
++		*b |= mask;
++		new_packet = advanced = true;
++		s->lab_unique++;
++		if(pos > s->lab_span) s->lab_span = pos;
++	}
++	if(advanced)
++	{
++		/* Track variable-width payloads separately from old arrivals. */
++		if(!unique_before)
++			s->lab_width = units;
++		else if(s->lab_width != units)
++			s->lab_width = 0;
++	}
++	if(new_packet) s->lab_packets++;
++}
++
++CHIAKI_EXPORT void chiaki_lab_push_audio(ChiakiPacketStats *s, ChiakiSeqNum16 first, uint8_t units)
++{
++	chiaki_mutex_lock(&s->mutex);
++	push_audio_locked(s, first, units);
++	chiaki_mutex_unlock(&s->mutex);
++}
++
++CHIAKI_EXPORT void chiaki_lab_audio_datagram(ChiakiPacketStats *s, ChiakiSeqNum16 index, ChiakiSeqNum16 first, uint8_t units)
++{
++	chiaki_mutex_lock(&s->mutex);
++	s->lab_audio.packets++;
++	/* A 64-packet rolling history is diagnostic only. Forward jumps do not imply loss. */
++	uint16_t ahead = (uint16_t)(index - s->lab_packet_high);
++	if(!s->lab_packet_bits)
++	{
++		s->lab_packet_high = index;
++		s->lab_packet_bits = 1;
++	}
++	else if(ahead && ahead < 32768)
++	{
++		s->lab_audio.packet_gap += ahead - 1;
++		s->lab_packet_bits = ahead >= 64 ? 1 : (s->lab_packet_bits << ahead) | 1;
++		s->lab_packet_high = index;
++	}
++	else
++	{
++		uint16_t back = (uint16_t)(s->lab_packet_high - index);
++		uint64_t bit = back < 64 ? (UINT64_C(1) << back) : 0;
++		if(s->lab_packet_bits & bit) s->lab_audio.packet_dup++;
++		else s->lab_audio.packet_old++;
++		s->lab_packet_bits |= bit;
++	}
++	push_audio_locked(s, first, units);
++	chiaki_mutex_unlock(&s->mutex);
++}
++
++CHIAKI_EXPORT void chiaki_lab_audio_playout(ChiakiPacketStats *s, bool fec, bool conceal, bool resync)
++{
++	chiaki_mutex_lock(&s->mutex);
++	s->lab_audio.fec += fec;
++	s->lab_audio.conceal += conceal;
++	s->lab_audio.resync += resync;
++	chiaki_mutex_unlock(&s->mutex);
++}
++
+ CHIAKI_EXPORT void chiaki_packet_stats_push_seq(ChiakiPacketStats *stats, ChiakiSeqNum16 seq_num)
+ {
+-	stats->seq_received++;
+-	if(chiaki_seq_num_16_gt(seq_num, stats->seq_max))
+-		stats->seq_max = seq_num;
+-}
+-
+-CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost)
+-{
+-	chiaki_mutex_lock(&stats->mutex);
+-
+-	// gen
+-	*received = stats->gen_received;
+-	*lost = stats->gen_lost;
+-
+-	//CHIAKI_LOGD(NULL, "gen received: %llu, lost: %llu",
+-	//		(unsigned long long)stats->gen_received,
+-	//		(unsigned long long)stats->gen_lost);
+-
+-	// seq
+-	uint64_t seq_diff = stats->seq_max - stats->seq_min; // overflow on purpose if max < min
+-	uint64_t seq_lost = stats->seq_received > seq_diff ? seq_diff : seq_diff - stats->seq_received;
+-	*received += stats->seq_received;
+-	*lost += seq_lost;
+-
+-	//CHIAKI_LOGD(NULL, "seq received: %llu, lost: %llu",
+-	//		(unsigned long long)stats->seq_received,
+-	//		(unsigned long long)seq_lost);
+-
+-	if(reset)
+-		reset_stats(stats);
+-	chiaki_mutex_unlock(&stats->mutex);
+-}
++	chiaki_lab_push_audio(stats, seq_num, 1);
++}
++
++CHIAKI_EXPORT void chiaki_lab_read(ChiakiPacketStats *s, bool reset, ChiakiLabWindow *w)
++{
++	chiaki_mutex_lock(&s->mutex);
++	/* The comparison retains upstream overlap behaviour but never its wrap underflow. */
++	uint64_t span = (uint16_t)(s->seq_max - s->seq_min);
++	uint64_t old_missing = s->seq_received > span ? span : span - s->seq_received;
++	w->legacy_rx = s->gen_received + s->seq_received;
++	w->legacy_lost = s->gen_lost + old_missing;
++	w->video_rx = s->gen_received;
++	w->video_missing = s->gen_lost - s->lab_no_fec;
++	/* Count a datagram carrying several source units only once. For variable-width
++	 * packets use one packet per missing unit as an upper bound, not ground truth. */
++	/* Only finalise holes left open at the previous feedback boundary. */
++	unsigned missing = s->lab_pending;
++	unsigned width = s->lab_prev_width ? s->lab_prev_width : 1;
++	w->audio = s->lab_audio;
++	w->audio.fec_first = s->lab_fec_first;
++	w->audio.missing = missing;
++	w->audio.pending = s->lab_span - s->lab_unique;
++	w->corrected_rx = s->gen_received + s->lab_packets;
++	w->corrected_lost = w->video_missing + (missing + width - 1) / width;
++	w->zero_fec_frames = s->lab_no_fec;
++	w->duplicate = s->lab_duplicates;
++	w->late = s->lab_late;
++	w->multi = s->lab_multi;
++	w->wrapped = s->seq_max < s->seq_min;
++	if(reset) reset_stats(s);
++	chiaki_mutex_unlock(&s->mutex);
++}
++
++CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *s, bool reset, uint64_t *received, uint64_t *lost)
++{
++	ChiakiLabWindow w;
++	chiaki_lab_read(s, reset, &w);
++	*received = s->lab_feedback ? w.corrected_rx : w.legacy_rx;
++	*lost = s->lab_feedback ? w.corrected_lost : w.legacy_lost;
++}
+diff --git a/lib/src/reorderqueue.c b/lib/src/reorderqueue.c
+--- a/lib/src/reorderqueue.c
++++ b/lib/src/reorderqueue.c
+@@ -35,5 +35,5 @@
+ static bool seq_num_##bits##_gt(uint64_t a, uint64_t b) { return chiaki_seq_num_##bits##_gt((ChiakiSeqNum##bits)a, (ChiakiSeqNum##bits)b); } \
+ static bool seq_num_##bits##_lt(uint64_t a, uint64_t b) { return chiaki_seq_num_##bits##_lt((ChiakiSeqNum##bits)a, (ChiakiSeqNum##bits)b); } \
+-static uint64_t seq_num_##bits##_add(uint64_t a, uint64_t b) { return (uint64_t)((ChiakiSeqNum##bits)a + (ChiakiSeqNum##bits)b); } \
++static uint64_t seq_num_##bits##_add(uint64_t a, uint64_t b) { return (uint64_t)(ChiakiSeqNum##bits)(a + b); } \
+ \
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_reorder_queue_init_##bits(ChiakiReorderQueue *queue, size_t size_exp, ChiakiSeqNum##bits seq_num_start) \
+@@ -168,6 +168,8 @@
+ 		return false;
+ 
+-	*seq_num = seq_num_val;
+-	*user = entry->user;
++	if(seq_num)
++		*seq_num = seq_num_val;
++	if(user)
++		*user = entry->user;
+ 	return true;
+ }
+diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
+--- a/lib/src/streamconnection.c
++++ b/lib/src/streamconnection.c
+@@ -694,4 +694,16 @@
+ 	{
+ 		tkproto_ConnectionQualityPayload q = msg.connection_quality_payload;
++		/* Protocol values, not inferred units. Presence bits follow the protobuf field numbers. */
++		if(msg.has_connection_quality_payload)
++		{
++			unsigned mask = (q.has_target_bitrate ? 1u : 0u) | (q.has_upstream_bitrate ? 2u : 0u)
++				| (q.has_upstream_loss ? 4u : 0u) | (q.has_disable_upstream_audio ? 8u : 0u)
++				| (q.has_rtt ? 16u : 0u) | (q.has_loss ? 32u : 0u);
++			CHIAKI_LOGI(stream_connection->log, "HL quality mask=%u target=%u upstream=%u upstream_loss=%.6g "
++				"rtt=%.6g loss=%llu", mask, q.has_target_bitrate ? (unsigned)q.target_bitrate : 0u,
++				q.has_upstream_bitrate ? (unsigned)q.upstream_bitrate : 0u,
++				q.has_upstream_loss ? (double)q.upstream_loss : 0.0, q.has_rtt ? q.rtt : 0.0,
++				q.has_loss ? (unsigned long long)q.loss : 0ULL);
++		}
+ 		CHIAKI_LOGV(
+ 			stream_connection->log,
+diff --git a/lib/src/takion.c b/lib/src/takion.c
+--- a/lib/src/takion.c
++++ b/lib/src/takion.c
+@@ -11,4 +11,5 @@
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <errno.h>
+ #include <string.h>
+@@ -45,5 +46,9 @@
+ #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
+ #define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
+-#define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
++#define TAKION_AV_DEFAULT_MS 16u // ~1 frame at 60fps
++#define TAKION_AV_MAX_MS 32u
++#define TAKION_AV_MIN_MS 8u
++#define TAKION_AV_REPORT_US 2000000u
++#define TAKION_AV_LATE_MS 500u
+ 
+ #define TAKION_POSTPONE_PACKETS_SIZE 32
+@@ -971,7 +976,85 @@
+ }
+ 
++static void takion_lab_init(ChiakiTakion *takion, const char *value)
++{
++	takion->lab_video_clock = 0;
++	takion->lab_video_packets = takion->lab_timeouts = takion->lab_skips = 0;
++	takion->lab_late = takion->lab_old = takion->lab_depth = 0;
++	takion->lab_late_returns = takion->lab_near_returns = takion->lab_stable = 0;
++	takion->lab_last_recv_us = takion->lab_jitter_sum_us = 0;
++	takion->lab_gap_us = UINT64_MAX;
++	takion->lab_jitter_count = 0;
++	memset(takion->lab_skipped, 0, sizeof(takion->lab_skipped));
++	takion->lab_adaptive = value && strcmp(value, "0") == 0;
++	takion->lab_budget_ms = TAKION_AV_DEFAULT_MS;
++	if(value && strcmp(value, "8") == 0) takion->lab_budget_ms = TAKION_AV_MIN_MS;
++	if(value && strcmp(value, "24") == 0) takion->lab_budget_ms = 24;
++	if(value && strcmp(value, "32") == 0) takion->lab_budget_ms = TAKION_AV_MAX_MS;
++}
++
++/* Called only on timeout. A skipped index is not proof of a lost datagram. */
++static void takion_lab_skip(ChiakiTakion *takion, uint16_t begin, uint64_t count, uint32_t now_ms)
++{
++	for(uint64_t i = 0; i < count; ++i)
++	{
++		uint16_t index = (uint16_t)(begin + i);
++		unsigned slot = index & 255u;
++		takion->lab_skipped[slot].index = index;
++		takion->lab_skipped[slot].at_ms = now_ms;
++		takion->lab_skipped[slot].pending = true;
++	}
++}
++
++static void takion_lab_arrival(ChiakiTakion *takion, uint16_t index, bool old, uint64_t now_us)
++{
++	if(takion->lab_last_recv_us)
++	{
++		uint64_t gap = now_us - takion->lab_last_recv_us;
++		uint64_t prev = takion->lab_gap_us;
++		if(prev != UINT64_MAX)
++		{
++			takion->lab_jitter_sum_us += gap > prev ? gap - prev : prev - gap;
++			++takion->lab_jitter_count;
++		}
++		takion->lab_gap_us = gap;
++	}
++	takion->lab_last_recv_us = now_us;
++	if(!old)
++		return;
++	++takion->lab_old;
++	unsigned slot = index & 255u;
++	if(!takion->lab_skipped[slot].pending || takion->lab_skipped[slot].index != index)
++		return;
++	uint32_t elapsed_ms = (uint32_t)(now_us / 1000) - takion->lab_skipped[slot].at_ms;
++	takion->lab_skipped[slot].pending = false;
++	if(elapsed_ms <= TAKION_AV_LATE_MS)
++	{
++		++takion->lab_late_returns;
++		if(elapsed_ms <= 8)
++			++takion->lab_near_returns;
++	}
++}
++
++/* Only returns soon after a timeout support spending another 8 ms on future gaps.
++ * Sparse streams or quiet periods without traffic do not count as stable windows. */
++static void takion_lab_adapt(ChiakiTakion *takion)
++{
++	if(!takion->lab_adaptive)
++		return;
++	if(takion->lab_near_returns >= 2 && takion->lab_budget_ms < TAKION_AV_MAX_MS)
++		takion->lab_budget_ms += 8;
++	if(takion->lab_timeouts || takion->lab_late_returns || takion->lab_video_packets < 60)
++		takion->lab_stable = 0;
++	else if(++takion->lab_stable >= 4)
++	{
++		if(takion->lab_budget_ms > TAKION_AV_MIN_MS)
++			takion->lab_budget_ms -= 8;
++		takion->lab_stable = 0;
++	}
++}
++
+ /**
+  * Pull and dispatch all in-order entries from the given AV queue.
+- * If the head packet is missing, wait up to TAKION_AV_REORDER_TIMEOUT_US before
++ * If the head packet is missing, wait up to the configured budget before
+  * skipping it, then retry. This handles WiFi jitter without stalling on lost packets.
+  */
+@@ -1033,5 +1116,5 @@
+ 		}
+ 
+-		if(now - *head_wait_start_us <= TAKION_AV_REORDER_TIMEOUT_US)
++		if(now - *head_wait_start_us < (int64_t)takion->lab_budget_ms * 1000)
+ 			break;
+ 
+@@ -1053,4 +1136,7 @@
+ 			(unsigned long long)skipped,
+ 			(unsigned long long)queue->seq_num_add(queue->begin, skipped));
++		takion->lab_timeouts++;
++		takion->lab_skips += (unsigned)skipped;
++		takion_lab_skip(takion, (uint16_t)queue->begin, skipped, (uint32_t)(now / 1000));
+ 		queue->begin = queue->seq_num_add(queue->begin, skipped);
+ 		queue->count -= skipped;
+@@ -1083,5 +1169,5 @@
+ 			continue;
+ 
+-		int64_t remaining_us = TAKION_AV_REORDER_TIMEOUT_US - (now - head_wait_start_us);
++		int64_t remaining_us = (int64_t)takion->lab_budget_ms * 1000 - (now - head_wait_start_us);
+ 		if(remaining_us <= 0)
+ 			return 0;
+@@ -1103,4 +1189,5 @@
+ 	takion->video_queue_head_wait_start_us = 0;
+ 	takion->video_queue_head_wait_seq_num = 0;
++	takion_lab_init(takion, getenv("HOTARU_LAB_REORDER"));
+ 
+ 	uint32_t seq_num_remote_initial;
+@@ -1752,5 +1839,29 @@
+ 	entry->packet = packet;
+ 
++	/* Distinguish pre-queue old arrivals from timeouts. "ahead" is not necessarily loss. */
++	uint64_t lab_now = chiaki_time_now_monotonic_us();
++	takion_lab_arrival(takion, packet.packet_index, queue->seq_num_gt(queue->begin, packet.packet_index), lab_now);
++	if(queue->seq_num_gt(packet.packet_index, queue->begin)) takion->lab_late++;
++	takion->lab_video_packets++;
+ 	chiaki_reorder_queue_push(queue, packet.packet_index, entry);
++	unsigned depth = (unsigned)chiaki_reorder_queue_count(queue);
++	if(depth > takion->lab_depth) takion->lab_depth = depth;
++	if(!takion->lab_video_clock) takion->lab_video_clock = lab_now;
++	if(lab_now - takion->lab_video_clock >= TAKION_AV_REPORT_US)
++	{
++		unsigned jitter = takion->lab_jitter_count ?
++				(unsigned)(takion->lab_jitter_sum_us / takion->lab_jitter_count) : 0;
++		CHIAKI_LOGI(takion->log, "HL reorder ms=%llu packets=%u ahead=%u old=%u max_depth=%u timeouts=%u skipped=%u "
++				"jitter_us=%u late_returns=%u budget_ms=%u adaptive=%u",
++			(unsigned long long)((lab_now - takion->lab_video_clock) / 1000), takion->lab_video_packets,
++				takion->lab_late, takion->lab_old, takion->lab_depth, takion->lab_timeouts, takion->lab_skips,
++				jitter, takion->lab_late_returns, takion->lab_budget_ms, (unsigned)takion->lab_adaptive);
++		takion_lab_adapt(takion);
++		takion->lab_jitter_sum_us = 0;
++		takion->lab_jitter_count = takion->lab_late_returns = takion->lab_near_returns = 0;
++		takion->lab_video_packets = takion->lab_timeouts = takion->lab_skips = 0;
++		takion->lab_late = takion->lab_old = takion->lab_depth = 0;
++		takion->lab_video_clock = lab_now;
++	}
+ 	takion_av_queue_flush_with_timeout(takion, queue, head_wait, head_wait_seq_num);
+ }
+diff --git a/lib/src/videoreceiver.c b/lib/src/videoreceiver.c
+--- a/lib/src/videoreceiver.c
++++ b/lib/src/videoreceiver.c
+@@ -56,4 +56,9 @@
+ 	video_receiver->frames_lost = 0;
+ 	video_receiver->frames_lost_total = 0;
++	video_receiver->lab_frame_valid = false;
++	video_receiver->lab_frame_clock = 0;
++	video_receiver->lab_missing = video_receiver->lab_recovered = 0;
++	video_receiver->lab_fec_ok = video_receiver->lab_fec_fail = 0;
++	video_receiver->lab_idr_sent = video_receiver->lab_idr_wait_drop = video_receiver->lab_ref_failed = 0;
+ 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
+ 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
+@@ -86,5 +91,5 @@
+  * since it was last requested.
+  */
+-static void video_receiver_retry_idr_request(ChiakiVideoReceiver *video_receiver)
++static bool video_receiver_retry_idr_request(ChiakiVideoReceiver *video_receiver)
+ {
+ 	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+@@ -96,11 +101,15 @@
+ 	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
+ 	if(!due)
+-		return;
++		return false;
+ 
+ 	ChiakiErrorCode err = stream_connection_send_idr_request(&video_receiver->session->stream_connection);
+ 	if(err == CHIAKI_ERR_SUCCESS)
++	{
++		++video_receiver->lab_idr_sent;
+ 		CHIAKI_LOGI(video_receiver->log, "Still waiting for IDR frame, requested it again");
++	}
+ 	else
+ 		CHIAKI_LOGW(video_receiver->log, "Still waiting for IDR frame and the request could not be sent again: %s", chiaki_error_string(err));
++	return err == CHIAKI_ERR_SUCCESS;
+ }
+ 
+@@ -141,4 +150,39 @@
+ 		//chiaki_log_hexdump(video_receiver->log, CHIAKI_LOG_DEBUG, profile->header, profile->header_sz);
+ 	}
++}
++
++static void video_receiver_count_loss(ChiakiVideoReceiver *v, unsigned count)
++{
++	chiaki_mutex_lock(&v->frames_lost_mutex);
++	v->frames_lost += (int32_t)count;
++	v->frames_lost_total += (int32_t)count;
++	chiaki_mutex_unlock(&v->frames_lost_mutex);
++}
++
++/* The previous observed frame, not the last successfully decoded one, bounds
++ * the gap. Never infer the number of missing packets from missing frames. */
++static void video_receiver_frame_boundary(ChiakiVideoReceiver *v, ChiakiSeqNum16 next)
++{
++	if(v->frame_index_cur >= 0)
++	{
++		uint16_t distance = (uint16_t)(next - (uint16_t)v->frame_index_cur);
++		if(distance > 1 && distance < 32768)
++		{
++			v->lab_missing += distance - 1;
++			video_receiver_count_loss(v, distance - 1);
++		}
++	}
++	uint64_t now = chiaki_time_now_monotonic_ms();
++	if(!v->lab_frame_clock)
++		v->lab_frame_clock = now;
++	if(now - v->lab_frame_clock < 2000)
++		return;
++	CHIAKI_LOGI(v->log, "HL frames ms=%llu missing=%u recovered=%u fec_ok=%u fec_fail=%u "
++			"idr_sent=%u idr_wait_drop=%u ref_failed=%u",
++			(unsigned long long)(now - v->lab_frame_clock), v->lab_missing, v->lab_recovered,
++			v->lab_fec_ok, v->lab_fec_fail, v->lab_idr_sent, v->lab_idr_wait_drop, v->lab_ref_failed);
++	v->lab_frame_clock = now;
++	v->lab_missing = v->lab_recovered = v->lab_fec_ok = v->lab_fec_fail = 0;
++	v->lab_idr_sent = v->lab_idr_wait_drop = v->lab_ref_failed = 0;
+ }
+ 
+@@ -179,9 +223,9 @@
+ 		chiaki_seq_num_16_gt(frame_index, (ChiakiSeqNum16)video_receiver->frame_index_cur))
+ 	{
+-		if(video_receiver->packet_stats)
++		if(video_receiver->lab_frame_valid && video_receiver->packet_stats)
+ 			chiaki_frame_processor_report_packet_stats(&video_receiver->frame_processor, video_receiver->packet_stats);
+ 
+ 		// last frame not flushed yet?
+-		if(video_receiver->frame_index_cur >= 0 && video_receiver->frame_index_prev != video_receiver->frame_index_cur)
++		if(video_receiver->lab_frame_valid && video_receiver->frame_index_prev != video_receiver->frame_index_cur)
+ 			err = chiaki_video_receiver_flush_frame(video_receiver);
+ 
+@@ -189,4 +233,5 @@
+ 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not flush frame.");
+ 
++		video_receiver_frame_boundary(video_receiver, frame_index);
+ 		ChiakiSeqNum16 next_frame_expected = (ChiakiSeqNum16)(video_receiver->frame_index_prev_complete + 1);
+ 		if(chiaki_seq_num_16_gt(frame_index, next_frame_expected)
+@@ -201,8 +246,14 @@
+ 		video_receiver->frame_index_cur = frame_index;
+ 		err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
++		video_receiver->lab_frame_valid = err == CHIAKI_ERR_SUCCESS;
+ 		if(err != CHIAKI_ERR_SUCCESS)
++		{
+ 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not allocate frame for packet.");
+-	}
+-
++			video_receiver_count_loss(video_receiver, 1);
++		}
++	}
++
++	if(!video_receiver->lab_frame_valid || frame_index != (ChiakiSeqNum16)video_receiver->frame_index_cur)
++		return;
+ 	err = chiaki_frame_processor_put_unit(&video_receiver->frame_processor, packet);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+@@ -231,4 +282,5 @@
+ 		if (flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED)
+ 		{
++			++video_receiver->lab_fec_fail;
+ 			ChiakiSeqNum16 next_frame_expected = (ChiakiSeqNum16)(video_receiver->frame_index_prev_complete + 1);
+ 			stream_connection_send_corrupt_frame(&video_receiver->session->stream_connection, next_frame_expected, video_receiver->frame_index_cur);
+@@ -236,5 +288,5 @@
+ 			{
+ 				bool waiting_for_idr = chiaki_video_receiver_get_waiting_for_idr(video_receiver);
+-				bool idr_request_sent = waiting_for_idr;
++				bool idr_request_sent = false;
+ 				if(!waiting_for_idr)
+ 				{
+@@ -243,4 +295,5 @@
+ 					if(err == CHIAKI_ERR_SUCCESS)
+ 					{
++						++video_receiver->lab_idr_sent;
+ 						chiaki_video_receiver_set_waiting_for_idr(video_receiver, true);
+ 						CHIAKI_LOGI(video_receiver->log, "FEC failed, waiting for IDR frame");
+@@ -254,5 +307,5 @@
+ 				{
+ 					CHIAKI_LOGW(video_receiver->log, "Video FEC failure, already waiting for requested IDR");
+-					video_receiver_retry_idr_request(video_receiver);
++					idr_request_sent = video_receiver_retry_idr_request(video_receiver);
+ 				}
+ 				ChiakiEvent event = { 0 };
+@@ -262,19 +315,19 @@
+ 				chiaki_session_send_event(video_receiver->session, &event);
+ 			}
+-		int32_t lost = video_receiver->frame_index_cur - next_frame_expected + 1;
+-		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+-		video_receiver->frames_lost += lost;
+-		video_receiver->frames_lost_total += lost;
+-		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
++		}
++		/* Each observed frame fails at most once. Whole-frame gaps are
++		 * counted separately when the next observed frame begins. */
++		video_receiver_count_loss(video_receiver, 1);
+ 		video_receiver->frame_index_prev = video_receiver->frame_index_cur;
+-	}
+ 		CHIAKI_LOGW(video_receiver->log, "Failed to complete frame %d", (int)video_receiver->frame_index_cur);
+ 		return CHIAKI_ERR_UNKNOWN;
+ 	}
+ 
+-	bool succ = flush_result != CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
++	if(flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS)
++		++video_receiver->lab_fec_ok;
++	bool succ = true;
+ 	bool recovered = false;
+ 
+-	ChiakiBitstreamSlice slice;
++	ChiakiBitstreamSlice slice = { 0 };
+ 	if(chiaki_bitstream_slice(&video_receiver->bitstream, frame, frame_size, &slice))
+ 	{
+@@ -289,5 +342,11 @@
+ 			{
+ 				CHIAKI_LOGV(video_receiver->log, "Skipping P-frame %d while waiting for IDR", (int)video_receiver->frame_index_cur);
+-				video_receiver_retry_idr_request(video_receiver);
++				++video_receiver->lab_idr_wait_drop;
++				if(video_receiver_retry_idr_request(video_receiver))
++				{
++					ChiakiEvent event = { 0 };
++					event.type = CHIAKI_EVENT_VIDEO_IDR_RETRY_SENT;
++					chiaki_session_send_event(video_receiver->session, &event);
++				}
+ 				video_receiver->frame_index_prev = video_receiver->frame_index_cur;
+ 				return CHIAKI_ERR_SUCCESS;
+@@ -308,4 +367,5 @@
+ 						{
+ 							recovered = true;
++							++video_receiver->lab_recovered;
+ 							CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d -> changed to %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur, (int)ref_frame_index_new);
+ 						}
+@@ -316,8 +376,6 @@
+ 				{
+ 					succ = false;
+-					chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+-					video_receiver->frames_lost++;
+-					video_receiver->frames_lost_total++;
+-					chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
++					++video_receiver->lab_ref_failed;
++					video_receiver_count_loss(video_receiver, 1);
+ 					CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur);
+ 				}

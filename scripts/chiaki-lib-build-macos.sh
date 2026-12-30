@@ -69,6 +69,16 @@ mkdir -p "$NANOPB_PB2_TEMP_DIR"
 export PKG_CONFIG_PATH="$OPENSSL_ROOT/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 log "configuring libchiaki (chiaki-ng $(git -C "$CHIAKI_NG" rev-parse --short HEAD)) for $(uname -m)"
+if [ -z "${CHIAKI_NG_SRC:-}" ]; then
+    # Keep rplab's separate research tree untouched. The simulator needs the same ABI as the TV.
+    src="$STAGING/chiaki-src-lab-x"
+    mkdir -p "$src"
+    rsync -a --checksum "$CHIAKI_NG/CMakeLists.txt" "$CHIAKI_NG/cmake" "$CHIAKI_NG/lib" "$src/"
+    ln -sfn "$CHIAKI_NG/third-party" "$src/third-party"
+    bash "$ROOT/scripts/apply-lab-x.sh" "$src"
+    CHIAKI_NG="$src"
+    BUILD="$STAGING/build-lab-x"
+fi
 [ "$REBUILD" = 1 ] && rm -rf "$BUILD"
 # openssl@3 pinned via OPENSSL_ROOT_DIR: /opt/homebrew/include/openssl is a
 # symlink to openssl@4 these days and curl 8.11 does not build against the

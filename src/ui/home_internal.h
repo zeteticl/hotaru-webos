@@ -17,7 +17,7 @@
 /* where the source of what runs is (AGPL-3.0 section 6), and its releases */
 #define HOME_SOURCE_URL "github.com/renjfk/hotaru-webos"
 
-enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET__N };
+enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET_LAB, SET_LAB_TOOLS, SET__N };
 
 /* home_settings.c: the panels under the Settings row, one per tile */
 void home_settings_build(lv_obj_t *parent);

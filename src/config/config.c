@@ -21,7 +21,14 @@
 
 #define DEFAULT_CONFIG                                                                                                 \
     .stream = { .codec = CODEC_H265, .width = 1920, .height = 1080, .fps = 60, .bitrate_kbps = 15000, .hdr = false },  \
-    .input = { .rumble = true, .touchpad = true }, .session = { .sleep_on_disconnect = false }
+    .input = { .rumble = true, .touchpad = true }, .session = { .sleep_on_disconnect = false },                        \
+    .lab = { .route = LAB_AUTO,                                                                                        \
+             .reorder_ms = 0,                                                                                          \
+             .feedback = true,                                                                                         \
+             .audio_fec = true,                                                                                        \
+             .recovery = true,                                                                                         \
+             .overlay = false,                                                                                         \
+             .logging = true }
 
 static const config_t g_defaults = { DEFAULT_CONFIG };
 static config_t g_config = { DEFAULT_CONFIG };
@@ -33,6 +40,7 @@ static char g_duid[CONFIG_DUID_LEN + 1];
 static char g_dir[512], g_path[600];
 
 config_t *config_get(void) { return &g_config; }
+void config_reset_lab(void) { g_config.lab = g_defaults.lab; }
 
 const char *config_codec_name(video_codec_t codec) {
     switch (codec) {
@@ -119,6 +127,13 @@ static void write_all(FILE *f) {
     put_int(f, "input.touch", c->input.touchpad);
     put_int(f, "session.sleep_on_disconnect", c->session.sleep_on_disconnect);
     put_int(f, "debug.probe", c->debug.probe);
+    put_int(f, "lab.route", c->lab.route);
+    put_int(f, "lab.reorder_ms", c->lab.reorder_ms);
+    put_int(f, "lab.feedback", c->lab.feedback);
+    put_int(f, "lab.audio_fec", c->lab.audio_fec);
+    put_int(f, "lab.recovery", c->lab.recovery);
+    put_int(f, "lab.overlay", c->lab.overlay);
+    put_int(f, "lab.logging", c->lab.logging);
     for (int i = 0; i < g_psn_count; i++) {
         const config_psn_t *p = &g_psn[i];
         char key[48];
@@ -309,6 +324,14 @@ static void apply(const char *k, const char *v, config_host_t *hosts, bool *seen
     else if (!strcmp(k, "input.touch")) get_bool(v, &in->touchpad);
     else if (!strcmp(k, "session.sleep_on_disconnect")) get_bool(v, &g_config.session.sleep_on_disconnect);
     else if (!strcmp(k, "debug.probe")) get_bool(v, &g_config.debug.probe);
+    else if (!strcmp(k, "lab.route")) get_int(v, LAB_AUTO, LAB_PSN_ONLY, &g_config.lab.route);
+    else if (!strcmp(k, "lab.reorder_ms")) {
+        if (get_int(v, 0, 32, &n) && n % 8 == 0) g_config.lab.reorder_ms = n;
+    } else if (!strcmp(k, "lab.feedback")) get_bool(v, &g_config.lab.feedback);
+    else if (!strcmp(k, "lab.audio_fec")) get_bool(v, &g_config.lab.audio_fec);
+    else if (!strcmp(k, "lab.recovery")) get_bool(v, &g_config.lab.recovery);
+    else if (!strcmp(k, "lab.overlay")) get_bool(v, &g_config.lab.overlay);
+    else if (!strcmp(k, "lab.logging")) get_bool(v, &g_config.lab.logging);
     else if (!strncmp(k, "psn.", 4)) apply_psn(k + 4, v);
 }
 

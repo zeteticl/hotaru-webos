@@ -7,7 +7,13 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru
+# Hotaru Lab X
+
+> [!IMPORTANT]
+> This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
+> It uses the **same app ID** as Hotaru. Installing it replaces the current copy and may require pairing again.
+> Read the [Lab settings, test procedure and log guide](docs/lab-x.md) before testing.
+> The badges, releases and original screenshots on this page refer to upstream Hotaru.
 
 PlayStation Remote Play for LG webOS TVs. A native app built on [chiaki-ng](https://github.com/streetpea/chiaki-ng)'s
 libchiaki that streams a PS5 or PS4 to the TV with hardware decoding, played with a DualShock 4 and driven by the
@@ -73,8 +79,8 @@ The name is Japanese: hotaru (蛍) is a firefly, a small light glowing in anothe
   sticks, D-pad and analog triggers the same way (Select + Start for the menu); it has no touchpad and, on a TV
   whose kernel leaves hid-sony's force feedback out, no rumble. A DualSense on webOS 11 also sends its touches and
   its motion sensors (gyro aiming and motion controls)
-- **Diagnostics** - a switch in Settings logs raw input, discovery answers and frame timing, for checking a new
-  TV or controller
+- **Lab and Lab tools** control the connection route, packet handling, recovery, performance overlay and local
+  stream measurements. Extra diagnostics adds event categories and frame timing when logging is enabled.
 
 ## Supported Hardware
 
@@ -101,7 +107,9 @@ What is proven on the TV and what only in the tests is tracked in [docs/STATUS.m
 - The TV on an Ethernet cable for the smoothest stream (Wi-Fi works, with Smooth playback hiding its hiccups)
 - A DualShock 4 paired with the TV (optional: the TV remote drives everything but the game)
 
-### Quick Start
+### Quick Start for the upstream release
+
+For Lab X, [build from this branch](#building-from-source) and start at step 2. The app is named **Hotaru Lab X**.
 
 1. Download `com.renjfk.hotaru_<version>_arm.ipk` from the
    [latest release](https://github.com/renjfk/hotaru-webos/releases/latest)
@@ -116,10 +124,11 @@ troubleshooting.
 
 ### Building from Source
 
-On macOS with Apple silicon (the webOS toolchain build used here is for it):
+Run these steps on a host supported by `scripts/webos-sdk.sh`. Rebuild libchiaki when changing branches.
+The build applies the Lab patch to a separate copy under `out/` and keeps the pinned submodule unchanged.
 
 ```bash
-git clone --recursive https://github.com/renjfk/hotaru-webos.git && cd hotaru-webos
+git clone --branch lab-x --recurse-submodules=chiaki-ng https://github.com/zeteticl/hotaru-webos.git && cd hotaru-webos
 scripts/webos-sdk.sh                 # webosbrew's toolchain and ares-cli-rs into ~/webos-sdk
 scripts/chiaki-lib-build-webos.sh    # libchiaki and its static dependencies (once)
 ./build.sh                           # dist/com.renjfk.hotaru_<version>_arm.ipk
@@ -130,7 +139,7 @@ Without the libchiaki step the app builds with a simulated session backend, whic
 ## Contributing
 
 Hotaru is open to contributions and ideas! The most useful ones are trying it on other TVs, consoles and
-controllers (turn on Diagnostics and attach the log), filing clear bug reports, and opening PRs.
+controllers (review [the log guide](docs/lab-x.md#read-the-results) before sharing excerpts), filing clear bug reports, and opening PRs.
 
 > [!IMPORTANT]
 > For larger changes, please open an issue first, so the approach can be agreed before the work.

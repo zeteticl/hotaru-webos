@@ -27,6 +27,7 @@
 #include <SDL.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,7 @@
 
 #include "../input/haptic.h"
 #include "../input/input.h"
+#include "lab_metrics.h"
 #include "../log.h"
 #include "../media/feeder.h"
 #include "../media/ndl.h"
@@ -89,7 +91,7 @@ static bool g_lib_init;
 static ChiakiLog g_log;
 
 static ChiakiSession g_session;
-static bool g_session_active;
+static atomic_bool g_session_active;
 
 /* the pad's motion turned into an orientation, as chiaki-ng does for an evdev motion node (Setsu). The tracker
  * starts fresh whenever motion comes back: after a forward without it (the menu, a lost pad), after a session
@@ -153,6 +155,17 @@ static bool log_is_noise(ChiakiLogLevel level, const char *msg) {
  * in probe mode. */
 static void log_cb(ChiakiLogLevel level, const char *msg, void *user) {
     (void)user;
+    if (level == CHIAKI_LOG_INFO && !strncmp(msg, "HL ", 3)) lab_record(msg, SDL_GetTicks());
+    if (level == CHIAKI_LOG_INFO && !strncmp(msg, "Switched to profile ", 20)) {
+        int index;
+        unsigned w, h;
+        if (sscanf(msg, "Switched to profile %d, resolution: %ux%u", &index, &w, &h) == 3) {
+            char out[100];
+            snprintf(out, sizeof(out), "HL display profile=%d width=%u height=%u", index, w, h);
+            lab_record(out, SDL_GetTicks());
+            log_msg("HL display profile=%d width=%u height=%u", index, w, h);
+        }
+    }
     if (log_is_noise(level, msg) || (level == CHIAKI_LOG_DEBUG && !log_probe_on())) return;
     log_msg("chiaki: [%c] %s", chiaki_log_level_char(level), msg);
 }
@@ -169,6 +182,7 @@ static void lib_init(void) {
 /* ---------- event queue ---------- */
 
 static void sess_push_locked(const session_event_t *ev) {
+    if (g_psn_connect_active && g_psn_cancel) return;
     if (ev->type == SESSION_EV_RUMBLE || ev->type == SESSION_EV_TRIGGERS || ev->type == SESSION_EV_TRIGGER_POWER) {
         /* coalesce: only the latest level or effect matters, and a stall must not fill the queue with old
          * ones (a full queue drops the newest, which can be the one that turns the motors or the triggers off) */
@@ -255,14 +269,16 @@ static void reg_push(const session_reg_event_t *ev) {
 
 static struct {
     bool connected; /* counting starts at CHIAKI_EVENT_CONNECTED */
+    unsigned report_id;
     uint32_t since_ms;
     unsigned frames, frames_lost, recovered, fec_failures, idr_requests;
     uint64_t bytes;
-    uint32_t last_frame_ms;    /* arrival of the previous frame */
-    unsigned gap_max_ms;       /* the longest wait between two frames arriving */
-    unsigned push_max_ms;      /* the longest NDL_DirectVideoPlay call */
-    int vbuf_max, abuf_max_ms; /* NDL's render queue (frames) and unplayed audio, -1 unknown */
-    unsigned pace_restarts;    /* smoothing: stalls longer than the delay (pacer_t.restarts) */
+    uint32_t last_frame_ms;                /* arrival of the previous frame */
+    unsigned gap_max_ms;                   /* the longest wait between two frames arriving */
+    unsigned push_max_ms;                  /* the longest NDL_DirectVideoPlay call */
+    int vbuf_max, abuf_max_ms;             /* NDL's render queue (frames) and unplayed audio, -1 unknown */
+    unsigned video_rejects, audio_rejects; /* NDL API failures, not hardware decode completion */
+    unsigned pace_restarts;                /* smoothing: stalls longer than the delay (pacer_t.restarts) */
     /* session_stats(): monotonic totals and the live window over them, for the stream menu */
     uint64_t total_frames, total_bytes;
     uint32_t live_ms; /* when the live window started, 0 = not yet */
@@ -303,10 +319,12 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
         SDL_AtomicSet(&g_av_delay_ms, 0);
     }
     uint32_t t0 = SDL_GetTicks();
-    ndl_push_video(data, len, 0);
+    bool accepted = ndl_push_video(data, len, 0);
     unsigned took = SDL_GetTicks() - t0;
     int queued = ndl_video_buffered();
+    lab_video(accepted, queued, SDL_GetTicks());
     if (g_lock) SDL_LockMutex(g_lock);
+    if (!accepted) g_stats.video_rejects++;
     if (took > g_stats.push_max_ms) g_stats.push_max_ms = took;
     if (queued > g_stats.vbuf_max) g_stats.vbuf_max = queued;
     g_stats.pace_restarts = g_vpace.restarts;
@@ -364,7 +382,11 @@ static void opus_settings_cb(uint32_t channels, uint32_t rate, void *user) {
 
 static void opus_frame_cb(int16_t *buf, size_t samples_count, void *user) {
     (void)user;
-    ndl_push_audio((const uint8_t *)buf, samples_count * g_audio_channels * sizeof(int16_t), 0);
+    if (!ndl_push_audio((const uint8_t *)buf, samples_count * g_audio_channels * sizeof(int16_t), 0)) {
+        if (g_lock) SDL_LockMutex(g_lock);
+        g_stats.audio_rejects++;
+        if (g_lock) SDL_UnlockMutex(g_lock);
+    }
 }
 
 /* the feeders, the decoder and NDL for one session; the libchiaki callbacks below fall back to
@@ -432,8 +454,14 @@ static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
     if (frame_recovered) g_stats.recovered++;
     if (g_lock) SDL_UnlockMutex(g_lock);
     if (!g_video_feed) {
-        ndl_push_video(buf, buf_size, 0);
-        return true;
+        bool accepted = ndl_push_video(buf, buf_size, 0);
+        lab_video(accepted, -1, SDL_GetTicks());
+        if (!accepted) {
+            if (g_lock) SDL_LockMutex(g_lock);
+            g_stats.video_rejects++;
+            if (g_lock) SDL_UnlockMutex(g_lock);
+        }
+        return accepted;
     }
     /* a full queue refuses the frame; returning false keeps libchiaki from using it as a reference */
     return feeder_push(g_video_feed, 0, buf, buf_size);
@@ -456,6 +484,7 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
     session_event_t ev = { 0 };
     switch (event->type) {
         case CHIAKI_EVENT_CONNECTED:
+            log_msg("HL connection connected=1");
             stream_socket_tune(); /* the session thread, before the video starts */
             if (g_lock) SDL_LockMutex(g_lock);
             g_stats.connected = true;
@@ -463,7 +492,15 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
             ev.type = SESSION_EV_CONNECTED;
             ev.progress = 100;
             break;
+        case CHIAKI_EVENT_VIDEO_IDR_RETRY_SENT:
+            lab_idr_sent(SDL_GetTicks());
+            if (g_lock) SDL_LockMutex(g_lock);
+            g_stats.idr_requests++;
+            if (g_lock) SDL_UnlockMutex(g_lock);
+            log_msg("HL recovery retry=1 sent=1");
+            return;
         case CHIAKI_EVENT_VIDEO_FEC_FAILURE:
+            if (event->video_fec_failure.idr_request_sent) lab_idr_sent(SDL_GetTicks());
             if (g_lock) SDL_LockMutex(g_lock);
             g_stats.fec_failures++;
             if (event->video_fec_failure.idr_request_sent) g_stats.idr_requests++;
@@ -495,6 +532,10 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
             break;
         }
         case CHIAKI_EVENT_QUIT: {
+            if (g_lock) SDL_LockMutex(g_lock);
+            g_stats.connected = false;
+            if (g_lock) SDL_UnlockMutex(g_lock);
+            log_msg("HL connection connected=0 reason=%d", (int)event->quit.reason);
             ev.type = SESSION_EV_QUIT;
             const char *reason =
                 event->quit.reason_str ? event->quit.reason_str : chiaki_quit_reason_string(event->quit.reason);
@@ -590,6 +631,12 @@ static void fill_video_profile(ChiakiConnectInfo *info, const config_host_t *hos
         }
     }
     info->video_profile.codec = codec;
+    char requested[80];
+    snprintf(requested, sizeof(requested), "HL profile kbps=%u codec=%d", (unsigned)info->video_profile.bitrate,
+             (int)codec);
+    lab_record(requested, SDL_GetTicks());
+    log_msg("HL profile kbps=%u width=%d height=%d fps=%d codec=%d", (unsigned)info->video_profile.bitrate,
+            stream->width, stream->height, stream->fps, (int)codec);
 }
 
 /* libchiaki startup shared by both paths: media, callbacks + chiaki_session_start */
@@ -752,9 +799,9 @@ static int psn_conn_thread(void *data) {
     g_host.nickname[sizeof(g_host.nickname) - 1] = '\0';
     g_host.addr[sizeof(g_host.addr) - 1] = '\0';
     if (g_lock) SDL_LockMutex(g_lock);
-    g_session_active = true;
-    g_psn_connect_active = false;
     bool cancelled = g_psn_cancel;
+    g_session_active = !cancelled;
+    g_psn_connect_active = cancelled; /* keep other starts out until teardown is complete */
     if (g_lock) SDL_UnlockMutex(g_lock);
     announced = true;
     if (cancelled) {
@@ -762,10 +809,11 @@ static int psn_conn_thread(void *data) {
         chiaki_session_join(&g_session);
         chiaki_session_fini(&g_session);
         media_end();
+        haptics_clear();
         if (g_lock) SDL_LockMutex(g_lock);
         g_session_active = false;
+        g_psn_connect_active = false;
         if (g_lock) SDL_UnlockMutex(g_lock);
-        haptics_clear();
         log_msg("session: PSN connect cancelled");
     } else {
         log_msg("session: PSN session started with %s", g_host.nickname);
@@ -820,21 +868,45 @@ static bool session_start_psn(const config_host_t *host, const stream_settings_t
 
 bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     lib_init();
-    if (g_session_active || g_psn_connect_active || !host || !stream) return false;
+    if (g_lock) SDL_LockMutex(g_lock);
+    bool busy = g_session_active || g_psn_connect_active;
+    if (g_lock) SDL_UnlockMutex(g_lock);
+    if (busy || !host || !stream) return false;
+    const lab_settings_t *lab = &config_get()->lab;
+    char wait[12];
+    snprintf(wait, sizeof(wait), "%d", lab->reorder_ms);
+    if (SDL_setenv("HOTARU_LAB_FEEDBACK", lab->feedback ? "1" : "0", 1) ||
+        SDL_setenv("HOTARU_LAB_AUDIO_FEC", lab->audio_fec ? "1" : "0", 1) ||
+        SDL_setenv("HOTARU_LAB_REORDER", wait, 1)) {
+        log_event(LOG_ERR, "NET", "Could not apply Lab settings. Restart Hotaru and try again.");
+        return false;
+    }
+    lab_reset(lab->recovery);
+    log_msg("HL route psn=%d policy=%d reorder_ms=%d feedback=%d audio_fec=%d recovery=%d",
+            !!(host->via_psn && !host->addr[0]), lab->route, lab->reorder_ms, (int)lab->feedback, (int)lab->audio_fec,
+            (int)lab->recovery);
     if (host->via_psn && !host->addr[0]) return session_start_psn(host, stream);
     return session_start_lan(host, stream);
 }
 
 void session_stop(void) {
+    if (g_lock) SDL_LockMutex(g_lock);
+    g_sess_head = g_sess_tail;
     if (g_psn_connect_active) { /* the worker cleans itself up and stops the session if it got one */
         g_psn_cancel = true;
+        if (g_lock) SDL_UnlockMutex(g_lock);
         return;
     }
+    if (g_lock) SDL_UnlockMutex(g_lock);
     if (!g_session_active) return;
+    log_msg("HL connection stop=1");
     chiaki_session_stop(&g_session);
     chiaki_session_join(&g_session);
     chiaki_session_fini(&g_session);
     media_end();
+    if (g_lock) SDL_LockMutex(g_lock);
+    g_sess_head = g_sess_tail; /* discard events queued during join before restart or fallback */
+    if (g_lock) SDL_UnlockMutex(g_lock);
     log_msg("session: stopped with %s", g_host.nickname);
     g_session_active = false;
     haptics_clear();
@@ -911,6 +983,11 @@ static void stats_tick(void) {
     unsigned gap = g_stats.gap_max_ms, push = g_stats.push_max_ms;
     int vbuf = g_stats.vbuf_max, abuf = g_stats.abuf_max_ms;
     unsigned restarts = g_stats.pace_restarts;
+    unsigned vrej = g_stats.video_rejects, arej = g_stats.audio_rejects;
+    uint32_t last = g_stats.last_frame_ms;
+    unsigned report_id = ++g_stats.report_id;
+    bool seen_video = g_stats.total_frames > 0;
+    g_stats.video_rejects = g_stats.audio_rejects = 0;
     g_stats.frames = g_stats.frames_lost = g_stats.recovered = g_stats.fec_failures = g_stats.idr_requests = 0;
     g_stats.bytes = 0;
     g_stats.gap_max_ms = g_stats.push_max_ms = 0;
@@ -918,6 +995,9 @@ static void stats_tick(void) {
     g_stats.since_ms = now;
     SDL_UnlockMutex(g_lock);
 
+    /* Read the clock after the snapshot so a newly received frame cannot underflow the age. */
+    log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u", (int)seen_video,
+            seen_video ? (unsigned)(SDL_GetTicks() - last) : 0U, vrej, arej, report_id);
     long drops = stream_socket_drops();
     char sock[64] = "socket drops n/a";
     if (drops >= 0 && sock_drops_prev >= 0)
@@ -929,21 +1009,43 @@ static void stats_tick(void) {
     feeder_stats(g_audio_feed, &as, true);
     double secs = dt / 1000.0;
     log_msg("stats: %.1f s, %.1f fps, %.1f Mbps, %u frame(s) lost, %u FEC failure(s), %u IDR request(s), "
-            "%u recovered, %s",
-            secs, frames / secs, (double)bytes * 8.0 / secs / 1e6, lost, fec, idr, rec, sock);
+            "%u recovered, %s id=%u",
+            secs, frames / secs, (double)bytes * 8.0 / secs / 1e6, lost, fec, idr, rec, sock, report_id);
     log_msg("stats: frame gap max %u ms, NDL video push max %u ms, NDL render queue max %d, NDL audio max %d ms, "
-            "queue max video %u/%u audio %u/%u, queue drops %u/%u",
+            "queue max video %u/%u audio %u/%u, queue drops %u/%u id=%u",
             gap, push, vbuf, abuf, vs.depth_max, feeder_slots(g_video_feed), as.depth_max, feeder_slots(g_audio_feed),
-            vs.dropped, as.dropped);
+            vs.dropped, as.dropped, report_id);
     int smooth = config_get()->stream.smooth_ms;
     if (smooth > 0)
         log_msg("stats: smoothing up to %d ms, adding %d ms now, %u restart(s) so far (a stall longer than the delay)",
                 smooth, SDL_AtomicGet(&g_av_delay_ms), restarts);
 }
 
+static void lab_poll_recovery(void) {
+    if (!g_lock) return;
+    SDL_LockMutex(g_lock);
+    bool ready = g_session_active && g_stats.connected;
+    SDL_UnlockMutex(g_lock);
+    if (!ready || !lab_recovery_pending(SDL_GetTicks())) return;
+    ChiakiStreamConnection *conn = &g_session.stream_connection;
+    if (chiaki_mutex_trylock(&conn->feedback_sender_mutex) != CHIAKI_ERR_SUCCESS) return;
+    unsigned reason = conn->feedback_sender_active ? lab_recovery_due(SDL_GetTicks()) : 0;
+    bool sent = reason && chiaki_session_request_idr(&g_session) == CHIAKI_ERR_SUCCESS;
+    chiaki_mutex_unlock(&conn->feedback_sender_mutex);
+    if (!reason) return;
+    if (sent) {
+        lab_idr_sent(SDL_GetTicks());
+        SDL_LockMutex(g_lock);
+        g_stats.idr_requests++;
+        SDL_UnlockMutex(g_lock);
+    }
+    log_msg("HL recovery reason=%u sent=%d", reason, (int)sent);
+}
+
 bool session_poll(session_event_t *out) {
     lock_init();
     stats_tick();
+    lab_poll_recovery();
     bool got = false;
     if (g_lock) SDL_LockMutex(g_lock);
     if (g_sess_head != g_sess_tail) {

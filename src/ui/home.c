@@ -94,6 +94,7 @@ static struct {
     int menu_kind;
     art_id_t pad_art;
     conn_state_t conn_shown;
+    bool psn_offer_shown, psn_selected;
     unsigned err_shown; /* the failure generation last shown, so one is not repeated */
 } g;
 
@@ -397,6 +398,10 @@ static void build_settings_tiles(void) {
             tile_icon(t, icon_circle(COL_PSN, COL_PSN_DEEP, LV_OPA_COVER, LV_SYMBOL_WIFI));
         } else if (i == SET_ABOUT) {
             tile_icon(t, icon_image(ui_logo(lv_layer_sys(), LOGO_D)));
+        } else if (i == SET_LAB || i == SET_LAB_TOOLS) {
+            lv_obj_t *c = ctl_rect(lv_layer_sys(), ICON_D, ICON_D, LV_RADIUS_CIRCLE, COL_FROST, LV_OPA_20);
+            lv_obj_center(ctl_label(c, FONT_TITLE, COL_TEXT, i == SET_LAB ? "LAB" : "TOOLS"));
+            tile_icon(t, icon_image(c));
         } else {
             tile_icon(t, icon_circle(COL_FROST, COL_FROST, LV_OPA_20, sym[i]));
         }
@@ -464,6 +469,20 @@ static void hero_state(const app_host_t *h) {
                                       : "On your PSN account: plays over the internet");
             break;
     }
+    switch (config_get()->lab.route) {
+        case LAB_LAN_ONLY:
+            if (!h->lan) snprintf(buf, sizeof(buf), "LAN only needs a PIN pairing");
+            else if (h->state == HOST_OFFLINE) snprintf(buf, sizeof(buf), "LAN only " BULLET " Console not found");
+            break;
+        case LAB_PREFER_LAN:
+            if (!h->lan) snprintf(buf, sizeof(buf), "No PIN pairing. Confirm before using PSN.");
+            else if (h->state == HOST_OFFLINE) snprintf(buf, sizeof(buf), "Not found. Will try LAN first.");
+            break;
+        case LAB_PSN_ONLY:
+            snprintf(buf, sizeof(buf), "%s",
+                     h->psn ? "Connect through the PSN account" : "Link this console to PSN first");
+            break;
+    }
     lv_label_set_text(g.h_meta, buf);
     lv_obj_set_style_bg_color(g.h_dot, C(col), 0);
     lv_obj_set_style_shadow_color(g.h_dot, C(col), 0);
@@ -478,13 +497,19 @@ static void hero_set(bool anim) {
         else
             lv_label_set_text_fmt(g.h_over, "PLAYSTATION %s   " LV_SYMBOL_BULLET "   %s", h->ps5 ? "5" : "4",
                                   h->lan ? h->addr : "VIA PSN");
+        int route = config_get()->lab.route;
+        if (route != LAB_AUTO)
+            lv_label_set_text_fmt(g.h_over, "PLAYSTATION %s" BULLET "%s" BULLET "SETTINGS > LAB", h->ps5 ? "5" : "4",
+                                  route == LAB_LAN_ONLY     ? "LAN ONLY"
+                                  : route == LAB_PREFER_LAN ? "PREFER LAN"
+                                                            : "PSN ONLY");
         lv_label_set_text(g.h_title, h->name);
         hero_state(h);
         lv_obj_clear_flag(g.h_dot, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_x(g.h_meta, 30);
         lv_obj_clear_flag(g.actions, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(g.cards, LV_OBJ_FLAG_HIDDEN);
-        if (h->lan && h->psn) lv_obj_clear_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
+        if (route == LAB_AUTO && h->lan && h->psn) lv_obj_clear_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(g.btn[HOME_ACT_ROUTE], LV_OBJ_FLAG_HIDDEN);
         route_text();
     } else { /* the tile itself opens Add a console; the stream settings belong to a console */
@@ -725,6 +750,11 @@ static void build_connecting(void) {
 static void connecting_hints(void) {
     lv_obj_clean(g.conn_hints);
     ctl_hint(g.conn_hints, PS_CIRCLE, "Cancel");
+    if (app_psn_offer()) {
+        ctl_hint_key(g.conn_hints, "Right", "Select PSN");
+        ctl_hint(g.conn_hints, PS_CROSS, "Confirm");
+        return;
+    }
     if (input_pad_state() == PAD_ONLINE) {
         pad_kind_t kind = input_pad_kind();
         ctl_hint_keys(g.conn_hints,
@@ -755,6 +785,18 @@ static void set_text(lv_obj_t *label, const char *text) {
  * over PSN under the same screen */
 static void connecting_text(void) {
     const app_host_t *h = app_host(app_selected());
+    if (app_psn_offer()) {
+        set_text(g.conn_title,
+                 app_conn_local_tried() ? "LAN failed. Use PSN this time?" : "No LAN pairing. Use PSN this time?");
+        set_text(g.conn_pct, g.psn_selected ? "PSN selected. Press OK to connect or Back to cancel."
+                                            : "Cancel selected. Press Right to choose PSN, then OK.");
+        return;
+    }
+    if (app_lan_retry_pending()) {
+        set_text(g.conn_title, "Trying the local network again");
+        set_text(g.conn_pct, "One more LAN attempt before asking to use PSN if available");
+        return;
+    }
     int p = app_conn_progress();
     char buf[160];
     if (app_conn_waking()) snprintf(buf, sizeof(buf), "Waking up %s", h ? h->name : "the console");
@@ -776,6 +818,11 @@ static void connecting_refresh(void) {
     int p = app_conn_progress();
     lv_obj_t *fill = lv_obj_get_child(g.conn_bar, 0);
     motion_to(fill, MO_W, 420 * p / 100, 300, 0, NULL);
+    if (app_psn_offer() != g.psn_offer_shown) {
+        g.psn_offer_shown = app_psn_offer();
+        g.psn_selected = false;
+        if (s == CONN_CONNECTING && g.conn_shown == CONN_CONNECTING) connecting_hints();
+    }
     if (s == CONN_CONNECTING) connecting_text();
     if (s == CONN_CONNECTING && g.conn_shown != CONN_CONNECTING) {
         connecting_hints();
@@ -1037,7 +1084,19 @@ static void key_settings(uint32_t k) {
 }
 
 void home_key(uint32_t k) {
-    if (app_conn_state() == CONN_CONNECTING) return; /* only Circle (cancel) while connecting */
+    if (app_conn_state() == CONN_CONNECTING) {
+        if (k == LV_KEY_ESC) app_disconnect();
+        else if (app_psn_offer()) {
+            if (k == LV_KEY_LEFT || k == LV_KEY_RIGHT) {
+                g.psn_selected = k == LV_KEY_RIGHT;
+                connecting_text();
+            } else if (k == LV_KEY_ENTER) {
+                if (g.psn_selected) app_accept_psn();
+                else app_disconnect();
+            }
+        }
+        return;
+    }
     if (ctl_menu_is_open(&g.menu)) {
         if (k == LV_KEY_UP || k == LV_KEY_DOWN) ctl_menu_move(&g.menu, k == LV_KEY_DOWN ? 1 : -1);
         else if (k == LV_KEY_ENTER) menu_choose();

@@ -296,13 +296,12 @@ static lv_obj_t *illus_psn(lv_obj_t *aside) {
 static void build_method(void) {
     lv_obj_t *m = col(REG_METHOD);
     title(m, "Add a console");
-    text(m, "Pick how this TV reaches it. Add it both ways and it stays one console, with the local network "
-            "tried first.");
+    text(m, "Use a PIN for local play or sign in for PSN. Settings > Lab controls which connection to try.");
     space(m, 6);
     R.opt[BY_PIN] = option(m, ICON_LAN, "LOCAL NETWORK", "With the console's PIN",
-                           "On this network. The quickest way in, and it can wake the console up.");
+                           "Pair on this network so the TV can wake the console from rest mode.");
     R.opt[BY_PSN] = option(m, ICON_PSN, "ANYWHERE", "With your PSN account",
-                           "Sign in on your phone. Works from anywhere and finds every console on it.");
+                           "Sign in on your phone to find consoles linked to your account.");
     R.illus[BY_PIN] = illus_pin(R.aside[REG_METHOD]);
     R.illus[BY_PSN] = illus_psn(R.aside[REG_METHOD]);
 }
@@ -718,9 +717,8 @@ static void found_show(void) {
         lv_obj_t *t = console_tile(r, h->ps5, 88);
         lv_obj_align(t, LV_ALIGN_LEFT_MID, 14, 0);
         lv_obj_set_pos(ctl_label(r, FONT_TITLE, COL_TEXT, h->name), 128, 20);
-        lv_obj_t *cap =
-            ctl_label(r, FONT_CAPTION, h->lan ? COL_PSN_HI : COL_SUBTLE,
-                      h->lan ? "Also paired with its PIN: one console, both routes" : "Plays over PSN, from anywhere");
+        lv_obj_t *cap = ctl_label(r, FONT_CAPTION, h->lan ? COL_PSN_HI : COL_SUBTLE,
+                                  h->lan ? "PIN and PSN both linked" : "PSN linked. Pair with a PIN to use LAN.");
         lv_obj_set_pos(cap, 128, 66);
     }
     if (n) lv_label_set_text_fmt(R.found_title, "%d console%s on your account", n, n == 1 ? "" : "s");
