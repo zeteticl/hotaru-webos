@@ -29,6 +29,7 @@ void ui_register_close(void);        /* cancels a running registration; no-op wh
 bool ui_register_active(void);
 void ui_register_refresh(void); /* app registration state changed */
 void ui_register_key(uint32_t key);
+void ui_register_tap(lv_coord_t x, lv_coord_t y);
 void ui_register_back(void);  /* one step back; closes from the first */
 void ui_register_shift(void); /* L2/R2: the keyboard, when it is up, between capitals and small letters */
 

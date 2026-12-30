@@ -39,6 +39,7 @@
 #endif
 #include "ui/splash.h"
 #include "ui/theme.h"
+#include "ui/tap.h"
 #include "ui/ui.h"
 
 #define PROBE_FLAG     "/tmp/hotaru-labx-probe"
@@ -62,23 +63,16 @@ static void probe_sdl_event(const SDL_Event *e) {
     if (!log_probe_on()) return;
     switch (e->type) {
         case SDL_KEYDOWN:
-        case SDL_KEYUP:
-            log_probe("sdl: key %s sym 0x%x \"%s\" scancode %d mod 0x%x%s", e->type == SDL_KEYDOWN ? "down" : "up",
-                      (unsigned)e->key.keysym.sym, SDL_GetKeyName(e->key.keysym.sym), (int)e->key.keysym.scancode,
-                      (unsigned)e->key.keysym.mod, e->key.repeat ? " repeat" : "");
-            break;
-        case SDL_TEXTINPUT: log_probe("sdl: text \"%s\"", e->text.text); break;
-        case SDL_TEXTEDITING: log_probe("sdl: editing \"%s\"", e->edit.text); break;
+        case SDL_KEYUP: log_probe("sdl: key event"); break;
+        case SDL_TEXTINPUT:
+        case SDL_TEXTEDITING: break;
         case SDL_MOUSEMOTION:
             if ((Sint32)(SDL_GetTicks() - motion_next) < 0) break; /* a pointer streams these */
             motion_next = SDL_GetTicks() + 250;
-            log_probe("sdl: pointer at %d,%d", e->motion.x, e->motion.y);
+            log_probe("sdl: pointer motion");
             break;
         case SDL_MOUSEBUTTONDOWN:
-        case SDL_MOUSEBUTTONUP:
-            log_probe("sdl: pointer button %d %s at %d,%d", e->button.button,
-                      e->type == SDL_MOUSEBUTTONDOWN ? "down" : "up", e->button.x, e->button.y);
-            break;
+        case SDL_MOUSEBUTTONUP: log_probe("sdl: pointer button"); break;
         case SDL_MOUSEWHEEL: log_probe("sdl: wheel %d,%d", e->wheel.x, e->wheel.y); break;
         case SDL_WINDOWEVENT: log_probe("sdl: window event %d", e->window.event); break;
         default: log_probe("sdl: event 0x%x", e->type); break;
@@ -108,13 +102,14 @@ static long proc_cpu_ticks(void) {
     return (long)(ut + st);
 }
 
-static void probe_frame(double handler_ms) {
+static void probe_frame(double handler_ms, bool restart) {
     static struct {
         Uint32 since;
         unsigned loops;
         double sum, max;
         long cpu;
     } s;
+    if (restart) s.since = 0;
     Uint32 now = SDL_GetTicks();
     s.loops++;
     s.sum += handler_ms;
@@ -124,7 +119,7 @@ static void probe_frame(double handler_ms) {
     unsigned long px;
     display_take_stats(&frames, &px);
     long cpu = proc_cpu_ticks();
-    if (s.since && log_probe_on()) {
+    if (s.since) {
         double secs = (now - s.since) / 1000.0;
         long rss = proc_rss_kb();
         int load = cpu >= 0 && s.cpu >= 0 ? (int)((cpu - s.cpu) * 100.0 / sysconf(_SC_CLK_TCK) / secs) : -1;
@@ -144,6 +139,7 @@ static void poll_sdl(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         probe_sdl_event(&e);
+        ui_tap_event(&e);
         if (e.type == SDL_QUIT) {
             log_msg("sdl QUIT");
             /* over a running stream, Back/Home opens the menu instead of quitting */
@@ -238,6 +234,7 @@ int main(int argc, char **argv) {
 
     if (!getenv("HOTARU_NO_SPLASH")) splash_show();
 
+    bool was_probing = false;
     while (app_running()) {
         poll_sdl();
         input_tick();
@@ -251,9 +248,13 @@ int main(int argc, char **argv) {
         batt_notice_tick(streaming); /* a low-battery pill over the stream, a few seconds at a time */
         display_set_repaint(ui_overlay_open());
         display_set_draw(!streaming || monitor || ui_overlay_open() || batt_notice_visible());
-        Uint64 t0 = SDL_GetPerformanceCounter();
+        bool probing = log_probe_on();
+        Uint64 t0 = probing ? SDL_GetPerformanceCounter() : 0;
         lv_timer_handler();
-        probe_frame((double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency());
+        if (probing)
+            probe_frame((double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency(),
+                        !was_probing);
+        was_probing = probing;
         SDL_Delay(5);
     }
     log_msg("exiting");

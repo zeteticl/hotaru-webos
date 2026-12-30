@@ -15,6 +15,7 @@
 #include "motion.h"
 #include "register.h"
 #include "splash.h"
+#include "tap.h"
 
 #define TILE_S      176                     /* resting tile */
 #define TILE_F      256                     /* focused tile */
@@ -34,6 +35,9 @@
 #define QCARD_H     132
 #define QCARD_SUB_Y 96 /* under a quick card's value: the controller's battery */
 #define MOVE_MS     280
+#define DRAG_FIRST  80  /* pixels to select the next tile */
+#define DRAG_STEP   140 /* additional pixels per tile */
+#define DRAG_EDGE   48  /* maximum overscroll at either end */
 #define MAX_TILES   (CONFIG_MAX_HOSTS + 1)
 #define TOAST_MS    4500
 #define GLOW_LIFT   0x202020 /* the glow is the backdrop tint, lighter */
@@ -1034,15 +1038,26 @@ static void card_jump(int card) {
     g.item = row[card];
 }
 
+/* Arrows step one tile at a time. A tap may jump straight to any visible tile. */
+static void focus_tile(int index) {
+    int old = g.focus[g.sec];
+    if (index == old) return;
+    if (g.sec == HOME_CONSOLES) select_console(index);
+    else g.focus[g.sec] = index;
+    ttl_set(true, index > old ? 1 : -1);
+    if (g.sec == HOME_CONSOLES) hero_set(true);
+    else {
+        home_settings_show(index, true);
+        motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(index), 420);
+    }
+}
+
 static void key_consoles(uint32_t k) {
     int *f = &g.focus[HOME_CONSOLES];
     switch (g.zone) {
         case HOME_ROW:
             if ((k == LV_KEY_LEFT && *f > 0) || (k == LV_KEY_RIGHT && *f < g.n[HOME_CONSOLES] - 1)) {
-                int dir = k == LV_KEY_RIGHT ? 1 : -1;
-                select_console(*f + dir);
-                ttl_set(true, dir);
-                hero_set(true);
+                focus_tile(*f + (k == LV_KEY_RIGHT ? 1 : -1));
             } else if (k == LV_KEY_UP) {
                 g.zone = HOME_TOP;
             } else if (k == LV_KEY_DOWN && !on_add_tile()) {
@@ -1080,11 +1095,7 @@ static void key_settings(uint32_t k) {
     switch (g.zone) {
         case HOME_ROW:
             if ((k == LV_KEY_LEFT && *f > 0) || (k == LV_KEY_RIGHT && *f < g.n[HOME_SETTINGS] - 1)) {
-                int dir = k == LV_KEY_RIGHT ? 1 : -1;
-                *f += dir;
-                ttl_set(true, dir);
-                home_settings_show(*f, true);
-                motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(*f), 420);
+                focus_tile(*f + (k == LV_KEY_RIGHT ? 1 : -1));
             } else if (k == LV_KEY_UP) {
                 g.zone = HOME_TOP;
             } else if ((k == LV_KEY_DOWN || k == LV_KEY_ENTER) && home_settings_enterable(*f)) {
@@ -1136,6 +1147,168 @@ void home_key(uint32_t k) {
         key_settings(k);
     }
     paint();
+}
+
+static void focus_settings_row(int row) {
+    if (row < 0) return;
+    g.zone = HOME_PANEL;
+    g.item = row;
+    paint();
+}
+
+static void tap_settings(lv_coord_t x, lv_coord_t y) {
+    focus_settings_row(home_settings_tap(g.focus[HOME_SETTINGS], g.zone == HOME_PANEL ? g.item : -1, x, y));
+}
+
+/* A row can still be sliding after a key press or a previous swipe. Capture the current
+ * positions before tracking a new finger. Reveal the tiles parked past the left edge. */
+static void drag_row_begin(int sec) {
+    for (int i = 0; i < g.n[sec]; ++i) {
+        lv_obj_t *tile = g.tiles[sec][i].tile;
+        motion_set(tile, MO_X, motion_get(tile, MO_X) + motion_get(tile, MO_TX));
+        motion_set(tile, MO_TX, 0);
+        motion_set(tile, MO_OPA, LV_OPA_COVER);
+    }
+    motion_set(g.ttl, MO_TX, 0);
+    motion_set(g.ttl, MO_OPA, LV_OPA_COVER);
+}
+
+/* Move the whole row, including its title slot. The selection, panel and console do
+ * not change until release. At a boundary give the row a little resistance. */
+static void drag_row_move(int dx) {
+    int f = g.focus[g.sec];
+    int limit = (dx > 0 ? f : g.n[g.sec] - 1 - f) * DRAG_STEP;
+    bool lab = g.sec == HOME_SETTINGS && f == SET_LAB;
+    /* The Lab help card occupies the right end of this row. Keep moving icons out
+     * of its text and fade the title into the space beside the last icon. */
+    if (lab && dx > 0) limit = LV_MIN(limit, NAME_W);
+    int distance = LV_ABS(dx);
+    if (distance > limit) distance = limit + LV_MIN(DRAG_EDGE, (distance - limit) / 3);
+    lv_coord_t offset = (lv_coord_t)(dx > 0 ? distance : -distance);
+    for (int i = 0; i < g.n[g.sec]; ++i) lv_obj_set_style_translate_x(g.tiles[g.sec][i].tile, offset, 0);
+    lv_obj_set_style_translate_x(g.ttl, offset, 0);
+    if (lab) lv_obj_set_style_opa(g.ttl, LV_CLAMP(0, LV_OPA_COVER - offset * LV_OPA_COVER / TILE_S, LV_OPA_COVER), 0);
+}
+
+static void drag_row_end(int sec, int dx, bool cancel) {
+    for (int i = 0; i < g.n[sec]; ++i) motion_to(g.tiles[sec][i].tile, MO_TX, 0, MOVE_MS, 0, NULL);
+    if (g.sec == sec) {
+        motion_to(g.ttl, MO_TX, 0, MOVE_MS, 0, NULL);
+        motion_to(g.ttl, MO_OPA, LV_OPA_COVER, MOVE_MS, 0, NULL);
+    }
+    if (cancel || g.sec != sec || LV_ABS(dx) < DRAG_FIRST) {
+        layout_row(sec, MOVE_MS);
+        return;
+    }
+    int count = 1 + (LV_ABS(dx) - DRAG_FIRST) / DRAG_STEP;
+    int target = g.focus[sec] + (dx < 0 ? count : -count);
+    g.zone = HOME_ROW;
+    focus_tile(LV_CLAMP(0, target, g.n[sec] - 1));
+    paint();
+}
+
+void home_drag(lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish, bool cancel) {
+    if (!g.root || !steps) return;
+    bool blocked = lv_obj_has_flag(g.root, LV_OBJ_FLAG_HIDDEN) || splash_active() || ui_dialog_active() ||
+                   ui_register_active() || home_connecting() || app_conn_state() != CONN_IDLE ||
+                   home_settings_menu_open() || ctl_menu_is_open(&g.menu);
+    /* Use the press location throughout. A diagonal swipe ending on a slider must never edit it. */
+    if (y0 >= HOME_PANEL_Y) {
+        if (g.sec != HOME_SETTINGS || (blocked && !*steps)) return;
+        int row = home_settings_drag(g.focus[HOME_SETTINGS], x0, y0, x, y, steps, finish || blocked, cancel || blocked);
+        if (!blocked && !cancel && row >= 0 && (g.zone != HOME_PANEL || g.item != row)) focus_settings_row(row);
+        return;
+    }
+
+    /* Zero = undecided, -1 = ignored until release, otherwise the captured section plus one. */
+    if (*steps < 0) return;
+    int dx = (int)x - x0, dy = (int)y - y0;
+    if (!*steps) {
+        if (cancel || blocked || !ui_tap_hit(g.row[g.sec], x0, y0) || LV_ABS(dy) * 2 > LV_ABS(dx) * 3) {
+            *steps = -1;
+            return;
+        }
+        if (!dx || LV_ABS(dx) * 2 < LV_ABS(dy) * 3) return;
+        *steps = g.sec + 1;
+        drag_row_begin(g.sec);
+    }
+    if (cancel || blocked || finish || *steps != g.sec + 1) {
+        drag_row_end(*steps - 1, dx, cancel || blocked);
+        *steps = -1;
+    } else drag_row_move(dx);
+}
+
+static void tap_connecting(lv_coord_t x, lv_coord_t y) {
+    /* Hints are rebuilt on each transition. Only the current offer can accept a PSN switch. */
+    if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 0), x, y)) home_key(LV_KEY_ESC);
+    else if (app_psn_offer()) {
+        if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 1), x, y)) home_key(LV_KEY_RIGHT);
+        else if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 2), x, y)) home_key(LV_KEY_ENTER);
+    }
+}
+
+void home_tap(lv_coord_t x, lv_coord_t y) {
+    if (!g.root || lv_obj_has_flag(g.root, LV_OBJ_FLAG_HIDDEN) || splash_active() || ui_dialog_active() ||
+        ui_register_active())
+        return;
+    lv_obj_update_layout(g.root);
+    if (home_connecting()) {
+        if (app_conn_state() == CONN_CONNECTING) tap_connecting(x, y);
+        return; /* consume the whole connecting screen, even as it fades out */
+    }
+    if (app_conn_state() != CONN_IDLE) return;
+    if (home_settings_menu_open()) {
+        tap_settings(x, y);
+        return;
+    }
+    if (ctl_menu_is_open(&g.menu)) {
+        for (int i = 0; i < g.menu.n; i++) {
+            if (!ui_tap_hit(g.menu.rows[i], x, y)) continue;
+            ctl_menu_move(&g.menu, i - g.menu.sel);
+            menu_choose(); /* Forget still opens the confirmation dialog */
+            return;
+        }
+        if (!ui_tap_hit(g.menu.card, x, y)) home_back();
+        return;
+    }
+    if (ui_tap_hit(lv_obj_get_child(g.hints, 1), x, y)) {
+        home_back();
+        return;
+    }
+    for (int s = 0; s < SEC__N; s++) {
+        if (!ui_tap_hit(g.tabs[s], x, y)) continue;
+        g.zone = HOME_ROW;
+        if (g.sec != s) section_set(s, true);
+        paint();
+        return;
+    }
+    /* Later tiles paint above earlier tiles while the row moves. Include the left-edge peek. */
+    for (int i = g.n[g.sec] - 1; i >= 0 && i >= g.focus[g.sec] - 1; i--) {
+        if (!ui_tap_hit(g.tiles[g.sec][i].tile, x, y)) continue;
+        g.zone = HOME_ROW;
+        focus_tile(i);
+        paint();
+        if (g.sec == HOME_CONSOLES && on_add_tile()) ui_register_open();
+        return;
+    }
+    if (g.sec == HOME_SETTINGS) {
+        tap_settings(x, y);
+        return;
+    }
+    if (on_add_tile()) return;
+    for (int i = 0; i < ACT__N; i++) {
+        if (!ui_tap_hit(g.btn[i], x, y)) continue;
+        g.zone = HOME_ACTIONS;
+        g.item = i;
+        home_key(LV_KEY_ENTER);
+        return;
+    }
+    for (int i = 0; i < CARD__N; i++) {
+        if (!ui_tap_hit(g.card[i], x, y)) continue;
+        card_jump(i); /* navigate only, never change the setting with this tap */
+        paint();
+        return;
+    }
 }
 
 bool home_back(void) {

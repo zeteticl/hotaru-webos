@@ -1,7 +1,10 @@
 /* ui/perf.c - Stream Health, drawn on the LVGL layer above the game. */
 #include "perf.h"
 #include "controls.h"
+#include "stream_menu.h"
+#include "tap.h"
 #include "theme.h"
+#include "ui.h"
 #include "../app.h"
 #include "../config/config.h"
 #include "../chiaki/lab_metrics.h"
@@ -37,13 +40,17 @@
 enum { SERIES = 5, SAMPLES = 60 };
 enum { SYSTEM, PLAYBACK, UDP, FEEDBACK, VIDEO, DECODER, AUDIO, ROWS };
 static const uint32_t g_colors[SERIES] = { COL_PSN_HI, COL_INFO, COL_PS_CROSS, COL_WARN, COL_PS_SQUARE };
+/* The panel can be rebuilt when the layout changes. Keep the user's choice
+ * separate from its temporarily clamped position above the stream menu. */
+static lv_point_t g_preferred = { PANEL_MARGIN, PANEL_MARGIN };
 static struct {
     lv_obj_t *box, *heading, *source, *target, *wait, *estimate;
     lv_obj_t *line[SERIES], *value[SERIES], *left[ROWS], *right[ROWS];
     lv_point_t pts[SERIES][SAMPLES];
     double hist[SERIES][SAMPLES];
     int count[SERIES];
-    bool visible, compact, transparent;
+    bool visible, compact, transparent, menu, dragging;
+    lv_point_t pos, start;
 } g_panel;
 static struct {
     uint32_t tick;
@@ -71,6 +78,55 @@ static void put(lv_obj_t *l, const char *fmt, ...) {
     if (strcmp(lv_label_get_text(l), b)) lv_label_set_text(l, b);
 }
 
+static void place_panel(int x, int y) {
+    int width = g_panel.compact ? COMPACT_W : FULL_W;
+    int height = g_panel.compact ? COMPACT_H : FULL_H;
+    int bottom = lv_disp_get_ver_res(NULL) - (g_panel.menu ? STREAM_MENU_HEIGHT : 0);
+    x = LV_CLAMP(0, x, LV_MAX(0, lv_disp_get_hor_res(NULL) - width));
+    y = LV_CLAMP(0, y, LV_MAX(0, bottom - height));
+    if (g_panel.pos.x == x && g_panel.pos.y == y) return;
+    g_panel.pos = (lv_point_t){ x, y };
+    /* LVGL invalidates the old and new areas for the next display refresh.
+     * Avoid a full display flush (or a fresh metrics sample) per motion. */
+    lv_obj_set_pos(g_panel.box, x, y);
+}
+
+lv_obj_t *ui_perf_panel(void) { return g_panel.visible ? g_panel.box : NULL; }
+
+void ui_perf_drag(lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish, bool cancel) {
+    if (!steps || *steps < 0) return;
+    if (cancel || !g_panel.visible || !config_get()->lab.overlay || app_conn_state() != CONN_STREAMING ||
+        g_panel.menu != ui_overlay_open()) {
+        if (g_panel.dragging) place_panel(g_preferred.x, g_preferred.y);
+        g_panel.dragging = false;
+        *steps = -1;
+        return;
+    }
+    if (*steps == 0) {
+        lv_obj_update_layout(g_panel.box);
+        lv_area_t area;
+        lv_obj_get_coords(g_panel.box, &area);
+        lv_point_t down = { x0, y0 };
+        if (!ui_tap_hit(g_panel.box, x0, y0) || !_lv_area_is_point_on(&area, &down, R_MD)) {
+            *steps = -1; /* never capture a drag that started outside */
+            return;
+        }
+        g_panel.start = g_panel.pos;
+        g_panel.dragging = true;
+        *steps = 1;
+    }
+    if (!g_panel.dragging) {
+        *steps = -1; /* layout, menu or visibility changed during this contact */
+        return;
+    }
+    place_panel(g_panel.start.x + x - x0, g_panel.start.y + y - y0);
+    if (finish) {
+        g_preferred = g_panel.pos;
+        g_panel.dragging = false;
+        *steps = -1;
+    }
+}
+
 static void create_panel(bool compact, bool transparent) {
     /* Only one layout exists at a time. Compact mode allocates no graph objects. */
     if (g_panel.box) lv_obj_del(g_panel.box);
@@ -80,7 +136,6 @@ static void create_panel(bool compact, bool transparent) {
     int width = compact ? COMPACT_W : FULL_W;
     g_panel.box = ctl_rect(lv_layer_top(), width, compact ? COMPACT_H : FULL_H, R_MD, COL_INSET,
                            transparent ? TRANSLUCENT_OPA : LV_OPA_COVER);
-    lv_obj_set_pos(g_panel.box, PANEL_MARGIN, PANEL_MARGIN);
     lv_obj_clear_flag(g_panel.box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_set_style_border_color(g_panel.box, C(COL_LINE), 0);
     lv_obj_set_style_border_width(g_panel.box, 1, 0);
@@ -198,7 +253,7 @@ static void details(const lab_snapshot_t *s, uint32_t now) {
     bool delay = s->has_playback && s->delay_ms >= 0;
     if (delay) put(g_panel.left[PLAYBACK], "Smoothing delay  %d ms", s->delay_ms);
     else put(g_panel.left[PLAYBACK], "Smoothing delay  --");
-    totals(g_panel.right[PLAYBACK], "Restarts", s->has_playback, s->restarts);
+    totals(g_panel.right[PLAYBACK], "Pacing resets", s->has_playback, s->restarts);
     put(g_panel.left[UDP], "UDP socket drops (10 s)");
     if (!s->core && s->udp_delta >= 0) put(g_panel.right[UDP], "%lld", (long long)s->udp_delta);
     else put(g_panel.right[UDP], "--");
@@ -218,7 +273,7 @@ static void details(const lab_snapshot_t *s, uint32_t now) {
     bool frames = s->has_frames;
     bool audio = !s->core && s->has_audio;
     totals(g_panel.left[VIDEO], "Missed frames", frames, s->missing);
-    totals(g_panel.right[VIDEO], "Ref fixes", frames, s->recovered);
+    totals(g_panel.right[VIDEO], "Recovered", frames, s->recovered);
     totals(g_panel.left[DECODER], "NDL rejects", s->seen, s->rejected);
     totals(g_panel.right[DECODER], "IDR requests", s->has_playback && !s->core, s->requests);
     totals(g_panel.left[AUDIO], "Audio duplicates", audio, s->dup);
@@ -274,6 +329,7 @@ bool ui_perf_tick(bool streaming) {
     if (!show && g_panel.visible) {
         lv_obj_add_flag(g_panel.box, LV_OBJ_FLAG_HIDDEN);
         g_panel.visible = false;
+        g_panel.dragging = false;
         memset(g_panel.count, 0, sizeof(g_panel.count));
     }
     if (!streaming || (!show && !lab->logging)) {
@@ -300,6 +356,12 @@ bool ui_perf_tick(bool streaming) {
     }
     if (!show) return false;
     if (!g_panel.box || g_panel.compact != lab->compact) create_panel(lab->compact, lab->transparent);
+    bool menu = ui_overlay_open();
+    if (!g_panel.visible || g_panel.menu != menu) {
+        g_panel.menu = menu;
+        g_panel.dragging = false;
+        place_panel(g_preferred.x, g_preferred.y);
+    }
     if (g_panel.transparent != lab->transparent) {
         g_panel.transparent = lab->transparent;
         lv_obj_set_style_bg_opa(g_panel.box, lab->transparent ? TRANSLUCENT_OPA : LV_OPA_COVER, 0);

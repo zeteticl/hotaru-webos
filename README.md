@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 0.5.2
+# Hotaru Lab X2 · 0.5.3
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -75,7 +75,7 @@ The name is Japanese: hotaru (蛍) is a firefly, a small light glowing in anothe
   audio
 - **Smooth playback** - a short playout buffer that hides the stalls a TV's Wi-Fi causes
 - **A PS5-style home screen** - consoles as tiles, settings changed in place, everything reachable with the D-pad,
-  the left stick or the TV remote; no pointer anywhere
+  the left stick or the TV remote. Tap Home, Settings or the stream menu on a compatible touchscreen
 - **Console discovery** - each console shows whether it is ready, in rest mode or away; Start Remote Play wakes a
   console in rest mode first, and a console the router gave a new address is followed
 - **One console, two routes** - pair it with its PIN at home and find it through PSN too: it stays one tile, uses

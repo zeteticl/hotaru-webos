@@ -8,8 +8,8 @@
  * their setting. The backdrop tint and the key art on the right follow the focus. Settings: a tile
  * per panel (home_settings.c), whose rows change values in place with LEFT/RIGHT.
  *
- * Driven by keys only (no pointer): ui.c forwards LV_KEY_* from the key sink that holds the main
- * group's focus. While a session connects Home shows a "Connecting" screen (Circle cancels);
+ * Keys and taps share focus. Drag the tile row to browse, then tap Start Remote Play to connect.
+ * While connecting, Circle cancels;
  * while it streams Home is hidden (ui.c) and the stream menu takes over.
  */
 #ifndef HOTARU_HOME_H
@@ -22,6 +22,9 @@
 #include "../input/input.h"
 
 void home_create(lv_obj_t *parent);
+void home_tap(lv_coord_t x, lv_coord_t y); /* a completed tap in LVGL screen coordinates */
+/* Start with *steps = 0 per contact. A drag owns the whole contact, including its release. */
+void home_drag(lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish, bool cancel);
 void home_key(uint32_t key);     /* LV_KEY_UP/DOWN/LEFT/RIGHT/ENTER from the key sink */
 bool home_back(void);            /* Circle / Back: false when there is nothing to go back from */
 void home_section_step(int dir); /* L1 / R1: Consoles <-> Settings */

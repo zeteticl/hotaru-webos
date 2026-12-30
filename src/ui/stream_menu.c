@@ -10,14 +10,17 @@
 #include "../input/input.h"
 #include "art.h"
 #include "controls.h"
+#include "dialog.h"
 #include "motion.h"
 #include "smooth.h"
+#include "tap.h"
 #include "ui.h"
 
-#define SHEET_H   404
+#define SHEET_H   STREAM_MENU_HEIGHT
 #define CARD_W    312
 #define CARD_H    180
 #define CARD_GAP  32
+#define VALUE_Y   132
 #define MARGIN_X  96
 #define PAD_ART_H 40
 #define BATT_W    64 /* the Controller card's battery gauge, top right of the pad art */
@@ -49,7 +52,11 @@ static const char *card_value(int i) {
     char v[48];
     bool left = false, right = false; /* the directions the value can still step */
     switch (i) {
-        case C_RESUME: return c->lab.overlay ? "Stream Health on" : "Stream Health off";
+        case C_RESUME:
+            snprintf(v, sizeof(v), "Stream Health %s", c->lab.overlay ? "on" : "off");
+            left = c->lab.overlay;
+            right = !left;
+            break;
         case C_QUALITY:
             snprintf(v, sizeof(v), "%dp" BULLET "%d fps", c->stream.height, c->stream.fps);
             left = quality_index() > 0;
@@ -68,11 +75,11 @@ static const char *card_value(int i) {
             right = !c->input.rumble;
             break;
         case C_DISCONNECT:
-            snprintf(v, sizeof(v), "%s", c->session.sleep_on_disconnect ? "End and sleep" : "End the session");
+            snprintf(v, sizeof(v), "%s", c->session.sleep_on_disconnect ? "Rest mode on" : "Rest mode off");
             left = c->session.sleep_on_disconnect;
             right = !c->session.sleep_on_disconnect;
             break;
-        default: return "End the session";
+        default: return "";
     }
     if (left && right) snprintf(buf, sizeof(buf), LV_SYMBOL_LEFT "   %s   " LV_SYMBOL_RIGHT, v);
     else if (left) snprintf(buf, sizeof(buf), LV_SYMBOL_LEFT "   %s", v);
@@ -180,7 +187,7 @@ void stream_menu_open(bool open) {
         pad_art_set(art_pad(input_pad_kind()));
         values_refresh();
         tick_cb(NULL);
-        lv_label_set_text(g.note, "");
+        lv_label_set_text(g.note, "Tap either side of a value to change it");
         hints_refresh();
         lv_obj_clear_flag(g.sheet, LV_OBJ_FLAG_HIDDEN);
         motion_from(g.sheet, MO_TY, SHEET_H + 60, 0, 420, 0, NULL);
@@ -191,6 +198,7 @@ void stream_menu_open(bool open) {
         paint();
         lv_timer_resume(g.tick);
     } else {
+        ui_dialog_cancel_disconnect();
         lv_timer_pause(g.tick);
         motion_then(g.sheet, MO_TY, SHEET_H + 60, 240, lv_anim_path_ease_in, hidden_cb);
     }
@@ -216,7 +224,9 @@ static void adjust(int dir) {
         s->width = q >= 2 ? 1920 : 1280;
         s->height = q >= 2 ? 1080 : 720;
         s->fps = q % 2 ? 60 : 30;
-        motion_roll_text(g.note, LV_SYMBOL_REFRESH "   The stream restarts with the new quality when the menu closes",
+        motion_roll_text(g.note,
+                         app_stream_settings_pending() ? LV_SYMBOL_REFRESH "   Closing the menu restarts the stream"
+                                                       : "Stream quality unchanged",
                          1);
     } else if (g.focus == C_SMOOTH) {
         int cur = ui_smooth_index(config_get()), i = LV_CLAMP(0, cur + dir, SMOOTH_COUNT - 1);
@@ -225,10 +235,11 @@ static void adjust(int dir) {
             return;
         }
         ui_smooth_select(config_get(), i);
-        motion_roll_text(g.note,
-                         config_get()->lab.adaptive ? "Auto adjusts the delay up to 200 ms"
-                                                    : "Smooth playback applies right away",
-                         1);
+        if (!app_stream_settings_pending())
+            motion_roll_text(g.note,
+                             config_get()->lab.adaptive ? "Auto adjusts the delay up to 200 ms"
+                                                        : "Smooth playback applies right away",
+                             1);
     } else if (g.focus == C_PAD) {
         bool rumble = dir > 0;
         if (rumble == config_get()->input.rumble) {
@@ -248,6 +259,9 @@ static void adjust(int dir) {
             return;
         }
         sess->sleep_on_disconnect = sleep;
+        if (!app_stream_settings_pending())
+            motion_roll_text(
+                g.note, sleep ? "Disconnect will request rest mode" : "Disconnect will skip the rest mode request", 1);
     } else {
         return;
     }
@@ -283,11 +297,44 @@ void stream_menu_key(uint32_t k) {
         ui_overlay_toggle();
         return;
     }
-    if (g.focus != prev) {
-        if (g.focus == C_DISCONNECT || prev == C_DISCONNECT) lv_label_set_text(g.note, "");
-        hints_refresh();
-    }
+    if (g.focus != prev) hints_refresh();
     paint();
+}
+
+static void disconnect_confirmed(void *user) {
+    (void)user;
+    if (g.open && app_conn_state() == CONN_STREAMING) app_disconnect();
+}
+
+void stream_menu_tap(lv_coord_t x, lv_coord_t y) {
+    if (!g.open || ui_dialog_active() || app_conn_state() != CONN_STREAMING) return;
+    lv_obj_update_layout(g.sheet);
+    if (!ui_tap_hit(g.sheet, x, y)) {
+        lv_area_t sheet;
+        lv_obj_get_coords(g.sheet, &sheet);
+        if (x >= sheet.x1 && x <= sheet.x2 && y >= 0 && y < sheet.y1) ui_overlay_toggle();
+        return;
+    }
+    for (int i = 0; i < C__N; i++) {
+        if (!ui_tap_hit(g.cards[i], x, y)) continue;
+        lv_area_t card;
+        lv_obj_get_coords(g.cards[i], &card);
+        if (i != g.focus) {
+            g.focus = i;
+            hints_refresh();
+            paint();
+        }
+        /* Anchor the bottom row to its card while its label rolls. Tapping a
+         * setting never triggers the action in the upper part of that card. */
+        if (y >= card.y1 + VALUE_Y - 6 || (i != C_RESUME && i != C_DISCONNECT)) {
+            adjust(x - card.x1 < lv_area_get_width(&card) / 2 ? -1 : 1);
+        } else if (i == C_RESUME) {
+            ui_overlay_toggle();
+        } else {
+            ui_confirm_disconnect(config_get()->session.sleep_on_disconnect, disconnect_confirmed);
+        }
+        return;
+    }
 }
 
 void stream_menu_refresh(void) {
@@ -372,7 +419,7 @@ void stream_menu_create(lv_obj_t *parent) {
         g.vals[i] = lv_label_create(c);
         lv_obj_set_style_text_font(g.vals[i], FONT_CAPTION, 0);
         lv_obj_set_style_text_opa(g.vals[i], LV_OPA_70, 0);
-        lv_obj_set_pos(g.vals[i], 28, 132);
+        lv_obj_set_pos(g.vals[i], 28, VALUE_Y);
     }
     g.hints = ctl_hints(g.sheet);
     lv_obj_set_pos(g.hints, x0, 334);

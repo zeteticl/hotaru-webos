@@ -384,11 +384,14 @@ static void probe_network(void) {
 
 static void probe_apply(void) {
     log_lab_metrics(config_get()->lab.logging);
-    bool on = g_probe_forced || config_get()->debug.probe;
+    bool requested = g_probe_forced || config_get()->debug.probe;
+    bool on = config_get()->lab.logging && requested;
     if (on == log_probe_on()) return;
     log_set_probe(on);
     log_event(on ? LOG_WARN : LOG_INFO, "PROBE", "Diagnostics %s",
-              on ? "on: input event types and timing are logged" : "off");
+              on          ? "on. Recording input event types and timing."
+              : requested ? "paused. Enable Log stream metrics in Lab to resume."
+                          : "off");
     if (on) probe_network();
 }
 

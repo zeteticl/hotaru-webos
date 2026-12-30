@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.2
+# Hotaru Lab X2 · 0.5.3
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -10,6 +10,25 @@ Uninstalling or clearing data can erase the pairing and the local backup. An upd
 require pairing again. On first launch with a saved configuration, X2 makes and checks a private
 copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
 Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
+
+## Touch controls
+
+Tap a console tile to focus it, then tap Start to connect. Tap Settings and a panel tile to open
+its controls. Tap either column in Lab to change a setting. Use the remote or controller for
+console registration and account entry. StanbyME uses [full touch](https://webostv.developer.lge.com/develop/guides/stanbyme-touch-screen)
+for continuous gestures. The app also accepts left-button mouse input.
+Drag the console or Settings icons horizontally and release to snap to a tile. Their order is fixed.
+Under Stream choose Custom, then drag the bitrate bar and release to save. Drag vertically inside Log
+to scroll. Drag a visible Stream Health panel to move it for this launch. With the menu open,
+the panel stays above the controls.
+
+During playback tap the video to open the menu. Tap the left or right side of a value to adjust it.
+The bottom rows on Resume and Disconnect control Stream Health and the rest mode preference.
+Tap Resume or the video above the menu to close it. Disconnect opens a confirmation with Cancel selected.
+Touches control Hotaru only. They do not emulate a DualSense touchpad or send commands to games.
+
+Turning off Log stream metrics also pauses Extra diagnostics until logging resumes. Core reports
+unavailable FEC and IDR counts as n/a in the log. Pacing resets count restarts of the playback clock.
 
 ## One Lab screen
 

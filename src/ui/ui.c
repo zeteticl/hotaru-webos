@@ -23,6 +23,8 @@ static bool g_ready, g_covered;
 
 static bool g_overlay; /* the stream menu is (being) opened */
 
+bool ui_stream_menu_open(void) { return g_overlay; }
+
 bool ui_overlay_open(void) { return stream_menu_visible(); }
 
 /* streaming: Home goes away and the screen turns transparent, so only the stream menu (when

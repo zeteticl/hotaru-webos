@@ -14,15 +14,18 @@
 #ifndef HOTARU_STREAM_MENU_H
 #define HOTARU_STREAM_MENU_H
 
+#define STREAM_MENU_HEIGHT 404
+
 #include <stdbool.h>
 #include <lvgl.h>
 
 void stream_menu_create(lv_obj_t *parent);
-void stream_menu_open(bool open);   /* slides in / out */
-bool stream_menu_visible(void);     /* on screen, also while sliding out */
-void stream_menu_key(uint32_t key); /* LV_KEY_* while open */
-void stream_menu_adjust(int dir);   /* L1/R1: change the focused card */
-void stream_menu_refresh(void);     /* connection, settings or pad changed */
+void stream_menu_open(bool open);                 /* slides in / out */
+bool stream_menu_visible(void);                   /* on screen, also while sliding out */
+void stream_menu_key(uint32_t key);               /* LV_KEY_* while open */
+void stream_menu_tap(lv_coord_t x, lv_coord_t y); /* tap values to adjust, Disconnect asks first */
+void stream_menu_adjust(int dir);                 /* L1/R1: change the focused card */
+void stream_menu_refresh(void);                   /* connection, settings or pad changed */
 
 /* for tests */
 int stream_menu_focus(void);

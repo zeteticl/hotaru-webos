@@ -5,7 +5,7 @@
  * the main group holds one invisible key sink that takes every key (the arrows too,
  * INPUT_FLAG_ARROWS) and hands it to what is in front: a dialog (dialog.h), Add a console
  * (register.h), the stream menu (stream_menu.h) or Home (home.h). No screen uses an LVGL group of
- * its own, and nothing turns the pointer on. Everything must fit 1920x1080 with no overflow.
+ * its own. SDL taps use the same actions (tap.h). Everything must fit 1920x1080 with no overflow.
  */
 #ifndef HOTARU_UI_H
 #define HOTARU_UI_H
@@ -29,10 +29,11 @@ lv_obj_t *ui_scroll_fallback(void);            /* input hook: the log console on
  * L1/R1 (or the remote's Up/Down when no controller is connected) change the focused card.
  * Closing it with edited video settings restarts the stream. */
 void ui_overlay_toggle(void);
-bool ui_overlay_open(void); /* the stream menu is on screen (also while it slides away) */
-void ui_pad_back(void);     /* input hook: Circle, one level back */
-void ui_pad_shift(void);    /* input hook: L2/R2, the on-screen keyboard's capitals */
-bool ui_back(void);         /* one level back; false at Home's top level (Back exits) */
-void ui_cover(bool on);     /* a full-screen overlay covers Home: Home stops drawing */
+bool ui_stream_menu_open(void); /* accepts input, excluding the exit animation */
+bool ui_overlay_open(void);     /* the stream menu is on screen (also while it slides away) */
+void ui_pad_back(void);         /* input hook: Circle, one level back */
+void ui_pad_shift(void);        /* input hook: L2/R2, the on-screen keyboard's capitals */
+bool ui_back(void);             /* one level back; false at Home's top level (Back exits) */
+void ui_cover(bool on);         /* a full-screen overlay covers Home: Home stops drawing */
 
 #endif

@@ -25,6 +25,8 @@ void home_lab_build(lv_obj_t *panel);
 void home_lab_refresh(void);
 void home_lab_focus(int row);
 bool home_lab_key(int *row, uint32_t key);
+int home_lab_tap(lv_coord_t x, lv_coord_t y);
+const char *home_lab_route_name(void);
 
 /* home_settings.c: the panels under the Settings row, one per tile */
 void home_settings_build(lv_obj_t *parent);
@@ -34,6 +36,12 @@ int home_settings_first_row(int panel);        /* the row the focus enters on, -
 void home_settings_focus(int panel, int row);  /* row -1 = no row focused */
 /* a key while a row of `panel` has the focus; *row moves. false = the focus leaves the panel (up) */
 bool home_settings_key(int panel, int *row, uint32_t key);
+/* row is -1 if outside the panel. Return the row to focus, -1 for a miss or -2 to keep focus. */
+int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y);
+/* steps is zero at the start of a gesture. Pass its last value through release or cancellation.
+ * Returns the row to focus or -1 for no matching drag. */
+int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish,
+                       bool cancel);
 void home_settings_refresh(void);   /* config, PSN account, pad or connection changed */
 bool home_settings_menu_open(void); /* a settings pop-up (the PSN account menu) has the keys */
 void home_settings_menu_close(void);

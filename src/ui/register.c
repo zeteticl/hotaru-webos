@@ -11,6 +11,7 @@
 #include "controls.h"
 #include "motion.h"
 #include "qr.h"
+#include "tap.h"
 #include "ui.h"
 
 #define SAFE_X    96
@@ -1111,6 +1112,11 @@ void ui_register_key(uint32_t k) {
         default: break;
     }
     paint();
+}
+
+void ui_register_tap(lv_coord_t x, lv_coord_t y) {
+    /* Registration input remains on the remote or pad. Allow a safe way out. */
+    if (R.hints && ui_tap_hit(lv_obj_get_child(R.hints, 1), x, y)) ui_register_back();
 }
 
 void ui_register_back(void) {

@@ -7,6 +7,7 @@
 #include "controls.h"
 #include "dialog.h"
 #include "motion.h"
+#include "tap.h"
 
 #define LAB_TOP      168
 #define LAB_HELP_X   744
@@ -59,8 +60,8 @@ static const struct {
                                               "Stream or turn on Adaptive smoothing here." },
     [ADAPTIVE] = { "Adaptive smoothing #52", "Auto adjusts buffering up to 200 ms to smooth out stalls. This can delay "
                                              "controls. Turn it off to restore your manual delay." },
-    [HEALTH] = { "Stream Health", "Show video rate, console target and fps over the game. On Resume, R1 shows the "
-                                  "panel and L1 hides it. Without a pad, use Down or Up." },
+    [HEALTH] = { "Stream Health", "Show video rate, console target and fps. Drag the panel to move it until you quit. "
+                                  "On Resume use L1 or R1, or Up or Down on the remote." },
     [COMPACT] = { "Compact view", "Use a small Stream Health panel. Turn this off to see 60-second trends and detailed "
                                   "readings. Enable Stream Health to see the panel." },
     [TRANSPARENT] = { "Transparent background", "See the game through Stream Health. Turn this off for a solid "
@@ -108,8 +109,8 @@ static void lab_help(int i) {
                                           : i >= ROUTE   ? "LAB X ONLY"
                                                          : "BOTH ENGINES");
     lv_label_set_text_static(g_lab.heading, i < 0 ? "Choose a setting" : g_options[i].name);
-    lv_label_set_text_static(g_lab.detail, i < 0 ? "Use the arrows to move. Choose the engine on the left. The network "
-                                                   "settings on the right apply only to Lab X."
+    lv_label_set_text_static(g_lab.detail, i < 0 ? "Tap a setting to change it, or move with the arrows and press OK. "
+                                                   "The network settings on the right apply only to Lab X."
                                                  : g_options[i].help);
 }
 
@@ -177,10 +178,12 @@ void home_lab_build(lv_obj_t *panel) {
     home_lab_refresh();
 }
 
+const char *home_lab_route_name(void) { return g_routes[config_get()->lab.route]; }
+
 void home_lab_refresh(void) {
     const lab_settings_t *lab = &config_get()->lab;
     lv_label_set_text_static(g_lab.cell[ENGINE].value, lab->core ? "Core #54" : "Lab X");
-    lv_label_set_text_static(g_lab.cell[ROUTE].value, g_routes[lab->route]);
+    lv_label_set_text_static(g_lab.cell[ROUTE].value, home_lab_route_name());
     lv_label_set_text_static(g_lab.cell[REORDER].value, g_windows[lab->reorder_ms / 8]);
     lv_label_set_text_static(g_lab.status, lab->core ? "Saved for Lab X" : "Lab X only");
     for (int i = 0; i < LAB_COUNT; i++) {
@@ -242,4 +245,13 @@ bool home_lab_key(int *row, uint32_t key) {
         lab_save();
     }
     return true;
+}
+
+int home_lab_tap(lv_coord_t x, lv_coord_t y) {
+    for (int i = 0; i < LAB_COUNT; ++i) {
+        if (!ui_tap_hit(g_lab.cell[i].box, x, y)) continue;
+        home_lab_key(&i, LV_KEY_ENTER); /* Restore still opens its confirmation dialog. */
+        return i;
+    }
+    return -1;
 }

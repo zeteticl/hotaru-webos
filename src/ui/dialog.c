@@ -7,6 +7,7 @@
 #include "../log.h"
 #include "controls.h"
 #include "motion.h"
+#include "tap.h"
 
 #define CONFIRM_W   920
 #define CONFIRM_PAD 44
@@ -19,10 +20,12 @@
 #define PASS_MAX    CTL_DIGITS_MAX
 
 enum { F_CANCEL, F_OK, F_PAD };
+typedef enum { CONFIRM_REMOVE, CONFIRM_RESTORE, CONFIRM_DISCONNECT } confirm_kind_t;
 
 static struct {
     lv_obj_t *root, *scrim, *card, *btn[2];
-    bool passcode, closing, restore;
+    bool passcode, closing;
+    confirm_kind_t kind;
     int focus, digits;
     char code[PASS_MAX + 1];
     ctl_numpad_t np;
@@ -73,7 +76,7 @@ static void paint(void) {
         lv_obj_set_style_opa(D.btn[F_OK], (int)strlen(D.code) == D.digits ? LV_OPA_COVER : LV_OPA_50, 0);
     } else {
         ctl_button_focus(D.btn[F_CANCEL], D.focus == F_CANCEL);
-        if (D.restore) ctl_button_focus(D.btn[F_OK], D.focus == F_OK);
+        if (D.kind == CONFIRM_RESTORE) ctl_button_focus(D.btn[F_OK], D.focus == F_OK);
         else ctl_button_danger_focus(D.btn[F_OK], D.focus == F_OK);
     }
 }
@@ -95,10 +98,10 @@ static lv_obj_t *buttons(lv_obj_t *parent, const char *ok_icon, const char *ok) 
 }
 
 static void confirm_open(const char *title, const char *message, const char *confirm_text, art_id_t art,
-                         ui_confirm_cb_t on_confirm, void *user, bool restore) {
+                         ui_confirm_cb_t on_confirm, void *user, confirm_kind_t kind) {
     if (D.root) return;
     memset(&D, 0, sizeof(D));
-    D.restore = restore;
+    D.kind = kind;
     D.ccb = on_confirm;
     D.user = user;
     D.focus = F_CANCEL; /* the safe default for a destructive action */
@@ -130,21 +133,33 @@ static void confirm_open(const char *title, const char *message, const char *con
     lv_obj_set_pos(ttl, tx, CONFIRM_PAD + 4);
     lv_obj_set_parent(body_l, D.card);
     lv_obj_set_pos(body_l, tx, CONFIRM_PAD + 56);
-    lv_obj_align(buttons(D.card, restore ? LV_SYMBOL_REFRESH : LV_SYMBOL_TRASH, confirm_text ? confirm_text : "OK"),
-                 LV_ALIGN_BOTTOM_RIGHT, -CONFIRM_PAD, -40);
+    const char *icon = kind == CONFIRM_RESTORE      ? LV_SYMBOL_REFRESH
+                       : kind == CONFIRM_DISCONNECT ? LV_SYMBOL_POWER
+                                                    : LV_SYMBOL_TRASH;
+    lv_obj_align(buttons(D.card, icon, confirm_text ? confirm_text : "OK"), LV_ALIGN_BOTTOM_RIGHT, -CONFIRM_PAD, -40);
     motion_from(D.card, MO_GROW, -40, 0, 420, 0, motion_spring);
     motion_from(D.card, MO_OPA, 0, 255, 220, 0, NULL);
     paint();
-    log_event(LOG_INFO, "UI", "confirm: %s", title);
+    log_event(LOG_INFO, "UI", "Confirmation opened");
 }
 
 void ui_confirm(const char *title, const char *message, const char *confirm_text, art_id_t art,
                 ui_confirm_cb_t on_confirm, void *user) {
-    confirm_open(title, message, confirm_text, art, on_confirm, user, false);
+    confirm_open(title, message, confirm_text, art, on_confirm, user, CONFIRM_REMOVE);
 }
 
 void ui_confirm_restore(const char *title, const char *message, ui_confirm_cb_t on_confirm) {
-    confirm_open(title, message, "Restore", ART__N, on_confirm, NULL, true);
+    confirm_open(title, message, "Restore", ART__N, on_confirm, NULL, CONFIRM_RESTORE);
+}
+
+void ui_confirm_disconnect(bool sleep, ui_confirm_cb_t on_confirm) {
+    const char *message = sleep ? "End this stream and ask the console to enter rest mode."
+                                : "End this stream without sending a rest mode request.";
+    confirm_open("Disconnect from Remote Play?", message, "Disconnect", ART__N, on_confirm, NULL, CONFIRM_DISCONNECT);
+}
+
+void ui_dialog_cancel_disconnect(void) {
+    if (D.root && D.kind == CONFIRM_DISCONNECT) finish(false);
 }
 
 void ui_passcode(const char *title, const char *message, int digits, const char *ok_text, ui_passcode_cb_t on_done,
@@ -176,7 +191,7 @@ void ui_passcode(const char *title, const char *message, int digits, const char 
     lv_obj_set_pos(D.np.box, 1920 - SHEET_X - ctl_numpad_w(PASS_KEY), 48);
     motion_from(D.card, MO_TY, SHEET_H + 60, 0, 420, 0, NULL);
     paint();
-    log_event(LOG_INFO, "UI", "passcode: %s", title);
+    log_event(LOG_INFO, "UI", "Passcode prompt opened");
 }
 
 static void pass_type(char c) {
@@ -230,6 +245,28 @@ void ui_dialog_key(uint32_t k) {
     paint();
 }
 
+void ui_dialog_tap(lv_coord_t x, lv_coord_t y) {
+    if (!D.root || D.closing) return;
+    lv_obj_update_layout(D.root);
+    /* Taps on the scrim or between buttons are absorbed by the modal. */
+    for (int i = F_CANCEL; i <= F_OK; i++) {
+        if (!ui_tap_hit(D.btn[i], x, y)) continue;
+        D.focus = i;
+        ui_dialog_key(LV_KEY_ENTER);
+        return;
+    }
+    if (!D.passcode) return;
+    for (int i = 0; i < CTL_NP_KEYS; i++) {
+        if (i == 9 || !ui_tap_hit(D.np.key[i], x, y)) continue;
+        /* A full code moves focus to OK. Another digit must never submit it. */
+        if (i != 11 && (int)strlen(D.code) >= D.digits) return;
+        D.focus = F_PAD;
+        ctl_numpad_select(&D.np, i);
+        ui_dialog_key(LV_KEY_ENTER);
+        return;
+    }
+}
+
 void ui_dialog_back(void) { finish(false); }
 
 bool ui_dialog_active(void) { return D.root != NULL; }
@@ -238,3 +275,5 @@ bool ui_passcode_active(void) { return D.root && D.passcode; }
 int ui_dialog_focus(void) { return D.focus; }
 const char *ui_passcode_text(void) { return D.code; }
 lv_obj_t *ui_dialog_root(void) { return D.root; }
+lv_obj_t *ui_dialog_button(int i) { return D.root && i >= F_CANCEL && i <= F_OK ? D.btn[i] : NULL; }
+lv_obj_t *ui_dialog_digit_key(int i) { return D.passcode && i >= 0 && i < CTL_NP_KEYS && i != 9 ? D.np.key[i] : NULL; }

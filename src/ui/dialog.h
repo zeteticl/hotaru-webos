@@ -26,12 +26,15 @@ typedef void (*ui_passcode_cb_t)(const char *code, void *user); /* code NULL on 
 void ui_confirm(const char *title, const char *message, const char *confirm_text, art_id_t art,
                 ui_confirm_cb_t on_confirm, void *user);
 void ui_confirm_restore(const char *title, const char *message, ui_confirm_cb_t on_confirm);
+void ui_confirm_disconnect(bool sleep, ui_confirm_cb_t on_confirm);
+void ui_dialog_cancel_disconnect(void); /* dismiss only the session-specific prompt */
 void ui_passcode(const char *title, const char *message, int digits, const char *ok_text, ui_passcode_cb_t on_done,
                  void *user);
 
 bool ui_dialog_active(void);
 void ui_dialog_key(uint32_t key); /* LV_KEY_*, or a typed digit */
-void ui_dialog_back(void);        /* cancel */
+void ui_dialog_tap(lv_coord_t x, lv_coord_t y);
+void ui_dialog_back(void); /* cancel */
 
 /* for tests */
 bool ui_confirm_active(void);
@@ -39,5 +42,7 @@ bool ui_passcode_active(void);
 int ui_dialog_focus(void); /* 0 Cancel, 1 the action, 2 the number pad */
 const char *ui_passcode_text(void);
 lv_obj_t *ui_dialog_root(void);
+lv_obj_t *ui_dialog_button(int i);    /* 0 Cancel, 1 the action */
+lv_obj_t *ui_dialog_digit_key(int i); /* keypad indices, no decimal point */
 
 #endif

@@ -44,9 +44,11 @@ static void refresh(lv_timer_t *t) {
     size_t n = 0;
     for (int i = 0; i < g_count; i++)
         n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s%s", i ? "\n" : "", g_lines[i]);
+    /* Keep the user's place when they have scrolled back to read older events. */
+    bool follow = lv_obj_get_scroll_bottom(g_view) <= 1;
     lv_label_set_text(g_label, buf);
     lv_obj_update_layout(g_view);
-    lv_obj_scroll_to_y(g_view, LV_COORD_MAX, LV_ANIM_ON);
+    if (follow) lv_obj_scroll_to_y(g_view, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
 static void sink(log_level_t level, const char *tag, const char *msg) {

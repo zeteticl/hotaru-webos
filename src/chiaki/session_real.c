@@ -448,7 +448,7 @@ static void stream_socket_tune(void) {
     socklen_t len = sizeof(before);
     getsockopt(s, SOL_SOCKET, SO_RCVBUF, &before, &len);
     if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want)) != 0) {
-        log_msg("stream: could not enlarge the socket receive buffer (%d bytes)", before);
+        log_msg("stream: socket receive buffer resize failed (%d bytes before)", before);
         return;
     }
     len = sizeof(after);
@@ -1254,20 +1254,25 @@ static void stats_tick(void) {
     feeder_stats(g_video_feed, &vs, true);
     feeder_stats(g_audio_feed, &as, true);
     double secs = dt / 1000.0;
-    log_msg("stats: %.1f s, %.1f fps, %.1f Mbps, %u frame(s) lost, %u FEC failure(s), %u IDR request(s), "
-            "%u recovered, %s id=%u",
-            secs, frames / secs, (double)bytes * 8.0 / secs / 1e6, lost, fec, idr, rec, sock, report_id);
+    if (g_using_core)
+        log_msg("stats: %.1f s, %.1f fps, %.1f Mbps, %u frame(s) lost, FEC failures n/a, IDR requests n/a, "
+                "%u recovered, %s id=%u",
+                secs, frames / secs, (double)bytes * 8.0 / secs / 1e6, lost, rec, sock, report_id);
+    else
+        log_msg("stats: %.1f s, %.1f fps, %.1f Mbps, %u frame(s) lost, %u FEC failure(s), %u IDR request(s), "
+                "%u recovered, %s id=%u",
+                secs, frames / secs, (double)bytes * 8.0 / secs / 1e6, lost, fec, idr, rec, sock, report_id);
     log_msg("stats: frame gap max %u ms, NDL video push max %u ms, NDL render queue max %d, NDL audio max %d ms, "
             "queue max video %u/%u audio %u/%u, queue drops %u/%u id=%u",
             gap, push, vbuf, abuf, vs.depth_max, feeder_slots(g_video_feed), as.depth_max, feeder_slots(g_audio_feed),
             vs.dropped, as.dropped, report_id);
     int smooth = config_get()->stream.smooth_ms;
     if (config_get()->lab.adaptive)
-        log_msg("stats: smoothing Auto, adding %d ms now, %u late frame(s) so far", SDL_AtomicGet(&g_av_delay_ms),
+        log_msg("stats: smoothing Auto, adding %d ms now, %u pacing restart(s) so far", SDL_AtomicGet(&g_av_delay_ms),
                 restarts);
     else if (smooth > 0)
-        log_msg("stats: smoothing up to %d ms, adding %d ms now, %u restart(s) so far (a stall longer than the delay)",
-                smooth, SDL_AtomicGet(&g_av_delay_ms), restarts);
+        log_msg("stats: smoothing up to %d ms, adding %d ms now, %u pacing restart(s) so far", smooth,
+                SDL_AtomicGet(&g_av_delay_ms), restarts);
 }
 
 static void lab_poll_recovery(void) {

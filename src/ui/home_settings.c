@@ -22,6 +22,7 @@
 #include "motion.h"
 #include "register.h"
 #include "smooth.h"
+#include "tap.h"
 
 #define MAX_ROWS   5
 #define SUM_X      (HOME_PROW_W + 40)
@@ -85,7 +86,9 @@ static struct {
     lv_obj_t *pad_art_box, *pad_art, *pad_name, *pad_state, *pad_note; /* Controller */
     lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct;                 /* Controller: the battery gauge */
     lv_obj_t *log_card, *log;                                          /* Log */
-    lv_obj_t *about_ver, *about_net;                                   /* About */
+    int preview_mbps; /* Zero outside a bitrate drag. Never store a preview in the configuration. */
+    lv_coord_t log_drag_y;
+    lv_obj_t *about_ver, *about_net, *about_probe; /* About */
     art_id_t pad_art_id;
     int shown;
 } g = { .shown = -1 };
@@ -139,7 +142,7 @@ static void stream_controls_refresh(void) {
     ctl_seg_select(&r[ST_PRESET].seg, preset_index(s));
     ctl_seg_select(&r[ST_QUALITY].seg, quality_index(s));
     ctl_seg_select(&r[ST_CODEC].seg, app_stream_h264_only() ? 0 : codec_index(s));
-    ctl_meter_set(&r[ST_BITRATE].meter, s->bitrate_kbps / 1000);
+    if (!g.preview_mbps) ctl_meter_set(&r[ST_BITRATE].meter, s->bitrate_kbps / 1000);
     ctl_seg_select(&r[ST_SMOOTH].seg, ui_smooth_index(config_get()));
     lv_coord_t y = 0;
     for (int i = 0; i < g.nrows[SET_STREAM]; i++) {
@@ -242,7 +245,7 @@ static void build_stream(void) {
                     h264 ? "H.264 only: this TV's media API has no H.265 or HDR"
                          : "Decoded in hardware; HDR needs an HDR picture mode"),
             g_codec_opts, h264 ? 1 : 3, h264 ? 0 : codec_index(s), 150);
-    prow_t *r = add_row(SET_STREAM, "Bitrate", "Lower it if the picture stutters");
+    prow_t *r = add_row(SET_STREAM, "Bitrate", "Drag left to lower the rate if video stutters");
     r->kind = ROW_METER;
     ctl_meter_create(&r->meter, r->row, 300, 2, 50, s->bitrate_kbps / 1000, "%d Mbps");
     lv_obj_align(r->meter.box, LV_ALIGN_RIGHT_MID, -36, 0);
@@ -479,8 +482,9 @@ static void build_about(void) {
     net->kind = ROW_INFO;
     g.about_net = net->caption;
     add_row(SET_ABOUT, "Built with", ver)->kind = ROW_INFO;
-    row_toggle(add_row(SET_ABOUT, "Extra diagnostics", "Add input event types and frame timing to " LOG_PATH),
-               &config_get()->debug.probe);
+    prow_t *probe = add_row(SET_ABOUT, "Extra diagnostics", "");
+    g.about_probe = probe->caption;
+    row_toggle(probe, &config_get()->debug.probe);
     lv_obj_t *c = summary(SET_ABOUT, "ABOUT");
     lv_obj_t *logo = ui_logo(c, 140);
     lv_obj_set_pos(logo, 0, 50);
@@ -513,17 +517,33 @@ void home_settings_build(lv_obj_t *parent) {
 
 /* ---------- state ---------- */
 
-static void refresh_stream(void) {
+static void stream_rate_summary(int kbps, bool animate) {
     const stream_settings_t *s = &config_get()->stream;
-    int kbps = s->bitrate_kbps;
-    stream_controls_refresh();
-    if (g.shown == SET_LAB) home_lab_refresh();
-    lv_label_set_text_fmt(g.sum_big, "%dp%d", s->height, s->fps);
     bool h264 = app_stream_h264_only();
     lv_label_set_text_fmt(g.sum_txt, "%s" BULLET "%s" BULLET "%d Mbps",
                           h264 || s->codec == CODEC_H264 ? "H.264" : "H.265",
                           !h264 && codec_index(s) == 2 ? "HDR" : "SDR", kbps / 1000);
-    motion_to(g.sum_fill, MO_W, 16 + (SUM_CW - 16) * kbps / 50000, 260, 0, NULL);
+    motion_to(g.sum_fill, MO_W, 16 + (SUM_CW - 16) * kbps / 50000, animate ? 260 : 0, 0, NULL);
+}
+
+static void preview_rate(int mbps) {
+    if (g.preview_mbps == mbps) return;
+    g.preview_mbps = mbps;
+    ctl_meter_t *m = &g.rows[SET_STREAM][ST_BITRATE].meter;
+    int kbps = mbps ? mbps * 1000 : config_get()->stream.bitrate_kbps;
+    m->val = LV_CLAMP(m->min, kbps / 1000, m->max);
+    lv_label_set_text_fmt(m->value, m->fmt, m->val);
+    motion_set(m->fill, MO_W, (m->val - m->min) * m->w / (m->max - m->min));
+    stream_rate_summary(kbps, false);
+    home_values_changed();
+}
+
+static void refresh_stream(void) {
+    const stream_settings_t *s = &config_get()->stream;
+    stream_controls_refresh();
+    if (g.shown == SET_LAB) home_lab_refresh();
+    lv_label_set_text_fmt(g.sum_big, "%dp%d", s->height, s->fps);
+    stream_rate_summary(g.preview_mbps ? g.preview_mbps * 1000 : s->bitrate_kbps, !g.preview_mbps);
     lv_label_set_text(g.sum_note, app_conn_state() == CONN_IDLE
                                       ? "Video settings apply the next time you connect."
                                       : "Changes restart the stream when you close the menu.");
@@ -591,8 +611,23 @@ static void refresh_account(void) {
     account_summary_refresh();
 }
 
+/* The switch stores a preference even when logging is paused. Lab never clears it. */
+static void refresh_probe(void) {
+    const config_t *cfg = config_get();
+    const char *caption = "Add input event types and frame timing to " LOG_PATH;
+    if (!cfg->lab.logging) {
+        caption = cfg->debug.probe || app_probe_forced()
+                      ? "Paused. Turn on Log stream metrics in Lab to resume."
+                      : "Logging paused. Enable Log stream metrics in Lab to record diagnostics.";
+    } else if (app_probe_forced()) {
+        caption = "Active for this launch. The switch sets your preference for future launches.";
+    }
+    lv_label_set_text_static(g.about_probe, caption);
+}
+
 void home_settings_lab_changed(void) {
     refresh_stream();
+    refresh_probe();
     home_values_changed();
 }
 
@@ -600,6 +635,7 @@ void home_settings_refresh(void) {
     refresh_stream();
     refresh_pad();
     refresh_account();
+    refresh_probe();
     const char *update = app_update_version();
     if (update[0]) lv_label_set_text_fmt(g.about_ver, "Version %s is available at " HOME_SOURCE_URL, update);
     else lv_label_set_text(g.about_ver, "Test build for webOS. Automatic update checks are off.");
@@ -610,6 +646,7 @@ void home_settings_refresh(void) {
 }
 
 void home_settings_show(int panel, bool anim) {
+    if (panel != SET_STREAM) preview_rate(0);
     for (int p = 0; p < SET__N; p++)
         if (p != panel) lv_obj_add_flag(g.panel[p], LV_OBJ_FLAG_HIDDEN);
     g.shown = panel;
@@ -617,6 +654,7 @@ void home_settings_show(int panel, bool anim) {
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
     if (anim) motion_enter(g.panel[panel], 40, 28);
     if (panel == SET_LAB) home_lab_refresh();
+    if (panel == SET_ABOUT) refresh_probe();
     if (panel == SET_LOG) lv_obj_scroll_to_y(g.log, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
@@ -766,6 +804,7 @@ static void edit_row(int panel, int row, uint32_t key) {
             ctl_toggle_set(&r->tgl, v);
             *r->flag = v;
             app_settings_changed();
+            if (panel == SET_ABOUT) refresh_probe();
             if (v && r->flag == &config_get()->input.rumble && input_pad_rumbles()) {
                 input_rumble(BUZZ_LEVEL, BUZZ_LEVEL);
                 lv_timer_set_repeat_count(lv_timer_create(buzz_end_cb, BUZZ_MS, NULL), 1);
@@ -784,7 +823,17 @@ static void edit_row(int panel, int row, uint32_t key) {
     home_values_changed();
 }
 
+static int log_line_height(void) { return lv_font_get_line_height(FONT_BODY) + SP_S; }
+
+static void scroll_log(int lines, lv_anim_enable_t anim) {
+    int top = LV_MAX(0, lv_obj_get_scroll_top(g.log));
+    int bottom = LV_MAX(0, lv_obj_get_scroll_bottom(g.log));
+    int dy = LV_CLAMP(-bottom, lines * log_line_height(), top);
+    if (dy) lv_obj_scroll_by(g.log, 0, (lv_coord_t)dy, anim);
+}
+
 bool home_settings_key(int panel, int *row, uint32_t key) {
+    preview_rate(0);
     if (panel == SET_LAB) return home_lab_key(row, key);
     if (panel == SET_ACCOUNT && g_acc_menu.card) { /* the account's menu takes every key */
         if (key == LV_KEY_UP) ctl_menu_move(&g_acc_menu, -1);
@@ -793,12 +842,11 @@ bool home_settings_key(int panel, int *row, uint32_t key) {
         return true;
     }
     if (panel == SET_LOG) { /* the console: UP/DOWN scroll it, UP at the top leaves */
-        lv_coord_t step = 3 * (lv_font_get_line_height(FONT_BODY) + SP_S);
         if (key == LV_KEY_UP) {
             if (lv_obj_get_scroll_top(g.log) <= 0) return false;
-            lv_obj_scroll_by(g.log, 0, LV_MIN(step, lv_obj_get_scroll_top(g.log)), LV_ANIM_ON);
+            scroll_log(3, LV_ANIM_ON);
         } else if (key == LV_KEY_DOWN) {
-            lv_obj_scroll_by(g.log, 0, -LV_MIN(step, lv_obj_get_scroll_bottom(g.log)), LV_ANIM_ON);
+            scroll_log(-3, LV_ANIM_ON);
         }
         return true;
     }
@@ -816,13 +864,131 @@ bool home_settings_key(int panel, int *row, uint32_t key) {
     return true;
 }
 
+/* Give each label the height of its actual segment box. Use the stationary label bounds, not the
+ * animated pill, so a second tap during a transition still selects the option under the finger. */
+static bool tap_column(lv_obj_t *o, lv_coord_t x, lv_coord_t y, lv_area_t *a) {
+    lv_obj_get_coords(o, a);
+    return ui_tap_hit(o, x, LV_CLAMP(a->y1, y, a->y2));
+}
+
+static int rate_at(const ctl_meter_t *meter, const lv_area_t *track, lv_coord_t x) {
+    int span = track->x2 - track->x1;
+    if (span < 1) return -1;
+    int offset = LV_CLAMP(0, x - track->x1, span);
+    return meter->min + (offset * (meter->max - meter->min) + span / 2) / span;
+}
+
+int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish,
+                       bool cancel) {
+    enum { DRAG_IGNORE = -1, DRAG_START, DRAG_RATE, DRAG_LOG };
+    if (!steps || *steps == DRAG_IGNORE) return -1;
+    int gesture = *steps;
+    *steps = DRAG_IGNORE; /* A rejected press cannot acquire a control later in the same swipe. */
+    if (cancel || g_acc_menu.card || panel != g.shown || (panel != SET_STREAM && panel != SET_LOG) ||
+        !ui_tap_hit(g.panel[panel], x0, y0)) {
+        if (gesture == DRAG_RATE) preview_rate(0);
+        return -1;
+    }
+
+    int dx = LV_ABS((int)x - x0), dy = LV_ABS((int)y - y0);
+    if (panel == SET_LOG) {
+        if (gesture == DRAG_RATE) {
+            preview_rate(0);
+            return -1;
+        }
+        if (!ui_tap_hit(g.log_card, x0, y0)) return -1;
+        if (gesture == DRAG_START) {
+            if (dy <= dx) return -1;
+            g.log_drag_y = y0;
+        }
+        int height = log_line_height();
+        int lines = (y - g.log_drag_y) / height;
+        if (lines) {
+            scroll_log(lines, LV_ANIM_OFF);
+            g.log_drag_y += lines * height; /* Keep the partial line, even when reversing direction. */
+        }
+        if (!finish) *steps = DRAG_LOG;
+        return 0;
+    }
+
+    ctl_meter_t *meter = &g.rows[SET_STREAM][ST_BITRATE].meter;
+    lv_area_t track;
+    if (gesture == DRAG_LOG || (gesture == DRAG_RATE && !g.preview_mbps) || (gesture == DRAG_START && dx <= dy) ||
+        !stream_custom(&config_get()->stream) || !ui_tap_hit(meter->box, x0, y0) ||
+        !tap_column(meter->track, x0, y0, &track)) {
+        if (gesture == DRAG_RATE) preview_rate(0);
+        return -1;
+    }
+    int mbps = rate_at(meter, &track, x);
+    if (mbps < 0) {
+        preview_rate(0);
+        return -1;
+    }
+    preview_rate(mbps);
+    if (finish) {
+        if (config_get()->stream.bitrate_kbps != mbps * 1000) stream_apply(ST_BITRATE, mbps);
+        preview_rate(0);
+    } else *steps = DRAG_RATE;
+    return ST_BITRATE;
+}
+
+static void tap_stream_value(prow_t *r, int row, lv_coord_t x, lv_coord_t y) {
+    lv_area_t a;
+    int value = -1;
+    if (r->kind == ROW_SEG && ui_tap_hit(r->seg.box, x, y)) {
+        for (int i = 0; i < r->seg.n; ++i) {
+            if (!tap_column(r->seg.lbl[i], x, y, &a)) continue;
+            if (i != r->seg.sel) value = i;
+            break;
+        }
+    } else if (r->kind == ROW_METER && ui_tap_hit(r->meter.box, x, y) && tap_column(r->meter.track, x, y, &a)) {
+        value = rate_at(&r->meter, &a, x);
+        if (value == r->meter.val) return;
+    }
+    if (value < 0) return; /* Tapping the row title only moves focus. */
+    stream_apply(row, value);
+    refresh_stream();
+    home_values_changed();
+}
+
+int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y) {
+    preview_rate(0);
+    if (g_acc_menu.card) {
+        for (int i = 0; i < g_acc_menu.n; ++i) {
+            if (!ui_tap_hit(g_acc_menu.rows[i], x, y)) continue;
+            ctl_menu_move(&g_acc_menu, i - g_acc_menu.sel);
+            account_menu_choose(); /* Sign out still needs confirmation. */
+            return -2;
+        }
+        if (!ui_tap_hit(g_acc_menu.card, x, y)) home_settings_menu_close();
+        return -2; /* Never send the same tap to the row or tab under the menu. */
+    }
+    if (panel < 0 || panel >= SET__N || panel != g.shown || !ui_tap_hit(g.panel[panel], x, y)) return -1;
+    if (panel == SET_LAB) return home_lab_tap(x, y);
+    if (panel == SET_LOG) {
+        if (!ui_tap_hit(g.log_card, x, y)) return -1;
+        lv_area_t a;
+        lv_obj_get_coords(g.log_card, &a);
+        home_settings_key(panel, &row, y <= (a.y1 + a.y2) / 2 ? LV_KEY_UP : LV_KEY_DOWN);
+        return 0; /* At the top, keep the log focused. */
+    }
+    for (int i = 0; i < g.nrows[panel]; ++i) {
+        prow_t *r = &g.rows[panel][i];
+        if (r->kind == ROW_INFO || !ui_tap_hit(r->row, x, y)) continue;
+        if (panel == SET_STREAM && (r->kind == ROW_SEG || r->kind == ROW_METER)) tap_stream_value(r, i, x, y);
+        else edit_row(panel, i, LV_KEY_ENTER);
+        return i;
+    }
+    return -1;
+}
+
 const char *home_settings_caption(int panel) {
     static char buf[64];
     const stream_settings_t *s = &config_get()->stream;
     switch (panel) {
         case SET_STREAM:
             snprintf(buf, sizeof(buf), "%s" BULLET "%dp" BULLET "%d fps" BULLET "%d Mbps", preset_name(s), s->height,
-                     s->fps, s->bitrate_kbps / 1000);
+                     s->fps, g.preview_mbps ? g.preview_mbps : s->bitrate_kbps / 1000);
             return buf;
         case SET_PAD: return input_pad_state() == PAD_ONLINE ? input_pad_name() : "No controller";
         case SET_ACCOUNT: {
@@ -834,7 +1000,10 @@ const char *home_settings_caption(int panel) {
         }
         case SET_LOG: return "What just happened";
         case SET_ABOUT: return "Versions, network, diagnostics";
-        case SET_LAB: return config_get()->lab.core ? "Core #54" BULLET "LAN only" : "Lab X" BULLET "LAN or PSN";
+        case SET_LAB:
+            if (config_get()->lab.core) return "Core #54" BULLET "LAN only";
+            snprintf(buf, sizeof(buf), "Lab X" BULLET "%s", home_lab_route_name());
+            return buf;
     }
     return "";
 }

@@ -48,6 +48,7 @@
 #include "ui/perf.h"
 #include "chiaki/lab_metrics.h"
 #include "ui/theme.h"
+#include "ui/tap.h"
 #include "ui/ui.h"
 #include "ui/widgets.h"
 
@@ -261,11 +262,213 @@ static void shot_ex(const char *name, bool over_video) {
     if (over_video && !getenv("LAB_SELECTED")) shot_rgba(name);
 }
 static void shot(const char *name) { shot_ex(name, false); }
-static unsigned fb_alpha(lv_coord_t x, lv_coord_t y) { return fb[y * W + x] >> 24; }
+
 static void expect(bool ok, const char *what) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) g_fail++;
 }
+
+/* Exercise SDL input at the same boundary as main.c, including TVs that synthesize a mouse. */
+static void contact(Uint32 type, int x, int y, int id) {
+    SDL_Event e = { 0 };
+    e.type = type;
+    if (type == SDL_FINGERDOWN || type == SDL_FINGERUP || type == SDL_FINGERMOTION) {
+        e.tfinger.fingerId = id;
+        e.tfinger.x = ((float)x + 0.5f) / W;
+        e.tfinger.y = ((float)y + 0.5f) / H;
+    } else if (type == SDL_MOUSEBUTTONDOWN || type == SDL_MOUSEBUTTONUP) {
+        e.button.which = id ? SDL_TOUCH_MOUSEID : 0;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = x;
+        e.button.y = y;
+    }
+    ui_tap_event(&e);
+}
+
+static void tap(int x, int y) {
+    contact(SDL_FINGERDOWN, x, y, 1);
+    contact(SDL_FINGERUP, x, y, 1);
+    pump(600);
+}
+
+static void slide(int x0, int y0, int x, int y) {
+    contact(SDL_FINGERDOWN, x0, y0, 1);
+    contact(SDL_FINGERMOTION, (x + x0) / 2, (y + y0) / 2, 1);
+    pump(40);
+    contact(SDL_FINGERMOTION, x, y, 1);
+    pump(40);
+    contact(SDL_FINGERUP, x, y, 1);
+    pump(600);
+}
+
+static void tap_center(lv_obj_t *obj) {
+    if (!obj) return;
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    tap((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2);
+}
+
+static void touch_home_tests(void) {
+    bool core = config_get()->lab.core;
+    contact(SDL_FINGERDOWN, 365, 75, 1);
+    contact(SDL_FINGERMOTION, 500, 75, 1);
+    contact(SDL_FINGERUP, 365, 75, 1);
+    expect(home_section() == HOME_CONSOLES, "dragging back to the original position is not a tap");
+    contact(SDL_FINGERDOWN, 365, 75, 1);
+    contact(SDL_FINGERDOWN, 165, 75, 2);
+    contact(SDL_FINGERUP, 365, 75, 1);
+    contact(SDL_FINGERUP, 165, 75, 2);
+    expect(home_section() == HOME_CONSOLES, "two fingers do not activate a tile");
+    contact(SDL_FINGERDOWN, 365, 75, 1);
+    contact(SDL_APP_WILLENTERBACKGROUND, 0, 0, 0);
+    contact(SDL_FINGERUP, 365, 75, 1);
+    expect(home_section() == HOME_CONSOLES, "backgrounding cancels a pending tap");
+    contact(SDL_FINGERDOWN, 365, 75, 1);
+    pump(800);
+    contact(SDL_FINGERUP, 365, 75, 1);
+    expect(home_section() == HOME_CONSOLES, "holding a finger does not activate a tile");
+    tap(365, 75);
+    expect(home_section() == HOME_SETTINGS && home_index() == 0, "tapping Settings opens Stream");
+    shot("lab-touch-settings");
+    lv_obj_t *icons = home_row(HOME_SETTINGS);
+    lv_area_t before, during;
+    lv_obj_get_coords(lv_obj_get_child(icons, 2), &before);
+    contact(SDL_FINGERDOWN, 1010, 250, 1);
+    contact(SDL_FINGERMOTION, 850, 250, 1);
+    pump(80);
+    lv_obj_get_coords(lv_obj_get_child(icons, 2), &during);
+    expect(home_index() == 0 && during.x1 == before.x1 - 160,
+           "Settings icons follow the finger before snapping without changing focus");
+    shot("lab-drag-icons");
+    contact(SDL_FINGERUP, 850, 250, 1);
+    pump(660);
+    expect(home_index() == 1 && home_zone() == HOME_ROW, "release snaps the Settings row to Controller");
+    slide(220, 250, 380, 250);
+    expect(home_index() == 0, "swipe back from the selected icon to Stream");
+    contact(SDL_FINGERDOWN, 1010, 250, 1);
+    contact(SDL_FINGERMOTION, 500, 250, 1);
+    contact(SDL_APP_WILLENTERBACKGROUND, 0, 0, 0);
+    contact(SDL_FINGERUP, 500, 250, 1);
+    pump(650);
+    lv_obj_get_coords(lv_obj_get_child(icons, 2), &during);
+    expect(home_index() == 0 && before.x1 == during.x1, "cancelling a horizontal drag restores the Settings row");
+    tap(1155, 514);
+    expect(config_get()->stream.custom, "a direct tap on Custom reveals stream controls");
+    int old_rate = config_get()->stream.bitrate_kbps;
+    contact(SDL_FINGERDOWN, 840, 817, 1);
+    contact(SDL_FINGERMOTION, 980, 817, 1);
+    pump(800);
+    expect(config_get()->stream.bitrate_kbps == old_rate, "bitrate drag only previews until release");
+    shot("lab-drag-rate");
+    contact(SDL_APP_WILLENTERBACKGROUND, 0, 0, 0);
+    contact(SDL_FINGERUP, 980, 817, 1);
+    pump(100);
+    expect(config_get()->stream.bitrate_kbps == old_rate, "backgrounding cancels a bitrate drag");
+    slide(840, 817, 1360, 817);
+    expect(config_get()->stream.bitrate_kbps == 50000, "dragging past the right endpoint selects 50 Mbps");
+    slide(900, 817, 500, 817);
+    expect(config_get()->stream.bitrate_kbps == 2000, "dragging past the left endpoint selects 2 Mbps");
+    tap(1000, 817);
+    expect(config_get()->stream.bitrate_kbps > 2000 && config_get()->stream.bitrate_kbps < 50000 &&
+               config_get()->stream.bitrate_kbps != 15000,
+           "tap on the bitrate track selects a new value");
+    tap(834, 514);
+    expect(!config_get()->stream.custom && config_get()->stream.bitrate_kbps == 15000,
+           "tap on Balanced restores the normal preset");
+    slide(1010, 250, 350, 250);
+    expect(home_index() == 5 && home_zone() == HOME_ROW, "one long horizontal drag reaches Lab");
+    slide(220, 250, 880, 250);
+    expect(home_index() == 0 && home_zone() == HOME_ROW, "one reverse drag returns from Lab to Stream");
+    tap(1714, 250);
+    expect(home_index() == 5, "tapping Lab selects the last settings tile");
+    contact(SDL_FINGERDOWN, 500, 508, 1);
+    contact(SDL_MOUSEBUTTONDOWN, 500, 508, 1);
+    contact(SDL_FINGERUP, 500, 508, 1);
+    contact(SDL_MOUSEBUTTONUP, 500, 508, 1);
+    pump(600);
+    expect(home_zone() == HOME_PANEL && home_item() == 0 && config_get()->lab.core != core,
+           "finger with overlapping synthetic mouse changes engine exactly once");
+    shot("lab-touch-engine");
+    contact(SDL_MOUSEBUTTONDOWN, 500, 508, 0);
+    contact(SDL_MOUSEBUTTONUP, 500, 508, 0);
+    contact(SDL_FINGERDOWN, 500, 508, 1);
+    contact(SDL_FINGERUP, 500, 508, 1);
+    pump(600);
+    expect(config_get()->lab.core == core, "left mouse followed by finger echo changes engine once");
+    contact(SDL_MOUSEBUTTONDOWN, 500, 934, 1);
+    contact(SDL_MOUSEBUTTONUP, 500, 934, 1);
+    pump(600);
+    expect(!config_get()->lab.logging, "synthetic mouse alone can toggle Lab logging");
+    tap(1400, 934);
+    expect(ui_dialog_active() && ui_dialog_focus() == 0, "tap on Restore asks for confirmation");
+    tap(365, 75);
+    expect(ui_dialog_active() && home_index() == 5 && home_zone() == HOME_PANEL, "modal blocks tabs behind it");
+    tap_center(ui_dialog_button(0));
+    expect(!ui_dialog_active() && !config_get()->lab.logging, "Cancel preserves Lab values");
+    tap(35, 250);
+    tap(1100, 922);
+    expect(home_index() == 4 && config_get()->debug.probe && !log_probe_on(),
+           "Extra diagnostics stays selected but paused without logging");
+    shot("lab-touch-paused");
+    tap(898, 250);
+    tap(500, 934);
+    expect(config_get()->lab.logging && log_probe_on(), "restoring logging resumes requested diagnostics");
+    tap(35, 250);
+    tap(1100, 922);
+    expect(!config_get()->debug.probe && !log_probe_on(), "tap to stop Extra diagnostics");
+    for (int i = 0; i < 4; ++i) tap(35, 250);
+    expect(home_index() == 0, "touch goes back through the Settings row to Stream");
+    tap(165, 75);
+    expect(home_section() == HOME_CONSOLES && home_zone() == HOME_ROW, "tap returns to Consoles");
+    int old_selection = home_index();
+    slide(898, 250, 738, 250);
+    expect(home_index() == old_selection + 1 && app_conn_state() == CONN_IDLE && !ui_register_active(),
+           "swiping the console row changes focus without connecting or pairing");
+    slide(220, 250, 380, 250);
+    expect(home_index() == old_selection && app_selected() == old_selection, "swipe back to the original console");
+}
+
+static void touch_stream_tests(void) {
+    tap(960, 380);
+    expect(ui_stream_menu_open() && ui_overlay_open(), "tapping video opens the stream menu");
+    shot_ex("lab-touch-stream", true);
+    bool health = config_get()->lab.overlay;
+    tap(health ? 195 : 349, 950);
+    expect(ui_stream_menu_open() && config_get()->lab.overlay != health,
+           "tapping the Stream Health value does not activate Resume");
+    tap(health ? 349 : 195, 950);
+    expect(ui_stream_menu_open() && config_get()->lab.overlay == health, "tap to restore Stream Health");
+    bool sleep = config_get()->session.sleep_on_disconnect;
+    tap(sleep ? 1573 : 1723, 950);
+    expect(ui_stream_menu_open() && !ui_dialog_active() && config_get()->session.sleep_on_disconnect != sleep,
+           "the bottom row on Disconnect only changes the rest mode preference");
+    tap(sleep ? 1723 : 1573, 950);
+    expect(ui_stream_menu_open() && !ui_dialog_active() && config_get()->session.sleep_on_disconnect == sleep,
+           "tap to restore the rest mode preference");
+    bool rumble = config_get()->input.rumble;
+    tap(rumble ? 1229 : 1379, 880);
+    expect(ui_stream_menu_open() && config_get()->input.rumble != rumble,
+           "touching Controller adjusts rumble while the game remains connected");
+    tap(rumble ? 1379 : 1229, 880);
+    expect(config_get()->input.rumble == rumble, "tap to restore rumble");
+    tap(541, 880);
+    expect(app_stream_settings_pending(), "touching a lower quality marks the stream for restart");
+    tap(691, 880);
+    expect(!app_stream_settings_pending(), "restoring quality by touch avoids a restart");
+    tap(1648, 880);
+    expect(ui_dialog_active() && ui_dialog_focus() == 0, "tapping Disconnect asks first, default Cancel");
+    shot_ex("lab-touch-confirm", true);
+    tap_center(ui_dialog_button(0));
+    expect(!ui_dialog_active() && ui_stream_menu_open() && app_conn_state() == CONN_STREAMING,
+           "tapping Cancel keeps the stream connected");
+    tap(272, 880);
+    expect(!ui_overlay_open() && app_conn_state() == CONN_STREAMING, "tapping Resume returns to the game");
+    tap(960, 380);
+    tap(960, 380);
+    expect(!ui_overlay_open() && app_conn_state() == CONN_STREAMING, "tap above the menu dismisses it");
+}
+
+static unsigned fb_alpha(lv_coord_t x, lv_coord_t y) { return fb[y * W + x] >> 24; }
 
 /* mkdir -p */
 static void mkpath(const char *path) {
@@ -1260,6 +1463,7 @@ int main(int argc, char **argv) {
 
     /* layout: every zone and every settings panel fits 1080p and its focus rings are not clipped */
     int fails0 = g_fail;
+    touch_home_tests();
     home_check("home");
     home_show(false, false);
     pump(100);
@@ -1470,6 +1674,19 @@ int main(int argc, char **argv) {
         pump(100);
         expect(lv_obj_get_scroll_y(log) < y0 - 300, "right stick scrolls the log");
         shot("log-scrolled");
+        lv_obj_scroll_to_y(log, LV_COORD_MAX, LV_ANIM_OFF);
+        pump(100);
+        lv_coord_t start = lv_obj_get_scroll_y(log);
+        slide(500, 540, 500, 820);
+        lv_coord_t older = lv_obj_get_scroll_y(log);
+        expect(older < start, "drag down to scroll to older Log lines");
+        log_event(LOG_INFO, "TEST", "new event while reading older lines");
+        pump(500);
+        expect(lv_obj_get_scroll_y(log) == older, "a new event does not pull the Log away from the reader");
+        slide(500, 820, 500, 540);
+        expect(lv_obj_get_scroll_y(log) > older, "drag up to return to newer Log lines");
+        if (home_zone() != HOME_ROW) home_back();
+        pump(300);
     }
 
     /* About: the Diagnostics switch (the focus skips the info rows) turns probe mode on and off */
@@ -3040,6 +3257,7 @@ int main(int argc, char **argv) {
     /* Back over the stream raises the stream menu: per-pixel alpha (display_set_video turns on
      * screen_transp on the TV), the video above it, a translucent sheet, opaque focused card */
     lv_disp_get_default()->driver->screen_transp = 1;
+    touch_stream_tests();
     expect(ui_back(), "Back over the stream is handled (it opens the menu)");
     pump(700);
     lv_obj_t *resume = stream_menu_card(0);
@@ -3102,6 +3320,35 @@ int main(int argc, char **argv) {
     pump(100);
     expect(translucent > 0 && translucent < 255 && fb_alpha(45, 85) == 255, "Independent background opacity");
     shot_ex("lab-opaque", true);
+    lv_obj_t *health = ui_perf_panel();
+    expect(health != NULL, "Stream Health is a draggable overlay");
+    if (health) {
+        lv_area_t start, shifted;
+        lv_obj_get_coords(health, &start);
+        int px = start.x1 + 36, py = start.y1 + 36;
+        contact(SDL_FINGERDOWN, px, py, 1);
+        contact(SDL_FINGERMOTION, px + 180, py + 80, 1);
+        pump(80);
+        lv_obj_get_coords(health, &shifted);
+        expect(shifted.x1 == start.x1 + 180 && shifted.y1 == start.y1 + 80, "the panel tracks the finger");
+        contact(SDL_APP_WILLENTERBACKGROUND, 0, 0, 0);
+        contact(SDL_FINGERUP, px + 180, py + 80, 1);
+        pump(120);
+        lv_obj_get_coords(health, &shifted);
+        expect(shifted.x1 == start.x1 && shifted.y1 == start.y1, "a cancelled panel drag restores its position");
+        slide(800, 420, px, py);
+        lv_obj_get_coords(health, &shifted);
+        expect(shifted.x1 == start.x1 && shifted.y1 == start.y1 && ui_stream_menu_open(),
+               "a drag from outside the panel neither moves it nor closes the menu");
+        slide(px, py, W - 1, H - 1);
+        lv_obj_get_coords(health, &shifted);
+        expect(shifted.x2 == W - 1 && shifted.y2 == H - STREAM_MENU_HEIGHT - 1 && ui_stream_menu_open(),
+               "a compact Stream Health panel stays on screen and above the open menu");
+        shot_ex("lab-drag-monitor", true);
+        slide(shifted.x1 + 36, shifted.y1 + 36, px, py);
+        lv_obj_get_coords(health, &shifted);
+        expect(shifted.x1 == start.x1 && shifted.y1 == start.y1, "the panel can be dragged back");
+    }
     config_get()->lab.core = true;
     stream_menu_refresh();
     lab_reset(false);
@@ -3220,8 +3467,8 @@ int main(int argc, char **argv) {
     expect(stream_menu_focus() == 4 && !config_get()->session.sleep_on_disconnect,
            "Disconnect is focused with the saved action");
     const char *dv = stream_menu_card_value(4);
-    expect(strstr(dv, "End the session") && strstr(dv, LV_SYMBOL_RIGHT) && !strstr(dv, LV_SYMBOL_LEFT),
-           "End the session shows only the forward arrow");
+    expect(strstr(dv, "Rest mode off") && strstr(dv, LV_SYMBOL_RIGHT) && !strstr(dv, LV_SYMBOL_LEFT),
+           "Rest mode off shows only the forward arrow");
     expect(stream_menu_hint_has("Change") && stream_menu_hint_has("L1/R1") && stream_menu_hint_has("Disconnect") &&
                !stream_menu_hint_has("Resume"),
            "the Disconnect hints show Change and Disconnect");
@@ -3245,8 +3492,8 @@ int main(int argc, char **argv) {
     pump(150);      /* the value text swaps halfway through its roll */
     bool sleep_r1 = config_get()->session.sleep_on_disconnect;
     dv = stream_menu_card_value(4);
-    expect(sleep_r1 && strstr(dv, "End and sleep") && strstr(dv, LV_SYMBOL_LEFT) && !strstr(dv, LV_SYMBOL_RIGHT),
-           "R1 chooses End and sleep; only the backward arrow remains");
+    expect(sleep_r1 && strstr(dv, "Rest mode on") && strstr(dv, LV_SYMBOL_LEFT) && !strstr(dv, LV_SYMBOL_RIGHT),
+           "R1 enables rest mode and only the backward arrow remains");
     pad_btn(0x134); /* L1: End the session */
     bool end_l1 = !config_get()->session.sleep_on_disconnect;
     pad_btn(0x135); /* R1 again: the action Cross will use */
