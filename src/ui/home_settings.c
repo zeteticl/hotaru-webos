@@ -534,7 +534,7 @@ static void preview_rate(int mbps) {
     lv_label_set_text_fmt(m->value, m->fmt, m->val);
     motion_set(m->fill, MO_W, (m->val - m->min) * m->w / (m->max - m->min));
     stream_rate_summary(kbps, false);
-    home_values_changed();
+    home_caption_changed();
 }
 
 static void refresh_stream(void) {
@@ -997,7 +997,8 @@ int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y) {
             account_menu_choose(); /* Sign out still needs confirmation. */
             return -2;
         }
-        if (!ui_tap_hit(g_acc_menu.card, x, y)) home_settings_menu_close();
+        if (ui_tap_hit(g_acc_menu.card, x, y)) return -1;
+        home_settings_menu_close();
         return -2; /* Never send the same tap to the row or tab under the menu. */
     }
     if (panel < 0 || panel >= SET__N || panel != g.shown || !ui_tap_hit(g.panel[panel], x, y)) return -1;

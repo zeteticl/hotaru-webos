@@ -43,7 +43,7 @@ static int surface(void) {
     return app_conn_state() == CONN_CONNECTING ? CONNECTING : HOME;
 }
 
-static void dispatch(int layer, lv_coord_t x, lv_coord_t y) {
+static bool dispatch(int layer, lv_coord_t x, lv_coord_t y) {
     switch (layer) {
         case SPLASH: splash_hide(); break;
         case DIALOG:
@@ -55,9 +55,10 @@ static void dispatch(int layer, lv_coord_t x, lv_coord_t y) {
         case MENU: stream_menu_tap(x, y); break;
         case VIDEO: ui_overlay_toggle(); break;
         case HOME:
-        case CONNECTING: home_tap(x, y); break;
-        default: break;
+        case CONNECTING: return home_tap(x, y);
+        default: return false;
     }
+    return true;
 }
 
 static bool nearby(int x, int y, int a, int b) { return abs(x - a) <= TAP_SLOP && abs(y - b) <= TAP_SLOP; }
@@ -82,7 +83,9 @@ static void mark_event(bool finger, bool down, bool up) {
     log_msg("HL touch phase=%u", phase);
 }
 
-void ui_tap_event(const SDL_Event *e) {
+bool ui_tap_active(void) { return g_tap.source != NONE; }
+
+bool ui_tap_event(const SDL_Event *e) {
     int source, x, y;
     Sint64 contact, device;
     bool down = e->type == SDL_FINGERDOWN || e->type == SDL_MOUSEBUTTONDOWN;
@@ -94,10 +97,10 @@ void ui_tap_event(const SDL_Event *e) {
              (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST || e->window.event == SDL_WINDOWEVENT_HIDDEN ||
               e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED)))
             ui_tap_cancel();
-        return;
+        return false;
     }
     mark_event(finger, down, up);
-    if (!down && g_tap.source == NONE) return;
+    if (!down && g_tap.source == NONE) return false;
     const int w = lv_disp_get_hor_res(NULL), h = lv_disp_get_ver_res(NULL);
     if (finger) {
         source = FINGER;
@@ -106,17 +109,17 @@ void ui_tap_event(const SDL_Event *e) {
         float fx = e->tfinger.x, fy = e->tfinger.y;
         if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) {
             ui_tap_cancel();
-            return;
+            return false;
         }
         x = LV_MIN(w - 1, (int)(fx * w));
         y = LV_MIN(h - 1, (int)(fy * h));
     } else {
         bool motion = e->type == SDL_MOUSEMOTION;
-        if (!motion && e->button.button != SDL_BUTTON_LEFT) return;
+        if (!motion && e->button.button != SDL_BUTTON_LEFT) return false;
         device = motion ? e->motion.which : e->button.which;
         source = device == SDL_TOUCH_MOUSEID ? EMULATED : MOUSE;
         contact = 0;
-        if (motion && source != g_tap.source) return;
+        if (motion && source != g_tap.source) return false;
         Uint32 id = motion ? e->motion.windowID : e->button.windowID;
         SDL_Window *win = id ? SDL_GetWindowFromID(id) : NULL;
         int width = w, height = h;
@@ -124,7 +127,7 @@ void ui_tap_event(const SDL_Event *e) {
         int mx = motion ? e->motion.x : e->button.x, my = motion ? e->motion.y : e->button.y;
         if (mx < 0 || my < 0 || mx >= width || my >= height) {
             ui_tap_cancel();
-            return;
+            return false;
         }
         x = (int)((Sint64)mx * w / width);
         y = (int)((Sint64)my * h / height);
@@ -134,17 +137,17 @@ void ui_tap_event(const SDL_Event *e) {
         /* A single physical contact can produce both a finger pair and a mouse pair.
          * Accept either alone, even if a TV supplies only SDL_TOUCH_MOUSEID. */
         if (g_tap.source != NONE) {
-            if (source != g_tap.source && nearby(x, y, g_tap.x, g_tap.y)) return;
+            if (source != g_tap.source && nearby(x, y, g_tap.x, g_tap.y)) return false;
             /* A second contact invalidates the gesture. A new down from a stale
              * contact can recover if the platform never delivered its release. */
             bool stale = now - g_tap.down > TAP_LIMIT_MS && source == g_tap.source && device == g_tap.device &&
                          contact == g_tap.contact;
             ui_tap_cancel();
-            if (!stale) return;
+            if (!stale) return false;
         }
         if (g_tap.previous && g_tap.previous != source && now - g_tap.last < TAP_ECHO_MS &&
             nearby(x, y, g_tap.last_x, g_tap.last_y))
-            return;
+            return false;
         g_tap.source = source;
         g_tap.contact = contact;
         g_tap.device = device;
@@ -154,21 +157,21 @@ void ui_tap_event(const SDL_Event *e) {
         g_tap.y = y;
         g_tap.dragging = false;
         g_tap.steps = 0;
-        return;
+        return false;
     }
-    if (source != g_tap.source || device != g_tap.device || contact != g_tap.contact) return;
+    if (source != g_tap.source || device != g_tap.device || contact != g_tap.contact) return false;
     if (surface() != g_tap.layer) {
         ui_tap_cancel();
-        return;
+        return false;
     }
     if (!g_tap.dragging && !nearby(x, y, g_tap.x, g_tap.y)) {
         g_tap.dragging = true;
         lv_obj_update_layout(lv_scr_act());
     }
     if (g_tap.dragging) drag(x, y, up, false);
-    if (!up) return;
+    if (!up) return false;
     g_tap.source = NONE;
-    if (!g_tap.dragging && now - g_tap.down > TAP_LIMIT_MS) return;
+    if (!g_tap.dragging && now - g_tap.down > TAP_LIMIT_MS) return false;
     g_tap.previous = source;
     g_tap.last = now;
     g_tap.last_x = x;
@@ -180,6 +183,7 @@ void ui_tap_event(const SDL_Event *e) {
     }
     if (!g_tap.dragging) {
         lv_obj_update_layout(lv_scr_act());
-        dispatch(g_tap.layer, (lv_coord_t)g_tap.x, (lv_coord_t)g_tap.y);
+        return dispatch(g_tap.layer, (lv_coord_t)g_tap.x, (lv_coord_t)g_tap.y);
     }
+    return g_tap.steps != 0;
 }

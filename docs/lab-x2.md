@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 1.0.0
+# Hotaru Lab X2 · 1.0.1
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -28,6 +28,26 @@ Try **Lite** to reduce shadows and shorten transitions, or **Minimal** to switch
 panels instantly. All three allow dragging and snapping. This setting affects menus
 independently of the stream preset and engine.
 
+The five **Performance options** on the right of Lab start off, including after
+**Restore Lab defaults**. Try one at a time with the same game and stream settings.
+
+- **Single framebuffer** saves one full UI draw buffer (about 7.9 MiB at 1080p).
+  Quit and reopen Hotaru to apply either change. Turn it off if the UI flickers.
+- **Adaptive menu refresh** slows the periodic fullscreen repaint of the menu over
+  video from 30 ms to 100 ms after 500 ms of inactivity. UI changes can redraw sooner.
+- **Adaptive idle sleep** lets the main loop sleep for up to 16 ms after two seconds
+  on an idle, unobstructed Consoles screen. Settings and play keep the 5 ms sleep.
+- **Improved frame scheduling** adjusts the playback clock after four similar,
+  slower frame intervals. Enable manual or adaptive smoothing for it to take effect.
+  The benchmark keeps this option constant across its comparisons.
+- **Extended performance stats** requires **Log stream metrics**. Every ten seconds
+  during play it records sampled app CPU (100% per core), peak one-second CPU, current
+  and peak sampled RSS in KiB, thread count and zone 0 in thousandths of a degree C.
+  A negative reading means unavailable. These readings include benchmark streams.
+  Video wait measures time from enqueue to the start of the feeder callback. Separate
+  maxima cover video and audio queue queries. The two capacity readings in bytes
+  include reserved packet storage. This option increases local log volume.
+
 **UI monitor** starts off. Enable it, then repeat the same navigation for at least
 five seconds per mode. Compare similar numbers of redraws. The overlay updates about
 every five seconds on Home and Settings, hides during play and writes no log.
@@ -36,8 +56,9 @@ every five seconds on Home and Settings, hides during play and writes no log.
   percentile and needs at least 20 samples. **Slow >33 ms** counts slow redraws.
   Missing readings show as **--**. Idle periods can have no redraws.
 - **LVGL incl. present** includes **SDL present**. Count presentation time only once.
-  **App tick** covers the app update. **SDL input to draw** measures the observed
-  input event to redraw in the app. Physical controller and panel latency are outside it.
+  **App tick** covers the app update. **SDL to next draw** times an accepted SDL key or gesture
+  to the next UI presentation within one second. A concurrent redraw can count.
+  Physical controller and panel latency are outside it.
 - **App CPU** uses one core as 100%. **System CPU** covers the device. **RSS** is
   resident memory. **Zone 0** is a thermal sensor where available. Its identity and
   the cause of a slowdown cannot be determined from a single reading.
@@ -96,8 +117,9 @@ same PS5. The test never requests PSN fallback, wake or rest mode.
 | Preset Repeat | Same six profiles in three passes with rotating order | 18 | 15 min 24 s |
 
 Quick and Full alternate both engines across improved frame pacing off/on and
-fixed 100 ms/automatic 150-200 ms smoothing. Both preset tests use each engine
-with pacing #49 on and a fixed 100 ms buffer. Test profiles are temporary.
+manual smoothing up to 100 ms or automatic smoothing starting at 150 ms and
+capped at 200 ms. Both preset tests use each engine with pacing #49 on and a
+manual cap of 100 ms. Test profiles are temporary.
 
 **Optional movement**. Left stick (Move) and Right stick (Pan) start off. Games
 can assign different actions to either stick. Avoid online play, menus and unsafe
@@ -123,7 +145,7 @@ console passcode request end the test. Back also cancels a retry countdown.
 
 **View last results** keeps the report until you start another test or quit.
 A complete comparison requires all profiles on both engines with valid measurements.
-A gap over 500 ms, a measurement window below 50 accepted fps or over 1% rejections,
+A gap over 500 ms, a measurement window below 50 accepted fps or over 1% video rejections,
 or a long turn missing its 15-second target by over 0.5 seconds invalidates a run.
 Incomplete reports keep test order and failure reasons. They offer no recommendation.
 
@@ -142,9 +164,19 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
   **FPS range** is highest minus lowest accepted fps across the three runs.
   Select **All runs** to inspect individual measurements.
 
-All goals favour fewer long gaps, less time in them, fewer rejects, restarts and skips,
-then higher minimum and average accepted fps in fixed 0.3 fps bands capped at 60.
-**Performance** then compares P99, P95 and buffer delay before resolution and maximum
+**Audio rejects** shows rejected PCM submissions divided by all PCM submission
+attempts. More than 1% in any measured 10-second window excludes that profile from
+recommendations, including all three runs in Preset Repeat. Other profiles stay eligible.
+If all are excluded, the report offers no Apply action. **Audio unknown** means some
+windows lack submission data. Complete audio measurements rank first. When all eligible
+profiles have unknown audio, the recommendation uses video only. **Drop / skip** counts
+audio packets refused by the feeder and packets skipped to catch up, respectively.
+
+Within each eligible audio group all goals favour fewer long gaps, less time in them,
+lower P99 and P95 intervals, fewer video rejects, then higher minimum and average
+accepted fps in fixed 0.3 fps bands capped at 60. For measured audio the next criteria
+are rejection rate, drops and skips. Playback clock resets are diagnostic only.
+**Performance** then compares buffer delay before resolution and maximum
 gap. **Balanced** and **Quality** first break stability ties by preferring 1080p,
 then a 10 Mbps target or the higher target respectively. Exact ties keep test order.
 The table follows Performance order even when the highlighted recommendation changes.

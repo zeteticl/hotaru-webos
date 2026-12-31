@@ -92,7 +92,8 @@ static long proc_rss_kb(void) {
     return rss < 0 ? -1 : rss * (sysconf(_SC_PAGESIZE) / 1024);
 }
 
-static long proc_cpu_ticks(void) {
+static long proc_cpu_ticks(int *threads) {
+    if (threads) *threads = -1;
     char buf[1024];
     FILE *f = fopen("/proc/self/stat", "r");
     if (!f) return -1;
@@ -101,8 +102,63 @@ static long proc_cpu_ticks(void) {
     buf[n] = 0;
     const char *p = strrchr(buf, ')'); /* the command name may hold spaces */
     unsigned long ut = 0, st = 0;
-    if (!p || sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) != 2) return -1;
+    int count = -1;
+    if (!p ||
+        sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu %*d %*d %*d %*d %d", &ut, &st, &count) < 2)
+        return -1;
+    if (threads && count > 0) *threads = count;
     return (long)(ut + st);
+}
+
+/* One local summary per ten seconds, including benchmark streams. Sample
+ * outside session locks. Never merge two different streaming connections. */
+static void stream_resources(bool active) {
+    static struct {
+        bool running;
+        uint32_t start, last;
+        long initial, previous, peak_rss;
+        int peak_cpu;
+    } s;
+    if (!active) {
+        s.running = false;
+        return;
+    }
+    uint32_t now = SDL_GetTicks();
+    if (s.running && now - s.last < 1000) return;
+    int threads;
+    long cpu = proc_cpu_ticks(&threads), rss = proc_rss_kb();
+    if (!s.running) {
+        s.running = true;
+        s.start = s.last = now;
+        s.initial = s.previous = cpu;
+        s.peak_cpu = -1;
+        s.peak_rss = rss;
+        return;
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz > 0 && s.previous >= 0 && cpu >= s.previous) {
+        int pct = (int)((cpu - s.previous) * 100000.0 / hz / (now - s.last));
+        if (pct > s.peak_cpu) s.peak_cpu = pct;
+    }
+    if (rss > s.peak_rss) s.peak_rss = rss;
+    s.last = now;
+    s.previous = cpu;
+    if (now - s.start < 10000) return;
+    int avg =
+        hz > 0 && s.initial >= 0 && cpu >= s.initial ? (int)((cpu - s.initial) * 100000.0 / hz / (now - s.start)) : -1;
+    int zone = -1;
+    FILE *f = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+    if (f) {
+        if (fscanf(f, "%d", &zone) != 1 || zone < 1000 || zone > 160000) zone = -1;
+        fclose(f);
+    }
+    log_msg("HL decoder resource_ms=%u app_cpu_pct=%d peak_cpu_pct=%d rss_kib=%ld peak_rss_kib=%ld threads=%d "
+            "resource_zone_mc=%d",
+            (unsigned)(now - s.start), avg, s.peak_cpu, rss, s.peak_rss, threads, zone);
+    s.start = now;
+    s.initial = cpu;
+    s.peak_cpu = -1;
+    s.peak_rss = rss;
 }
 
 static void probe_frame(double handler_ms, bool restart) {
@@ -121,7 +177,7 @@ static void probe_frame(double handler_ms, bool restart) {
     unsigned frames;
     unsigned long px;
     display_take_stats(&frames, &px);
-    long cpu = proc_cpu_ticks();
+    long cpu = proc_cpu_ticks(NULL);
     if (s.since) {
         double secs = (now - s.since) / 1000.0;
         long rss = proc_rss_kb();
@@ -138,10 +194,10 @@ static void probe_frame(double handler_ms, bool restart) {
 static void poll_sdl(bool measure) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (measure && (e.type == SDL_KEYDOWN || e.type == SDL_FINGERUP || e.type == SDL_MOUSEBUTTONUP))
-            ui_monitor_input();
+        bool sample = measure && (e.type == SDL_KEYDOWN || e.type == SDL_FINGERUP || e.type == SDL_MOUSEBUTTONUP);
+        Uint64 started = sample ? SDL_GetPerformanceCounter() : 0;
         probe_sdl_event(&e);
-        ui_tap_event(&e);
+        bool accepted = ui_tap_event(&e);
         ui_bench_lifecycle(&e);
         if (e.type == SDL_QUIT) {
             log_msg("sdl QUIT");
@@ -161,15 +217,20 @@ static void poll_sdl(bool measure) {
 #endif
             if (back) {
                 /* one level back: over a stream it opens/closes the menu; at Home's top level it exits */
-                if (!ui_back()) app_quit();
+                accepted = ui_back();
+                if (!accepted) app_quit();
             } else {
-                input_remote_key(k, e.key.keysym.mod);
+                accepted = input_remote_key(k, e.key.keysym.mod);
             }
         }
 #ifdef HOTARU_SIM
         else if (e.type == SDL_MOUSEWHEEL)
             input_sim_wheel(e.wheel.preciseY);
 #endif
+        if (accepted) {
+            lv_disp_trig_activity(NULL);
+            if (started) ui_monitor_input(started);
+        }
     }
 }
 
@@ -188,11 +249,6 @@ int main(int argc, char **argv) {
 #endif
 
     lv_init();
-    if (!display_init()) {
-        log_close();
-        return 1;
-    }
-    theme_init(display_get());
 #ifdef HOTARU_HAVE_CORE
     int verified_fd = -1;
     int backup = upgrade_snapshot(config_path(), &verified_fd);
@@ -201,6 +257,16 @@ int main(int argc, char **argv) {
 #else
     bool loaded = config_load();
 #endif
+#else
+    config_load();
+#endif
+    /* The draw-buffer count is fixed when the display registers with LVGL. */
+    if (!display_init(config_get()->lab.single_framebuffer)) {
+        log_close();
+        return 1;
+    }
+    theme_init(display_get());
+#ifdef HOTARU_HAVE_CORE
     bool eligible = false;
     for (int i = 0; i < config_host_count(); ++i) {
         const config_host_t *h = config_host(i);
@@ -215,8 +281,6 @@ int main(int argc, char **argv) {
         log_close();
         return 1;
     }
-#else
-    config_load();
 #endif
     if (probe_requested(argc, argv)) app_probe_force();
     app_init(ui_app_changed);
@@ -257,17 +321,18 @@ int main(int argc, char **argv) {
          * drawn only for the overlay menu, repainted all the time, and for the low-battery pill, drawn
          * once when it changes (nothing when neither shows) */
         bool streaming = app_conn_state() == CONN_STREAMING;
+        stream_resources(streaming && config_get()->lab.logging && config_get()->lab.extended_stats);
         display_set_video(streaming);
         bool monitor = ui_perf_tick(streaming && !ui_bench_visible());
         batt_notice_tick(streaming); /* a low-battery pill over the stream, a few seconds at a time */
-        display_set_repaint(ui_overlay_open());
+        display_set_repaint(ui_overlay_open(), config_get()->lab.adaptive_menu);
         display_set_draw(!streaming || monitor || ui_bench_visible() || ui_overlay_open() || batt_notice_visible());
         /* Input or a session update may have covered Home since this pass started. */
         if (measure) measure = ui_monitor_tick();
         if (measure) display_timing_begin(ui_monitor_panel());
         bool probing = log_probe_on();
         Uint64 t0 = probing || measure ? SDL_GetPerformanceCounter() : 0;
-        lv_timer_handler();
+        uint32_t next_ms = lv_timer_handler();
         Uint64 end = probing || measure ? SDL_GetPerformanceCounter() : 0;
         if (measure) {
             double present_ms;
@@ -279,7 +344,11 @@ int main(int argc, char **argv) {
         }
         if (probing) probe_frame((double)(end - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency(), !was_probing);
         was_probing = probing;
-        SDL_Delay(5);
+        /* Keep polling evdev even when LVGL has no deadlines. Input, gestures
+         * and active sessions stay on the normal 5 ms cadence. */
+        bool idle = config_get()->lab.idle_sleep && next_ms > 5 && !ui_tap_active() &&
+                    lv_disp_get_inactive_time(NULL) >= 2000 && ui_monitor_idle_home();
+        SDL_Delay(idle ? LV_MIN(next_ms, 16u) : 5u);
     }
     log_msg("exiting");
     display_shutdown();

@@ -41,15 +41,15 @@ static char digit_of(SDL_Keycode key) {
     return 0;
 }
 
-void input_remote_key(SDL_Keycode key, Uint16 mod) {
+bool input_remote_key(SDL_Keycode key, Uint16 mod) {
     char d = (mod & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI)) ? 0 : digit_of(key);
     if (d) {
-        keypad_push((lv_key_t)d);
+        /* Suppress the text echo even if the queue rejected this digit. */
         g_typed.c = d;
         g_typed.at = SDL_GetTicks();
-        return;
+        return keypad_push((lv_key_t)d);
     }
-    keypad_push(keypad_from_sdl(key));
+    return keypad_push(keypad_from_sdl(key));
 }
 
 void input_remote_text(const char *utf8) {

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../benchmark.h"
 #include "../config/config.h"
 #include "../log.h"
 #include "art.h"
@@ -107,6 +108,10 @@ static struct {
 static void paint(void);
 
 /* ---------- small helpers ---------- */
+
+static void set_text(lv_obj_t *label, const char *text) {
+    if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
 
 static uint32_t host_tint(const app_host_t *h) {
     if (!h) return COL_TINT_NEUTRAL;
@@ -694,8 +699,8 @@ static void clock_cb(lv_timer_t *t) {
     (void)t;
     time_t now = time(NULL);
     struct tm tm;
-    localtime_r(&now, &tm);
-    lv_label_set_text_fmt(g.clock, "%02d:%02d", tm.tm_hour, tm.tm_min);
+    char clock[6];
+    if (localtime_r(&now, &tm) && strftime(clock, sizeof(clock), "%H:%M", &tm)) set_text(g.clock, clock);
 }
 
 static void build_topbar(void) {
@@ -808,10 +813,6 @@ static void conn_hidden_cb(lv_obj_t *o) {
     if (app_conn_state() != CONN_CONNECTING) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void set_text(lv_obj_t *label, const char *text) {
-    if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
-}
-
 /* the title and the step follow the attempt: a local-network attempt that found nothing goes on
  * over PSN under the same screen */
 static void connecting_text(void) {
@@ -880,6 +881,10 @@ static void connecting_refresh(void) {
         lv_obj_move_foreground(g.conn);
         motion_from(g.conn, MO_OPA, 0, 255, 260, 0, NULL);
     } else if (s != CONN_CONNECTING && g.conn_shown == CONN_CONNECTING) {
+        /* Hiding a widget does not stop its infinite LVGL animation. Keep
+         * the container's fade, but retire the console image's zoom. */
+        lv_obj_t *art = lv_obj_get_child(g.conn_art_box, 0);
+        if (art) lv_anim_del(art, breathe_cb);
         if (s == CONN_STREAMING) lv_obj_add_flag(g.conn, LV_OBJ_FLAG_HIDDEN);
         else motion_then(g.conn, MO_OPA, LV_OPA_TRANSP, 300, NULL, conn_hidden_cb);
     }
@@ -1221,8 +1226,10 @@ static void focus_settings_row(int row) {
     else paint();
 }
 
-static void tap_settings(lv_coord_t x, lv_coord_t y) {
-    focus_settings_row(home_settings_tap(g.focus[HOME_SETTINGS], g.zone == HOME_PANEL ? g.item : -1, x, y));
+static bool tap_settings(lv_coord_t x, lv_coord_t y) {
+    int row = home_settings_tap(g.focus[HOME_SETTINGS], g.zone == HOME_PANEL ? g.item : -1, x, y);
+    focus_settings_row(row);
+    return row != -1;
 }
 
 /* A row can still be sliding after a key press or a previous swipe. Capture the current
@@ -1304,49 +1311,41 @@ void home_drag(lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *st
     } else drag_row_move(dx);
 }
 
-static void tap_connecting(lv_coord_t x, lv_coord_t y) {
+static bool tap_connecting(lv_coord_t x, lv_coord_t y) {
     /* Hints are rebuilt on each transition. Only the current offer can accept a PSN switch. */
     if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 0), x, y)) home_key(LV_KEY_ESC);
-    else if (app_psn_offer()) {
-        if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 1), x, y)) home_key(LV_KEY_RIGHT);
-        else if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 2), x, y)) home_key(LV_KEY_ENTER);
-    }
+    else if (!app_psn_offer()) return false;
+    else if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 1), x, y)) home_key(LV_KEY_RIGHT);
+    else if (ui_tap_hit(lv_obj_get_child(g.conn_hints, 2), x, y)) home_key(LV_KEY_ENTER);
+    else return false;
+    return true;
 }
 
-void home_tap(lv_coord_t x, lv_coord_t y) {
+bool home_tap(lv_coord_t x, lv_coord_t y) {
     if (!g.root || lv_obj_has_flag(g.root, LV_OBJ_FLAG_HIDDEN) || splash_active() || ui_dialog_active() ||
         ui_register_active())
-        return;
+        return false;
     lv_obj_update_layout(g.root);
-    if (home_connecting()) {
-        if (app_conn_state() == CONN_CONNECTING) tap_connecting(x, y);
-        return; /* consume the whole connecting screen, even as it fades out */
-    }
-    if (app_conn_state() != CONN_IDLE) return;
-    if (home_settings_menu_open()) {
-        tap_settings(x, y);
-        return;
-    }
+    /* Never pass a tap through the connecting screen, even as it fades out. */
+    if (home_connecting()) return app_conn_state() == CONN_CONNECTING && tap_connecting(x, y);
+    if (app_conn_state() != CONN_IDLE) return false;
+    if (home_settings_menu_open()) return tap_settings(x, y);
     if (ctl_menu_is_open(&g.menu)) {
         for (int i = 0; i < g.menu.n; i++) {
             if (!ui_tap_hit(g.menu.rows[i], x, y)) continue;
             ctl_menu_move(&g.menu, i - g.menu.sel);
             menu_choose(); /* Forget still opens the confirmation dialog */
-            return;
+            return true;
         }
-        if (!ui_tap_hit(g.menu.card, x, y)) home_back();
-        return;
+        return !ui_tap_hit(g.menu.card, x, y) && home_back();
     }
-    if (ui_tap_hit(lv_obj_get_child(g.hints, 1), x, y)) {
-        home_back();
-        return;
-    }
+    if (ui_tap_hit(lv_obj_get_child(g.hints, 1), x, y)) return home_back();
     for (int s = 0; s < SEC__N; s++) {
         if (!ui_tap_hit(g.tabs[s], x, y)) continue;
         g.zone = HOME_ROW;
         if (g.sec != s) section_set(s, true);
         paint();
-        return;
+        return true;
     }
     /* Later tiles paint above earlier tiles while the row moves. Include the left-edge peek. */
     for (int i = g.n[g.sec] - 1; i >= 0 && i >= g.focus[g.sec] - 1; i--) {
@@ -1355,26 +1354,24 @@ void home_tap(lv_coord_t x, lv_coord_t y) {
         focus_tile(i);
         paint();
         if (g.sec == HOME_CONSOLES && on_add_tile()) ui_register_open();
-        return;
+        return true;
     }
-    if (g.sec == HOME_SETTINGS) {
-        tap_settings(x, y);
-        return;
-    }
-    if (on_add_tile()) return;
+    if (g.sec == HOME_SETTINGS) return tap_settings(x, y);
+    if (on_add_tile()) return false;
     for (int i = 0; i < ACT__N; i++) {
         if (!ui_tap_hit(g.btn[i], x, y)) continue;
         g.zone = HOME_ACTIONS;
         g.item = i;
         home_key(LV_KEY_ENTER);
-        return;
+        return true;
     }
     for (int i = 0; i < CARD__N; i++) {
         if (!ui_tap_hit(g.card[i], x, y)) continue;
         card_jump(i); /* navigate only, never change the setting with this tap */
         paint();
-        return;
+        return true;
     }
+    return false;
 }
 
 bool home_back(void) {
@@ -1445,6 +1442,9 @@ static void hosts_changed(void) {
 }
 
 void home_app_changed(app_change_t what) {
+    /* The benchmark owns its progress strip. Do not build another connection
+     * screen behind it on every reconnect. The session and input hooks still run. */
+    if ((what == APP_CHANGED_CONN || what == APP_CHANGED_PROGRESS) && app_bench_running()) return;
     if (what == APP_CHANGED_HOSTS || what == APP_CHANGED_HOST) g.forget_target = -1;
     switch (what) {
         case APP_CHANGED_HOSTS: hosts_changed(); break;
@@ -1464,7 +1464,9 @@ void home_app_changed(app_change_t what) {
             /* a refusal can be a TV-wide condition, which the hero line shows in place of discovery */
             if (g.sec == HOME_CONSOLES && !on_add_tile() && focused_host()) hero_state(focused_host());
             connecting_refresh();
-            home_settings_refresh();
+            /* home_show refreshes once when the menu becomes visible again. */
+            if (app_conn_state() != CONN_STREAMING && !lv_obj_has_flag(g.root, LV_OBJ_FLAG_HIDDEN))
+                home_settings_refresh();
             break;
         case APP_CHANGED_PROGRESS: connecting_refresh(); break;
         case APP_CHANGED_SETTINGS:
@@ -1489,9 +1491,13 @@ void home_app_changed(app_change_t what) {
     }
 }
 
+void home_caption_changed(void) {
+    if (g.sec == HOME_SETTINGS) set_text(g.ttl_sub, home_settings_caption(g.focus[HOME_SETTINGS]));
+}
+
 void home_values_changed(void) {
     cards_refresh();
-    if (g.sec == HOME_SETTINGS) lv_label_set_text(g.ttl_sub, home_settings_caption(g.focus[HOME_SETTINGS]));
+    home_caption_changed();
 }
 
 void home_set_pad(pad_state_t state) {
@@ -1520,12 +1526,16 @@ void home_set_pad(pad_state_t state) {
 void home_show(bool on, bool fade) {
     if (on == !lv_obj_has_flag(g.root, LV_OBJ_FLAG_HIDDEN)) return;
     if (on) {
+        clock_cb(NULL);
+        lv_timer_reset(g.clock_timer);
+        lv_timer_resume(g.clock_timer);
         lv_obj_clear_flag(g.root, LV_OBJ_FLAG_HIDDEN);
         if (fade) motion_from(g.root, MO_OPA, 0, 255, 420, 0, NULL);
         home_settings_refresh();
         cards_refresh();
         paint();
     } else {
+        lv_timer_pause(g.clock_timer);
         if (ctl_menu_is_open(&g.menu)) ctl_menu_close(&g.menu);
         lv_obj_add_flag(g.root, LV_OBJ_FLAG_HIDDEN);
     }

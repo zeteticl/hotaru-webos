@@ -8,9 +8,9 @@
 
 #define QN 32
 static lv_key_t g_q[QN];
-static int g_qh, g_qt;
+static unsigned g_head, g_count;
 static lv_key_t g_cur;
-static int g_release;
+static bool g_release, g_overflow;
 static lv_indev_t *g_indev;
 
 lv_key_t keypad_from_sdl(SDL_Keycode k) {
@@ -66,10 +66,18 @@ void keypad_push_text(const char *utf8) {
     }
 }
 
-void keypad_push(lv_key_t k) {
-    if (!k) return;
-    g_q[g_qt % QN] = k;
-    g_qt++;
+bool keypad_push(lv_key_t k) {
+    if (!k || g_overflow) return false;
+    if (g_count == QN) {
+        /* Do not overwrite an unread key or submit a partial command. Discard
+         * this pending batch, including its tail, until LVGL polls again. */
+        g_head = g_count = 0;
+        g_overflow = true;
+        return false;
+    }
+    g_q[(g_head + g_count) % QN] = k;
+    ++g_count;
+    return true;
 }
 
 /* PREV/NEXT always move group focus in LVGL: an object that takes the arrows itself gets
@@ -83,18 +91,24 @@ static lv_key_t keypad_translate(lv_key_t k) {
 
 static void read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     (void)drv;
+    data->continue_reading = false;
+    g_overflow = false;
     if (g_release) {
         data->state = LV_INDEV_STATE_RELEASED;
         data->key = g_cur;
-        g_release = 0;
+        g_release = false;
         return;
     }
-    if (g_qh != g_qt) {
-        g_cur = keypad_translate(g_q[g_qh % QN]);
-        g_qh++;
+    if (g_count) {
+        g_cur = keypad_translate(g_q[g_head]);
+        g_head = (g_head + 1) % QN;
+        --g_count;
         data->key = g_cur;
         data->state = LV_INDEV_STATE_PRESSED;
-        g_release = 1;
+        /* Deliver the matching release immediately, then yield to the UI
+         * before another press can reach a newly opened dialog. */
+        g_release = true;
+        data->continue_reading = true;
     } else {
         data->state = LV_INDEV_STATE_RELEASED;
     }

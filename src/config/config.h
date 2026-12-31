@@ -83,6 +83,11 @@ typedef struct {
     bool compact, transparent; /* Stream Health presentation */
     bool ui_monitor;           /* Home performance readout, independent of Stream Health */
     int ui_mode;               /* UI_NORMAL, UI_LITE or UI_MINIMAL */
+    bool single_framebuffer;   /* use one UI draw buffer at the next launch */
+    bool adaptive_menu;        /* reduce redraws of the in-game menu */
+    bool idle_sleep;           /* adaptive wait while Home is idle */
+    bool improved_schedule;    /* adjust buffering at sustained lower frame rates */
+    bool extended_stats;       /* detailed streaming logs, gated by logging */
 } lab_settings_t;
 
 typedef struct {

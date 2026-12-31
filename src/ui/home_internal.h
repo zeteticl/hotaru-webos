@@ -19,7 +19,7 @@
 
 enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET_LAB, SET__N };
 
-/* home_lab.c: the two-column Lab grid shares Home's focus and key sink. */
+/* home_lab.c: the three-column Lab grid shares Home's focus and key sink. */
 void home_settings_lab_changed(void); /* update the related Stream and Home controls */
 void home_ui_mode_changed(void);
 void home_lab_build(lv_obj_t *panel);
@@ -54,5 +54,6 @@ uint32_t home_settings_tint(int panel);
 
 /* home.c: a settings value changed (the quick cards show it too) */
 void home_values_changed(void);
+void home_caption_changed(void); /* a temporary preview affects the settings caption only */
 
 #endif

@@ -19,25 +19,27 @@
 #define TEST_LABEL "TEST MODE   /   SIMULATED DATA"
 #endif
 
-#define AREA_W     HOME_PANEL_W
-#define AREA_H     (1080 - 2 * HOME_SAFE_Y)
-#define HALF_W     ((AREA_W - SP_XL) / 2)
-#define SECOND_X   (HALF_W + SP_XL)
-#define BACK_W     254
-#define BTN_H      76
-#define CARD_R     24
-#define TITLE_Y    35
-#define MODES_Y    132
-#define MODE_H     186
-#define MODE_W     ((AREA_W - (BENCH_MODE_COUNT - 1) * SP_XL) / BENCH_MODE_COUNT)
-#define PAIR_Y     346
-#define TIMELINE_Y 452
-#define STICKS_Y   549
-#define STICK_H    112
-#define WARNING_Y  696
-#define ACTION_Y   878
-#define ACTION_W   388
-#define FOCUS_MS   110
+#define AREA_W        HOME_PANEL_W
+#define AREA_H        (1080 - 2 * HOME_SAFE_Y)
+#define HALF_W        ((AREA_W - SP_XL) / 2)
+#define SECOND_X      (HALF_W + SP_XL)
+#define BACK_W        254
+#define BTN_H         76
+#define CARD_R        24
+#define TITLE_Y       35
+#define MODES_Y       132
+#define MODE_H        186
+#define MODE_W        ((AREA_W - (BENCH_MODE_COUNT - 1) * SP_XL) / BENCH_MODE_COUNT)
+#define PAIR_Y        346
+#define PAIR_PACING_X 408
+#define PAIR_SMOOTH_X 902
+#define TIMELINE_Y    452
+#define STICKS_Y      549
+#define STICK_H       112
+#define WARNING_Y     696
+#define ACTION_Y      878
+#define ACTION_W      388
+#define FOCUS_MS      110
 
 #define STRIP_H         164
 #define STRIP_W         (AREA_W - 368)
@@ -49,22 +51,25 @@
 #define PAUSE_SECONDS   (BENCH_PAUSE_MS / 1000u)
 #define RUN_SECONDS     (WARM_SECONDS + MEASURE_SECONDS + PAUSE_SECONDS)
 
-#define BEST_Y    114
-#define BEST_H    142
-#define COL_Y     328
-#define FIRST_Y   368
-#define ROW_H     54
-#define ROW_STEP  60
-#define PAGE_SIZE 8
-#define RANK_X    24
-#define ENGINE_X  139
-#define VIDEO_X   344
-#define PACING_X  770
-#define DELAY_X   938
-#define GAPS_X    1142
-#define FPS_X     1334
-#define RX_X      1540
-#define FPS_BAR_W 136
+#define BEST_Y       114
+#define BEST_H       142
+#define COL_Y        328
+#define FIRST_Y      368
+#define ROW_H        54
+#define ROW_STEP     60
+#define PAGE_SIZE    8
+#define RANK_X       20
+#define ENGINE_X     108
+#define VIDEO_X      250
+#define PACING_X     600
+#define DELAY_X      752
+#define GAPS_X       930
+#define FPS_X        1076
+#define RX_X         1240
+#define AUDIO_X      1368
+#define QUEUE_X      1554
+#define AUDIO_NOTE_Y 846
+#define FPS_BAR_W    136
 
 typedef enum { CLOSED, SETUP, PROGRESS, REPORT, DETAILS, CONFIRM } view_t;
 typedef enum {
@@ -168,6 +173,8 @@ static void focus(action_t id) {
 
 static const char *const mode_name[BENCH_MODE_COUNT] = { "Quick", "Full", "Preset", "Preset Repeat" };
 static const char *const goal_name[BENCH_GOAL_COUNT] = { "Performance", "Balanced", "Quality" };
+#define MANUAL_LABEL "Manual up to 100 ms"
+#define AUTO_LABEL   "Auto up to 200 ms (starts at 150 ms)"
 
 static void mode_card(int i) {
     static const char *const first[] = { "1080p60 H.265 at 20 Mbps", "720p60 or 1080p60 at 10 / 20 Mbps",
@@ -208,7 +215,7 @@ static void mode_set(bench_mode_t mode) {
     }
     bool preset = mode == BENCH_MODE_PRESET || mode == BENCH_MODE_REPEAT;
     lv_label_set_text_static(g.w.pacing, preset ? "On (#49)" : "Off  /  On (#49)");
-    lv_label_set_text_static(g.w.smooth, preset ? "Fixed 100 ms" : "Fixed 100 ms  /  Auto 150-200 ms");
+    lv_label_set_text_static(g.w.smooth, preset ? MANUAL_LABEL : MANUAL_LABEL "  /  " AUTO_LABEL);
     lv_label_set_text_fmt(g.w.start, "Start %s", mode_name[mode]);
     sweep_note();
 }
@@ -277,10 +284,10 @@ static void setup(void) {
     for (int i = 0; i < BENCH_MODE_COUNT; ++i) mode_card(i);
     eyebrow(p, 0, PAIR_Y, "ENGINES    /    60 FPS SDR");
     label(p, 0, PAIR_Y + 36, FONT_BODY, COL_TEXT, "Lab X  /  Core #54");
-    eyebrow(p, 486, PAIR_Y, "IMPROVED FRAME PACING");
-    g.w.pacing = label(p, 486, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
-    eyebrow(p, 1104, PAIR_Y, "SMOOTHING");
-    g.w.smooth = label(p, 1104, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
+    eyebrow(p, PAIR_PACING_X, PAIR_Y, "IMPROVED FRAME PACING");
+    g.w.pacing = label(p, PAIR_PACING_X, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
+    eyebrow(p, PAIR_SMOOTH_X, PAIR_Y, "SMOOTHING");
+    g.w.smooth = label(p, PAIR_SMOOTH_X, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
     timeline();
     stick_card(0);
     stick_card(1);
@@ -310,7 +317,7 @@ static const char *sticks(bool move, bool pan) {
 }
 
 static const char *engine(const bench_row_t *r) { return r->core ? "Core #54" : "Lab X"; }
-static const char *smoothing(const bench_row_t *r) { return r->adaptive ? "Auto 150-200 ms" : "Fixed 100 ms"; }
+static const char *smoothing(const bench_row_t *r) { return r->adaptive ? AUTO_LABEL : MANUAL_LABEL; }
 
 static void video(char *buf, size_t n, const bench_row_t *r) {
     snprintf(buf, n, "%dp%d" BULLET "%s" BULLET "%d Mbps", r->stream.height, r->stream.fps,
@@ -428,10 +435,24 @@ static bool group_repeat(const bench_state_t *s) {
     return n == 6;
 }
 
+static bool all_audio_excluded(const bench_state_t *s) {
+    if (!s->count || s->passed != s->count || s->count > BENCH_COUNT) return false;
+    for (int i = 0; i < s->count; ++i)
+        if (bench_profile_audio(s, i) != BENCH_AUDIO_EXCLUDED) return false;
+    return true;
+}
+
 static void recommendation(const bench_state_t *s) {
     lv_obj_t *box = ctl_rect(g.w.panel, AREA_W, BEST_H, CARD_R, COL_PSN_DEEP, LV_OPA_50);
     lv_obj_set_y(box, BEST_Y);
     if (!g.comparable) {
+        if (all_audio_excluded(s)) {
+            label(box, SP_2XL, SP_XL, FONT_TITLE, COL_WARN, "No profile met the audio limit");
+            label(box, SP_2XL, 82, FONT_BODY, COL_TEXT,
+                  "Every profile exceeded 1% audio rejection in a 10 s sample. Check sound in a regular stream and "
+                  "retry.");
+            return;
+        }
         label(box, SP_2XL, SP_XL, FONT_TITLE, COL_WARN,
               s->passed ? "Comparison incomplete" : "No completed run to recommend");
         const char *why;
@@ -445,14 +466,19 @@ static void recommendation(const bench_state_t *s) {
     int index = g.recommendation;
     const bench_row_t *r = &s->row[index];
     char text[180], mode[80];
-    snprintf(text, sizeof(text), "BEST MEASURED   /   %s   /   Run %d", goal_name[g.goal], index + 1);
+    snprintf(text, sizeof(text), "BEST MEASURED   /   %s   /   %s %d", goal_name[g.goal],
+             s->mode == BENCH_MODE_REPEAT ? "Median run" : "Run", index + 1);
     eyebrow(box, SP_2XL, 16, text);
     video(mode, sizeof(mode), r);
     snprintf(text, sizeof(text), "%s" BULLET "%s", engine(r), mode);
     label(box, SP_2XL, 51, FONT_HEADING, COL_TEXT, text);
+    bool unknown = bench_profile_audio(s, index) == BENCH_AUDIO_UNKNOWN;
+    char audio[64];
+    if (unknown) snprintf(audio, sizeof(audio), "Audio unknown");
+    else snprintf(audio, sizeof(audio), "Audio rejected %u / %u", r->audio_rejects, r->audio_attempts);
     snprintf(text, sizeof(text), "Pacing #49 %s" BULLET "%s" BULLET "%s", r->improved ? "on" : "off", smoothing(r),
-             s->mode == BENCH_MODE_REPEAT ? "Median run of 3" : "One run per profile");
-    label(box, SP_2XL, 97, FONT_CAPTION, COL_SUBTLE, text);
+             audio);
+    label(box, SP_2XL, 97, FONT_CAPTION, unknown ? COL_WARN : COL_SUBTLE, text);
     snprintf(text, sizeof(text), "%.2f", r->gaps_min);
     best_value(box, 940, text, "Gaps / min");
     snprintf(text, sizeof(text), "%.2f", r->accepted_fps);
@@ -469,6 +495,8 @@ static void recommendation(const bench_state_t *s) {
 static void result_row(const bench_row_t *r, int index, int position) {
     int y = FIRST_Y + (position % PAGE_SIZE) * ROW_STEP;
     bool ok = r->result == BENCH_OK;
+    bench_audio_t audio = bench_profile_audio(app_bench_state(), index);
+    bool excluded = audio == BENCH_AUDIO_EXCLUDED;
     bool selected = g.comparable && index == g.recommendation;
     lv_obj_t *box = ctl_rect(g.w.panel, AREA_W, ROW_H, R_SM, selected ? COL_PSN_DEEP : COL_FROST,
                              selected       ? LV_OPA_50
@@ -476,9 +504,10 @@ static void result_row(const bench_row_t *r, int index, int position) {
                                             : 14);
     lv_obj_set_y(box, y);
     char text[96];
-    if (g.comparable) snprintf(text, sizeof(text), "#%d", position + 1);
+    if (g.comparable && excluded) snprintf(text, sizeof(text), "Out");
+    else if (g.comparable) snprintf(text, sizeof(text), "#%d", position + 1);
     else snprintf(text, sizeof(text), "%d", index + 1);
-    label(box, RANK_X, 13, FONT_BODY, selected ? COL_PSN_HI : COL_SUBTLE, text);
+    label(box, RANK_X, 13, FONT_BODY, excluded ? COL_WARN : selected ? COL_PSN_HI : COL_SUBTLE, text);
     label(box, ENGINE_X, 13, FONT_BODY, COL_TEXT, engine(r));
     video(text, sizeof(text), r);
     label(box, VIDEO_X, 15, FONT_CAPTION, COL_TEXT, text);
@@ -486,11 +515,11 @@ static void result_row(const bench_row_t *r, int index, int position) {
         snprintf(text, sizeof(text), "%d", index + 1);
         label(box, PACING_X, 15, FONT_CAPTION, COL_SUBTLE, text);
         snprintf(text, sizeof(text), "%.2f", bench_spread(app_bench_state(), index));
-        bounded(box, DELAY_X, 15, 178, FONT_CAPTION, COL_TEXT, text);
+        bounded(box, DELAY_X, 15, GAPS_X - DELAY_X - SP_M, FONT_CAPTION, COL_TEXT, text);
     } else {
         snprintf(text, sizeof(text), "%d / %s", index + 1, r->improved ? "On" : "Off");
         label(box, PACING_X, 15, FONT_CAPTION, COL_SUBTLE, text);
-        label(box, DELAY_X, 15, FONT_CAPTION, COL_SUBTLE, r->adaptive ? "Auto" : "100 ms");
+        label(box, DELAY_X, 15, FONT_CAPTION, COL_SUBTLE, r->adaptive ? "Auto 200 ms" : "Manual 100 ms");
     }
     if (!ok) {
         const char *reason = r->reason ? r->reason : r->result == BENCH_CANCELLED ? "Cancelled" : "Failed";
@@ -503,15 +532,23 @@ static void result_row(const bench_row_t *r, int index, int position) {
         return;
     }
     snprintf(text, sizeof(text), "%.2f", r->gaps_min);
-    bounded(box, GAPS_X, 13, 170, FONT_BODY, COL_PSN_HI, text);
+    bounded(box, GAPS_X, 13, FPS_X - GAPS_X - SP_M, FONT_BODY, COL_PSN_HI, text);
     snprintf(text, sizeof(text), "%.2f", r->accepted_fps);
-    bounded(box, FPS_X, SP_S, 184, FONT_CAPTION, COL_TEXT, text);
+    bounded(box, FPS_X, SP_S, RX_X - FPS_X - SP_M, FONT_CAPTION, COL_TEXT, text);
     lv_obj_t *bar = ctl_rect(box, FPS_BAR_W, 4, R_PILL, COL_LINE, LV_OPA_COVER);
     lv_obj_set_pos(bar, FPS_X, 39);
     int width = (int)(LV_MIN(r->accepted_fps, 60.0) * FPS_BAR_W / 60.0);
     ctl_rect(bar, width, 4, R_PILL, COL_ACCENT_HI, LV_OPA_COVER);
     snprintf(text, sizeof(text), "%.2f", r->mbps);
-    bounded(box, RX_X, 13, 164, FONT_BODY, COL_TEXT, text);
+    bounded(box, RX_X, 13, AUDIO_X - RX_X - SP_M, FONT_BODY, COL_TEXT, text);
+    if (!r->audio_attempts || r->audio_missing || (g.summary && audio == BENCH_AUDIO_UNKNOWN))
+        snprintf(text, sizeof(text), "Audio unknown");
+    else snprintf(text, sizeof(text), "%u / %u", r->audio_rejects, r->audio_attempts);
+    bounded(box, AUDIO_X, 15, QUEUE_X - AUDIO_X - SP_M, FONT_CAPTION,
+            audio == BENCH_AUDIO_MEASURED ? COL_TEXT : COL_WARN, text);
+    if (!r->audio_attempts && !r->audio_drops && !r->skips) snprintf(text, sizeof(text), "--");
+    else snprintf(text, sizeof(text), "%u / %u", r->audio_drops, r->skips);
+    bounded(box, QUEUE_X, 15, AREA_W - QUEUE_X - SP_L, FONT_CAPTION, r->audio_drops ? COL_WARN : COL_SUBTLE, text);
 }
 
 static int count_rows(void) { return g.summary && g.view == REPORT ? 6 : g.rows; }
@@ -542,7 +579,7 @@ static void report(int page) {
     g.page = page;
     lv_obj_t *p = g.w.panel;
     char text[180];
-    snprintf(text, sizeof(text), TEST_LABEL BULLET "%s" BULLET "%d/%d passed", mode_name[s->mode], s->passed, s->count);
+    snprintf(text, sizeof(text), TEST_LABEL BULLET "%s" BULLET "%d/%d done", mode_name[s->mode], s->passed, s->count);
     bounded(p, 0, 0, 694, FONT_CAPTION, COL_PSN_HI, text);
     label(p, 0, TITLE_Y, FONT_HERO, COL_TEXT, "Benchmark results");
     g.recommendation = g.comparable ? bench_recommend(s, g.goal) : -1;
@@ -558,7 +595,7 @@ static void report(int page) {
     }
     recommendation(s);
     static const char *const why[BENCH_GOAL_COUNT] = {
-        "Performance favors fewer long gaps, fewer playback errors and steadier decoder input.",
+        "Performance favors fewer and shorter long gaps, then steadier decoder input (P99 and P95).",
         "Balanced favors 1080p at 10 Mbps when stability and decoder input are tied.",
         "Quality favors 1080p at a higher target bitrate when stability and decoder input are tied."
     };
@@ -566,34 +603,53 @@ static void report(int page) {
         snprintf(text, sizeof(text), "%s applied to temporary storage. Settings may be lost when the TV restarts.",
                  goal_name[g.saved]);
     else if (g.saved >= 0) snprintf(text, sizeof(text), "%s saved. %s", goal_name[g.saved], why[g.goal]);
+    else if (g.comparable && bench_profile_audio(s, g.recommendation) == BENCH_AUDIO_UNKNOWN)
+        snprintf(
+            text, sizeof(text),
+            "Audio unknown. Some 10 s samples had no audio submissions. Ranking uses video only. Settings unchanged.");
     else if (g.comparable) snprintf(text, sizeof(text), "%s Settings unchanged.", why[g.goal]);
     else
         snprintf(text, sizeof(text), "Shown in test order. Settings unchanged. Failed or cancelled runs have no rank.");
     label(p, 0, 268, FONT_CAPTION, g.saved >= 0 ? COL_OK : COL_TEXT, text);
-    label(p, 0, 296, FONT_CAPTION, COL_SUBTLE,
-          g.summary ? "Each row is the middle of three runs ranked by performance. FPS range = highest minus lowest "
-                      "accepted fps."
-          : g.comparable
-              ? "Rank follows Performance. Gaps/min counts decoder input gaps of 50 ms or more per minute. The bar "
-                "compares input with 60 fps."
-              : "Gaps/min counts decoder input gaps of 50 ms or more per minute. RX Mbps is the received video rate.");
-    const int x[] = { RANK_X, ENGINE_X, VIDEO_X, PACING_X, DELAY_X, GAPS_X, FPS_X, RX_X };
-    const char *const titles[] = {
-        g.comparable ? "Rank" : "Run",         "Engine",   "Video target", g.summary ? "Median run" : "Run / #49",
-        g.summary ? "FPS range" : "Smoothing", "Gaps/min", "Accepted fps", "RX Mbps"
-    };
-    for (size_t i = 0; i < sizeof(x) / sizeof(x[0]); ++i)
-        label(p, x[i], COL_Y + SP_S, FONT_CAPTION, COL_MUTED, titles[i]);
+    label(
+        p, 0, 296, FONT_CAPTION, COL_SUBTLE,
+        g.summary ? "Each row is the middle of three runs ranked by performance. FPS range = highest minus lowest "
+                    "accepted fps."
+        : g.comparable && bench_profile_audio(s, g.recommendation) == BENCH_AUDIO_UNKNOWN
+            ? "Gaps/min counts video input gaps of at least 50 ms. A full bar means 60 fps."
+        : g.comparable
+            ? "Rank follows Performance. Complete audio data ranks first. Gaps/min counts video input gaps of at least "
+              "50 ms. A full bar means 60 fps."
+            : "Gaps/min counts decoder input gaps of 50 ms or more per minute. RX Mbps is the received video rate.");
+    const struct {
+        int x;
+        const char *title;
+    } columns[] = { { RANK_X, g.comparable ? "Rank" : "Run" },
+                    { ENGINE_X, "Engine" },
+                    { VIDEO_X, "Video target" },
+                    { PACING_X, g.summary ? "Median run" : "Run / #49" },
+                    { DELAY_X, g.summary ? "FPS range" : "Smoothing cap" },
+                    { GAPS_X, "Gaps/min" },
+                    { FPS_X, "Accepted fps" },
+                    { RX_X, "RX Mbps" },
+                    { AUDIO_X, "Audio rejects" },
+                    { QUEUE_X, "Drop / skip" } };
+    for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); ++i)
+        label(p, columns[i].x, COL_Y + SP_S, FONT_CAPTION, COL_MUTED, columns[i].title);
     for (int i = page * PAGE_SIZE; i < count_rows() && i < (page + 1) * PAGE_SIZE; ++i) {
         int index = g.summary ? g.median[i] : g.order[i];
         result_row(&s->row[index], index, i);
     }
     if (g.summary) {
         label(p, 0, 757, FONT_BODY, COL_TEXT,
-              "All six profiles use pacing #49 and a fixed 100 ms buffer. Rank follows Performance.");
+              "All six profiles use pacing #49 and manual smoothing up to 100 ms. Rank follows Performance.");
         label(p, 0, 802, FONT_CAPTION, COL_SUBTLE,
-              "Select All runs for the 18 measurements. Motion details shows the traffic during each turn.");
+              "Select All runs for the 18 measurements. One audio sample over the limit excludes all three runs of "
+              "that profile.");
     }
+    label(p, 0, AUDIO_NOTE_Y, FONT_CAPTION, COL_SUBTLE,
+          "Audio rejects / submissions. Over 1% in any measured 10 s rules out the profile. Drop / skip counts audio "
+          "queue drops / intentional skips.");
     footer(page);
 }
 
@@ -658,7 +714,7 @@ static void details(int page) {
     eyebrow(p, 0, 0, TEST_LABEL);
     label(p, 0, TITLE_Y, FONT_HERO, COL_TEXT, "Motion details");
     char text[132];
-    snprintf(text, sizeof(text), "%s" BULLET "%s" BULLET "%d of %d passed", mode_name[s->mode],
+    snprintf(text, sizeof(text), "%s" BULLET "%s" BULLET "%d of %d complete", mode_name[s->mode],
              sticks(g.used_move, g.used_pan), s->passed, s->count);
     label(p, 806, 46, FONT_BODY, COL_PSN_HI, text);
     label(p, 0, 114, FONT_BODY, COL_TEXT,
@@ -673,10 +729,11 @@ static void details(int page) {
           "Low RX counts time in 5 s intervals below 1 Mbps. Min fps is the lowest decoder input rate in a measured 10 "
           "s window.");
     label(p, 0, 253, FONT_CAPTION, COL_SUBTLE,
-          "P95 and P99 show the 95th and 99th percentiles of decoder input gaps in ms. 250+ means at least 250 ms.");
+          "A P95 of 20 ms means 95% of decoder input gaps were 20 ms or shorter. P99 uses 99%. 250+ means at least 250 "
+          "ms.");
     label(p, 0, 286, FONT_CAPTION, COL_SUBTLE,
-          "Gap ms totals gaps of 50 ms or more. A stall means no recent frame within 500 ms. Missing readings appear "
-          "as --.");
+          "Gap ms totals gaps of 50 ms or more. A gap over 500 ms during measurement fails the run. Missing readings "
+          "appear as --.");
     const char *const titles[] = {
         "Run",     "Engine",       "Warm Mbps", "Right Mbps / time", "Left Mbps / time", "Low RX",
         "Min fps", "P95 / P99 ms", "Gap ms",    "Motion signal"
@@ -721,6 +778,9 @@ static void confirm_settings(void) {
     const char *advice =
         r->motion == BENCH_MOTION_LOW ? "Video traffic changed little. Check Motion details before saving." : "";
     g.w.message = label(p, 226, 770, FONT_BODY, COL_WARN, advice);
+    if (bench_profile_audio(s, index) == BENCH_AUDIO_UNKNOWN)
+        label(p, 226, 812, FONT_BODY, COL_WARN,
+              "Audio unknown. Check sound in a regular stream before relying on this profile.");
     focus(A_DISMISS);
 }
 

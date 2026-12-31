@@ -8,6 +8,8 @@
 enum { BENCH_HIST_MAX_MS = 250 };
 typedef struct {
     unsigned id, ms, frames, accepted, gaps, rejects, skips, restarts;
+    unsigned audio_attempts, audio_rejects; /* PCM calls to NDL, including the rejected subset */
+    unsigned audio_drops;                   /* audio packets refused by the feeder, separate from catch-up skips */
     uint64_t bytes;
     int max_gap_ms, delay_ms;
     bool core;

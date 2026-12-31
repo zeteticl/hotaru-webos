@@ -77,7 +77,7 @@ static struct {
     bool bench;
     lab_settings_t bench_lab;
     uint32_t bench_accept_until;
-    bool bench_stop_rx, bench_quiet, bench_motion;
+    bool bench_stop_rx, bench_quiet, bench_motion, bench_audio_rejected, bench_no_audio;
 } g_session;
 
 static void lock_init(void) { /* main thread, before any libchiaki thread can exist */
@@ -173,6 +173,8 @@ bool session_start_bench(const config_host_t *host, const stream_settings_t *str
         g_session.bench_stop_rx = fault && !strcmp(fault, "stale");
         g_session.bench_quiet = fault && !strcmp(fault, "quiet");
         g_session.bench_motion = fault && !strcmp(fault, "motion");
+        g_session.bench_audio_rejected = fault && !strcmp(fault, "audio");
+        g_session.bench_no_audio = fault && !strcmp(fault, "noaudio");
         g_session.bench_accept_until = UINT32_MAX;
         if (g_session.bench_stop_rx) g_session.bench_accept_until = 8000;
         else if (fault && !strcmp(fault, "mid")) g_session.bench_accept_until = SIM_BENCH_MS + 1000;
@@ -215,6 +217,7 @@ bool session_bench_window(bench_window_t *out) {
     unsigned good_ms = last > start ? last - start : 0;
     unsigned rx_ms = g_session.bench_stop_rx ? good_ms : SIM_BENCH_MS;
     unsigned frames = fps * rx_ms / 1000, accepted = fps * good_ms / 1000;
+    unsigned audio_attempts = g_session.bench_no_audio ? 0 : rx_ms / 10; /* one 10 ms PCM block per packet */
     uint64_t kbps = g_session.bench_quiet ? 500 : stream->bitrate_kbps;
     if (g_session.bench_motion) kbps = id == 1 ? 2000 : 4000;
     uint64_t bytes = kbps * rx_ms / 8;
@@ -224,6 +227,8 @@ bool session_bench_window(bench_window_t *out) {
                              .frames = frames,
                              .accepted = accepted,
                              .rejects = frames - accepted,
+                             .audio_attempts = audio_attempts,
+                             .audio_rejects = g_session.bench_audio_rejected ? audio_attempts : 0,
                              .bytes = bytes,
                              .first_bytes = first,
                              .second_bytes = bytes - first,

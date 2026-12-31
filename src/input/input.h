@@ -93,8 +93,9 @@ void input_init(lv_group_t *group, const input_hooks_t *hooks);
 void input_tick(void); /* every main-loop iteration: pad, hotplug, repeat, scrolling */
 /* SDL_KEYDOWN from the TV remote (or a keyboard). A plain digit key types its digit at once: the
  * TV may not send text events for the remote's number keys, and when it does (a desktop keyboard
- * does) the echo that follows is dropped. With Shift/Ctrl/Alt held the text event decides. */
-void input_remote_key(SDL_Keycode key, Uint16 mod);
+ * does) the echo that follows is dropped. With Shift/Ctrl/Alt held the text event decides.
+ * Returns true only if a key was queued. */
+bool input_remote_key(SDL_Keycode key, Uint16 mod);
 void input_remote_text(const char *utf8); /* SDL_TEXTINPUT: USB/desktop keyboard typing */
 pad_state_t input_pad_state(void);
 pad_capture_t input_pad_capture(void); /* keys includes the D-pad, axes includes sticks awaiting their first report */

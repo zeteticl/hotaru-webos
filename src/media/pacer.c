@@ -108,8 +108,31 @@ static double schedule_auto(pacer_t *p, double arrival_ms, double interval_ms) {
     return p->next_ms;
 }
 
-double pacer_schedule_x2(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved,
-                         bool adaptive) {
+/* Requested fps can exceed the steady rate of frames actually delivered. Confirm
+ * four similar, slower gaps before stretching the timeline. Smooth millisecond
+ * quantisation, but leave stalls and back-to-back packets to the normal pacer. */
+static double cadence_interval(pacer_t *p, double arrival_ms, double interval_ms, bool enabled) {
+    enum { CONFIRM_GAPS = 4 };
+    double gap = arrival_ms - p->cadence_arrival_ms;
+    p->cadence_arrival_ms = arrival_ms;
+    if (!enabled || p->next_ms <= 0 || gap <= interval_ms + 1.0 || gap > 75.0) {
+        p->slow_gaps = 0;
+        return interval_ms;
+    }
+    double tolerance = interval_ms * 0.25;
+    if (!p->slow_gaps || gap < p->slow_ms - tolerance || gap > p->slow_ms + tolerance) {
+        p->slow_gaps = 1;
+        p->slow_ms = gap;
+        return interval_ms;
+    }
+    if (p->slow_gaps < CONFIRM_GAPS) ++p->slow_gaps;
+    p->slow_ms += (gap - p->slow_ms) / p->slow_gaps;
+    return p->slow_gaps == CONFIRM_GAPS ? p->slow_ms : interval_ms;
+}
+
+double pacer_schedule_ex(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved, bool adaptive,
+                         bool improved_schedule) {
+    interval_ms = cadence_interval(p, arrival_ms, interval_ms, improved_schedule);
     if (p->improved != improved || (p->target_ms > 0) != adaptive) {
         /* Preserve the deadline, audio delay and restart count. Windows and batch
          * estimates from a different scheduling policy are no longer valid. */
@@ -131,6 +154,11 @@ double pacer_schedule_x2(pacer_t *p, double arrival_ms, double interval_ms, doub
         if (p->delay_ms > cap) p->delay_ms = cap;
     }
     return adaptive ? schedule_auto(p, arrival_ms, interval_ms) : schedule_manual(p, arrival_ms, interval_ms, max_ms);
+}
+
+double pacer_schedule_x2(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved,
+                         bool adaptive) {
+    return pacer_schedule_ex(p, arrival_ms, interval_ms, max_ms, improved, adaptive, false);
 }
 
 double pacer_schedule(pacer_t *p, double arrival_ms, double interval_ms, double max_ms) {

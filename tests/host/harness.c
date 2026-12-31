@@ -312,7 +312,7 @@ static void shot_ex(const char *name, bool over_video) {
 static void shot(const char *name) { shot_ex(name, false); }
 
 /* Exercise SDL input at the same boundary as main.c, including TVs that synthesize a mouse. */
-static void contact(Uint32 type, int x, int y, int id) {
+static bool contact(Uint32 type, int x, int y, int id) {
     SDL_Event e = { 0 };
     e.type = type;
     if (type == SDL_FINGERDOWN || type == SDL_FINGERUP || type == SDL_FINGERMOTION) {
@@ -325,7 +325,7 @@ static void contact(Uint32 type, int x, int y, int id) {
         e.button.x = x;
         e.button.y = y;
     }
-    ui_tap_event(&e);
+    return ui_tap_event(&e);
 }
 
 static void tap(int x, int y) {
@@ -436,6 +436,21 @@ static void touch_home_tests(void) {
     expect(home_index() == 0 && home_zone() == HOME_ROW, "one reverse drag returns from Lab to Stream");
     tap(1714, 250);
     expect(home_index() == 5, "tapping Lab selects the last settings tile");
+    expect(!contact(SDL_FINGERUP, 1629, 522, 1) && !ui_tap_active(), "an unmatched release is not a UI sample");
+    contact(SDL_FINGERDOWN, 1, 1, 1);
+    expect(ui_tap_active() && !contact(SDL_FINGERUP, 1, 1, 1), "empty Home space cannot start an input sample");
+    const lab_settings_t *opts = &config_get()->lab;
+    lab_settings_t old_lab = *opts;
+    expect(!opts->single_framebuffer && !opts->adaptive_menu && !opts->idle_sleep && !opts->improved_schedule &&
+               !opts->extended_stats,
+           "new performance experiments default off");
+    for (int i = 0; i < 5; ++i) tap(1629, 522 + 99 * i);
+    expect(opts->single_framebuffer && opts->adaptive_menu && opts->idle_sleep && opts->improved_schedule &&
+               opts->extended_stats && home_item() == 21,
+           "five independent Lab experiments support touch");
+    shot("lab-experiments");
+    for (int i = 4; i >= 0; --i) tap(1629, 522 + 99 * i);
+    expect(!memcmp(opts, &old_lab, sizeof(old_lab)), "turning off experiments restores the original Lab choices");
     tap(940, 998);
     expect(config_get()->lab.ui_mode == UI_LITE, "Lab enables Lite with one tap");
     shot("lab-lite");
@@ -1385,6 +1400,10 @@ static void test_feeder(void) {
     feeder_stats_t st;
     feeder_stats(f, &st, true);
     expect(st.pushed == 3 && st.dropped == 3 && st.depth_max == 3, "feeder stats count pushes, drops and depth");
+    feeder_stats_t after;
+    feeder_stats(f, &after, false);
+    expect(st.capacity_bytes > 0 && after.capacity_bytes == st.capacity_bytes && !after.dropped && !after.pushed,
+           "feeder measurement reset retains allocated slot capacity");
     feeder_stop(f);
     SDL_DestroySemaphore(g_feed_gate);
 }
@@ -1416,6 +1435,24 @@ static void test_pacer(void) {
     unsigned before = p.restarts;
     pacer_schedule(&p, prev + 400, T, 200); /* a stall longer than the delay */
     expect(p.restarts == before + 1, "a stall longer than the delay restarts the cadence");
+    for (int auto_mode = 0; auto_mode < 2; ++auto_mode) {
+        pacer_t legacy = { 0 }, adaptive = { 0 };
+        double last = 0, peak = 0, now = 1000;
+        for (int i = 0; i < 420; ++i) {
+            now += i >= 60 && i < 360 ? 2 * T : T;
+            double stamp = floor(now + 0.5);
+            pacer_schedule_x2(&legacy, stamp, T, 100, true, auto_mode);
+            double due = pacer_schedule_ex(&adaptive, stamp, T, 100, true, auto_mode, true);
+            if (last > 0 && due - last > peak) peak = due - last;
+            last = due;
+        }
+        printf("60-30-60 auto=%d resets=%u -> %u peak=%.2f ms\n", auto_mode, legacy.restarts, adaptive.restarts, peak);
+        expect(peak < 45 && !adaptive.slow_gaps && adaptive.restarts < legacy.restarts,
+               "variable cadence handles a steady lower rate and recovers at 60 fps");
+        pacer_schedule_ex(&adaptive, now + 400, T, 100, true, auto_mode, true);
+        pacer_schedule_ex(&adaptive, now + 400, T, 100, true, auto_mode, true);
+        expect(!adaptive.slow_gaps, "a stall followed by a burst is not a lower frame rate");
+    }
 }
 
 static const unsigned char k_avatar_png[] = {
@@ -1811,6 +1848,39 @@ static void test_bench_faults(void) {
     unsetenv("HOTARU_SIM_BENCH_FAULT");
 }
 
+static void test_audio_health(void) {
+    const bench_state_t *s = app_bench_state();
+    for (int missing = 0; missing < 2; ++missing) {
+        setenv("HOTARU_SIM_BENCH_FAULT", missing ? "noaudio" : "audio", 1);
+        ui_bench_open();
+        tap(1180, 275);
+        ui_bench_tap(280, 970);
+        for (int i = 0; i < 6 && app_bench_running(); i++) {
+            bench_advance(3000);
+            bench_advance(10000);
+            for (int j = 0; j < 6; j++) bench_advance(5000);
+            if (i < 5) bench_advance(BENCH_PAUSE_MS);
+        }
+        pump(550);
+        bool complete = s->phase == BENCH_END && s->passed == 6 && s->count == 6;
+        if (missing) {
+            expect(complete && bench_profile_audio(s, 0) == BENCH_AUDIO_UNKNOWN &&
+                       bench_recommend(s, BENCH_PERFORMANCE) >= 0 && find_visible_part(lv_layer_top(), "Audio unknown"),
+                   "missing audio measurements allow a clearly labelled video-only comparison");
+        } else {
+            expect(complete && s->row[0].audio_rejects == 3000 && !bench_comparison_ready(s) &&
+                       bench_recommend(s, BENCH_PERFORMANCE) < 0 && !app_bench_apply(BENCH_PERFORMANCE) &&
+                       find_visible_part(lv_layer_top(), "No profile met the audio limit"),
+                   "no recommendation or Apply when every audio submission fails");
+        }
+        bench_shot(missing ? "lab-bench-audio-unknown" : "lab-bench-audio-rejected");
+        ui_bench_back();
+        ui_bench_back();
+        pump(550);
+    }
+    unsetenv("HOTARU_SIM_BENCH_FAULT");
+}
+
 static void test_preset_report(void) {
     const bench_state_t *s = app_bench_state();
     config_t before = *config_get();
@@ -1855,6 +1925,19 @@ static void test_preset_report(void) {
                    s->row[quality].stream.height == 1080,
                "goal preferences break performance ties without changing settings");
         bench_state_t copy = *s;
+        copy.row[0].audio_attempts = 1000;
+        copy.row[0].audio_rejects = 10;
+        expect(bench_profile_audio(&copy, 0) == BENCH_AUDIO_MEASURED, "the audio rejection limit includes exactly 1%");
+        copy.row[0].audio_rejects++;
+        expect(bench_profile_audio(&copy, 0) == BENCH_AUDIO_EXCLUDED && bench_comparison_ready(&copy) &&
+                   bench_recommend(&copy, BENCH_PERFORMANCE) > 0,
+               "one profile over the audio limit cannot win or invalidate healthy alternatives");
+        copy = *s;
+        copy.row[0].audio_over_limit = true;
+        int excluded = 0;
+        for (int j = 0; j < n; j++) excluded += bench_profile_audio(&copy, j) == BENCH_AUDIO_EXCLUDED;
+        expect(excluded == (repeat ? 3 : 1), "one bad window cannot be hidden by a median or a run average");
+        copy = *s;
         copy.row[0].min_fps = 42;
         expect(bench_recommend(&copy, BENCH_PERFORMANCE) < 0, "a low minimum invalidates the comparison");
         copy = *s;
@@ -1937,6 +2020,11 @@ static void test_save_retry(void) {
     config_get()->lab.core = true;
     config_get()->lab.ui_mode = UI_LITE;
     config_get()->lab.ui_monitor = true;
+    config_get()->lab.single_framebuffer = true;
+    config_get()->lab.adaptive_menu = true;
+    config_get()->lab.idle_sleep = true;
+    config_get()->lab.improved_schedule = true;
+    config_get()->lab.extended_stats = true;
     app_settings_changed();
     pump(1200);
     expect(rmdir(tmp) == 0, "test storage recovered");
@@ -1945,6 +2033,15 @@ static void test_save_retry(void) {
                config_get()->lab.ui_mode == UI_LITE && config_get()->lab.ui_monitor && config_host(0) &&
                config_host(0)->prefer_psn,
            "retry persists High quality, Core and UI preferences without losing the pairing");
+    const lab_settings_t *saved = &config_get()->lab;
+    expect(saved->single_framebuffer && saved->adaptive_menu && saved->idle_sleep && saved->improved_schedule &&
+               saved->extended_stats,
+           "performance experiments round-trip through the saved configuration");
+    config_reset_lab();
+    expect(!saved->single_framebuffer && !saved->adaptive_menu && !saved->idle_sleep && !saved->improved_schedule &&
+               !saved->extended_stats,
+           "reset turns off all performance experiments");
+    expect(config_load(), "reload the last saved preferences after the in-memory reset");
     if (!block_save(tmp, sizeof(tmp))) {
         expect(false, "isolate persistent failure");
         return;
@@ -2003,6 +2100,11 @@ static void test_benchmark(void) {
     }
     expect(bench_rank_rows(&near, order) == 2 && order[0] == 1,
            "a four ms window difference cannot put 720p above an equally stable 1080p");
+    near.row[1].restarts = 100;
+    expect(bench_rank_rows(&near, order) == 2 && order[0] == 1, "a pacer re-anchor does not count as a stall");
+    near.row[1].p99_ms = 42;
+    expect(bench_rank_rows(&near, order) == 2 && order[0] == 0, "successful submission intervals break stability ties");
+    near.row[0].p99_ms = near.row[1].p99_ms = 17;
     near.row[0].gaps = near.row[1].gaps = 1;
     near.row[0].stall_ms = 80;
     near.row[1].stall_ms = 120;
@@ -2400,7 +2502,15 @@ int main(int argc, char **argv) {
     key(SDLK_UP);
     expect(home_zone() == HOME_TOP, "UP from the row: the Consoles | Settings switch");
     home_check("home-top");
+    bool full = true;
+    for (int i = 0; i < 32; ++i) full = input_remote_key(SDLK_RIGHT, KMOD_NONE) && full;
+    bool rejected = !input_remote_key(SDLK_RETURN, KMOD_NONE) && !input_remote_key(SDLK_DOWN, KMOD_NONE);
+    pump(150);
+    expect(full && rejected && home_zone() == HOME_TOP && home_section() == HOME_CONSOLES,
+           "a 32-key batch plus Enter cannot replay a confirmation or leak a trailing key");
+    expect(!input_remote_key(SDLK_UNKNOWN, KMOD_NONE), "unmapped keys do not start a timing sample");
     key(SDLK_RIGHT);
+    expect(home_section() == HOME_SETTINGS, "the first input after overflow recovery works");
     key(SDLK_DOWN);
     expect(home_section() == HOME_SETTINGS && home_zone() == HOME_ROW && home_index() == 0,
            "RIGHT on the switch shows Settings, DOWN enters its row");
@@ -2742,6 +2852,16 @@ int main(int argc, char **argv) {
         expect(lab->core && find_visible_text(lv_scr_act(), "Saved for Lab X"), "Core explains when LAN options apply");
         key(SDLK_RIGHT);
         key(SDLK_RIGHT);
+        bool experiments = home_item() == 17;
+        for (int n = 18; n <= 21; ++n) {
+            key(SDLK_DOWN);
+            overflow_check(lv_scr_act());
+            experiments = experiments && home_item() == n;
+        }
+        expect(experiments && !memcmp(&unchanged, lab, sizeof(unchanged)),
+               "all new Lab controls are reachable without edits");
+        for (int n = 21; n > 17; --n) key(SDLK_UP);
+        key(SDLK_LEFT);
         expect(home_item() == 7 && lab->route == LAB_AUTO, "Arrows move to Connection without changing it");
         key(SDLK_UP);
         expect(home_zone() == HOME_ROW, "Up leaves the second column at the top");
@@ -4926,6 +5046,7 @@ int main(int argc, char **argv) {
     app_select(0);
     pump(600);
     test_bench_faults();
+    test_audio_health();
     test_preset_report();
     unsetenv("HOTARU_SIM_BENCH_FAULT");
     test_save_retry();

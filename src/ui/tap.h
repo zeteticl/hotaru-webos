@@ -20,6 +20,7 @@ static inline bool ui_tap_hit(lv_obj_t *o, lv_coord_t x, lv_coord_t y) {
     return true;
 }
 
-void ui_tap_event(const SDL_Event *event);
+bool ui_tap_event(const SDL_Event *event); /* accepted tap or completed drag */
+bool ui_tap_active(void);
 void ui_tap_cancel(void); /* invalidate a press when its controls have been replaced */
 #endif

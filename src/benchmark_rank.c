@@ -13,6 +13,22 @@ static bool same_profile(const bench_row_t *a, const bench_row_t *b) {
            x->bitrate_kbps == y->bitrate_kbps && x->smooth_ms == y->smooth_ms;
 }
 
+/* Keep completed video results visible even when the decoder rejected audio.
+ * One bad interval must not disappear in a 30 s average or a three-run median.
+ * Old results without audio counters can still be compared on video alone. */
+bench_audio_t bench_profile_audio(const bench_state_t *s, int index) {
+    if (!s || index < 0 || index >= s->count || s->count > BENCH_COUNT) return BENCH_AUDIO_UNKNOWN;
+    bool repeat = s->mode == BENCH_MODE_REPEAT;
+    bench_audio_t health = BENCH_AUDIO_MEASURED;
+    for (int i = repeat ? 0 : index; i < (repeat ? s->count : index + 1); ++i) {
+        const bench_row_t *r = &s->row[i];
+        if (repeat && !same_profile(r, &s->row[index])) continue;
+        if (r->audio_over_limit || bench_audio_excess(r->audio_attempts, r->audio_rejects)) return BENCH_AUDIO_EXCLUDED;
+        if (r->audio_missing || !r->audio_attempts) health = BENCH_AUDIO_UNKNOWN;
+    }
+    return health;
+}
+
 /* A fixed grid keeps all comparisons transitive. Comparing pairs with fabs(a-b) < 0.3 would not.
  * The 60 fps profiles get no extra credit for a sample slightly above their target. */
 static int fps_band(double fps) {
@@ -24,22 +40,34 @@ static int whole_ms(double ms) { return isfinite(ms) && ms >= 0 && ms < INT_MAX 
 
 /* Measured Mbps depends on scene content. Only the requested bitrate is a profile preference.
  * Neither engine nor codec breaks a tie. Missing timing measurements sort after known ones. */
-static bool better(const bench_row_t *a, const bench_row_t *b, bench_goal_t goal) {
+static bool better(const bench_state_t *s, int ai, int bi, bench_goal_t goal) {
+    const bench_row_t *a = &s->row[ai], *b = &s->row[bi];
     if (a->result != BENCH_OK) return false;
     if (b->result != BENCH_OK) return true;
+    bench_audio_t aa = bench_profile_audio(s, ai), ab = bench_profile_audio(s, bi);
+    if (aa != ab) return aa < ab;
 
     /* All runs take the same number of windows. Tiny differences in their elapsed time must
      * not decide between equal gap counts, even if the displayed per-minute rates differ. */
     if (a->gaps != b->gaps) return a->gaps < b->gaps;
     int sa = whole_ms(a->stall_ms), sb = whole_ms(b->stall_ms);
     if (sa != sb) return sa < sb;
+    /* Pacer resets are implementation events. Compare the observed cadence of
+     * successful submissions instead, before any requested quality preference. */
+    if (a->p99_ms != b->p99_ms) return a->p99_ms < b->p99_ms;
+    if (a->p95_ms != b->p95_ms) return a->p95_ms < b->p95_ms;
     if (a->rejects != b->rejects) return a->rejects < b->rejects;
-    if (a->restarts != b->restarts) return a->restarts < b->restarts;
-    if (a->skips != b->skips) return a->skips < b->skips;
     int ma = fps_band(a->min_fps), mb = fps_band(b->min_fps);
     if (ma != mb) return ma > mb;
     int fa = fps_band(a->accepted_fps), fb = fps_band(b->accepted_fps);
     if (fa != fb) return fa > fb;
+    if (aa == BENCH_AUDIO_MEASURED) {
+        uint64_t ra = (uint64_t)a->audio_rejects * b->audio_attempts;
+        uint64_t rb = (uint64_t)b->audio_rejects * a->audio_attempts;
+        if (ra != rb) return ra < rb;
+        if (a->audio_drops != b->audio_drops) return a->audio_drops < b->audio_drops;
+        if (a->skips != b->skips) return a->skips < b->skips;
+    }
 
     if (goal != BENCH_PERFORMANCE) {
         if (a->stream.height != b->stream.height) return a->stream.height > b->stream.height;
@@ -47,8 +75,6 @@ static bool better(const bench_row_t *a, const bench_row_t *b, bench_goal_t goal
         if (goal == BENCH_QUALITY && ra != rb) return ra > rb;
         if (goal == BENCH_BALANCED && (ra == BALANCED_KBPS) != (rb == BALANCED_KBPS)) return ra == BALANCED_KBPS;
     }
-    if (a->p99_ms != b->p99_ms) return a->p99_ms < b->p99_ms;
-    if (a->p95_ms != b->p95_ms) return a->p95_ms < b->p95_ms;
     int da = whole_ms(a->delay_ms), db = whole_ms(b->delay_ms);
     if (da != db) return da < db;
     if (a->stream.height != b->stream.height) return a->stream.height > b->stream.height;
@@ -61,7 +87,7 @@ int bench_rank_rows(const bench_state_t *s, int order[BENCH_COUNT]) {
     for (int i = 0; i < s->count && i < BENCH_COUNT; ++i) {
         if (s->row[i].result == BENCH_EMPTY) continue;
         int j = rows++;
-        while (j && better(&s->row[i], &s->row[order[j - 1]], BENCH_PERFORMANCE)) {
+        while (j && better(s, i, order[j - 1], BENCH_PERFORMANCE)) {
             order[j] = order[j - 1];
             --j;
         }
@@ -87,12 +113,14 @@ bool bench_comparison_ready(const bench_state_t *s) {
     if (!s || s->phase != BENCH_END || (unsigned)s->mode >= BENCH_MODE_COUNT || s->count <= 0 ||
         s->count > BENCH_COUNT || s->count != bench_mode_count(s->mode) || s->done != s->count || s->passed != s->count)
         return false;
+    bool eligible = false;
     for (int i = 0; i < s->count; ++i) {
         bench_row_t expected;
         bench_mode_profile(i, s->mode, &expected);
         if (!same_profile(&s->row[i], &expected) || !valid_sample(&s->row[i])) return false;
+        if (bench_profile_audio(s, i) != BENCH_AUDIO_EXCLUDED) eligible = true;
     }
-    return true;
+    return eligible;
 }
 
 double bench_spread(const bench_state_t *s, int index) {
@@ -117,6 +145,7 @@ int bench_recommend(const bench_state_t *s, bench_goal_t goal) {
     int count = bench_rank_rows(s, order);
     for (int i = 0; i < count; ++i) {
         int index = order[i];
+        if (bench_profile_audio(s, index) == BENCH_AUDIO_EXCLUDED) continue;
         const bench_row_t *r = &s->row[index];
         if (s->mode == BENCH_MODE_REPEAT) {
             /* The middle appearance in performance order is an actual run. Source order may
@@ -126,7 +155,7 @@ int bench_recommend(const bench_state_t *s, bench_goal_t goal) {
                 if (same_profile(&s->row[order[j]], r)) ++prior;
             if (prior != REPEATS / 2) continue;
         }
-        if (best < 0 || better(r, &s->row[best], goal)) best = index;
+        if (best < 0 || better(s, index, best, goal)) best = index;
     }
     return best;
 }

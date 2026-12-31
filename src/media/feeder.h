@@ -22,9 +22,10 @@ typedef struct feeder feeder_t;
 typedef void (*feeder_fn)(int tag, uint8_t *data, size_t len, uint32_t pushed_ms, void *user);
 
 typedef struct {
-    unsigned pushed;    /* buffers accepted */
-    unsigned dropped;   /* buffers refused because the queue was full */
-    unsigned depth_max; /* the most buffers that were waiting at once */
+    unsigned pushed;       /* buffers accepted */
+    unsigned dropped;      /* buffers refused on full queue, shutdown or allocation failure */
+    unsigned depth_max;    /* the most buffers that were waiting at once */
+    size_t capacity_bytes; /* allocated slot payload space, including headroom, retained on stats reset */
 } feeder_stats_t;
 
 /* NULL if the thread could not be started */

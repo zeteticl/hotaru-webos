@@ -14,7 +14,7 @@ extern input_ctx_t g_in;
 
 /* keypad.c: remote + D-pad key queue -> LVGL keypad indev */
 void keypad_init(lv_group_t *group);
-void keypad_push(lv_key_t key);
+bool keypad_push(lv_key_t key);          /* true if queued */
 void keypad_push_text(const char *utf8); /* physical keyboard: a UTF-8 string -> keys */
 lv_key_t keypad_from_sdl(SDL_Keycode key);
 

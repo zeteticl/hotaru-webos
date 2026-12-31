@@ -89,6 +89,7 @@ bool feeder_push(feeder_t *f, int tag, const void *data, size_t len) {
         }
         free(s->data);
         s->data = p;
+        f->stats.capacity_bytes += cap - s->cap;
         s->cap = cap;
     }
     if (len) memcpy(s->data, data, len);
@@ -110,10 +111,7 @@ void feeder_stats(feeder_t *f, feeder_stats_t *out, bool reset) {
     }
     SDL_LockMutex(f->lock);
     *out = f->stats;
-    if (reset) {
-        memset(&f->stats, 0, sizeof(f->stats));
-        f->stats.depth_max = f->count;
-    }
+    if (reset) { f->stats = (feeder_stats_t){ .depth_max = f->count, .capacity_bytes = out->capacity_bytes }; }
     SDL_UnlockMutex(f->lock);
 }
 

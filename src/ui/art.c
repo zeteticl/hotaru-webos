@@ -284,7 +284,13 @@ static void av_load(av_t *a) {
     if (!png) return;
     unsigned char *rgba = NULL;
     unsigned w = 0, h = 0;
-    unsigned err = lodepng_decode32(&rgba, &w, &h, png, len);
+    /* The compressed file limit does not bound decoded memory. Check the IHDR
+     * on this same buffer before allowing the decoder to allocate pixels. */
+    LodePNGState state;
+    lodepng_state_init(&state);
+    unsigned err = lodepng_inspect(&w, &h, &state, png, len);
+    lodepng_state_cleanup(&state);
+    if (!err && w && h && w <= AVATAR_SIDE_MAX && h <= AVATAR_SIDE_MAX) err = lodepng_decode32(&rgba, &w, &h, png, len);
     free(png);
     if (err || !rgba || !w || !h || w > AVATAR_SIDE_MAX || h > AVATAR_SIDE_MAX) {
         if (err) log_msg("avatar: a kept picture was not decoded: %s", lodepng_error_text(err));

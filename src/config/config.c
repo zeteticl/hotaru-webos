@@ -47,7 +47,12 @@ static const stream_settings_t g_presets[PRESET_CUSTOM] = {
              .compact = true,                                                                                          \
              .transparent = true,                                                                                      \
              .ui_monitor = false,                                                                                      \
-             .ui_mode = UI_NORMAL }
+             .ui_mode = UI_NORMAL,                                                                                     \
+             .single_framebuffer = false,                                                                              \
+             .adaptive_menu = false,                                                                                   \
+             .idle_sleep = false,                                                                                      \
+             .improved_schedule = false,                                                                               \
+             .extended_stats = false }
 
 static const config_t g_defaults = { DEFAULT_CONFIG };
 static config_t g_config = { DEFAULT_CONFIG };
@@ -191,6 +196,11 @@ static void write_all(FILE *f, int omit_a, int omit_b) {
     put_int(f, "lab.transparent", c->lab.transparent);
     put_int(f, "lab.ui_monitor", c->lab.ui_monitor);
     put_int(f, "lab.ui_mode", c->lab.ui_mode);
+    put_int(f, "lab.single_framebuffer", c->lab.single_framebuffer);
+    put_int(f, "lab.adaptive_menu", c->lab.adaptive_menu);
+    put_int(f, "lab.idle_sleep", c->lab.idle_sleep);
+    put_int(f, "lab.improved_schedule", c->lab.improved_schedule);
+    put_int(f, "lab.extended_stats", c->lab.extended_stats);
     for (int i = 0; i < g_psn_count; i++) {
         const config_psn_t *p = &g_psn[i];
         char key[48];
@@ -428,6 +438,11 @@ static void apply(const char *k, const char *v, config_host_t *hosts, bool *seen
     else if (!strcmp(k, "lab.transparent")) get_bool(v, &g_config.lab.transparent);
     else if (!strcmp(k, "lab.ui_monitor")) get_bool(v, &g_config.lab.ui_monitor);
     else if (!strcmp(k, "lab.ui_mode")) get_int(v, UI_NORMAL, UI_MINIMAL, &g_config.lab.ui_mode);
+    else if (!strcmp(k, "lab.single_framebuffer")) get_bool(v, &g_config.lab.single_framebuffer);
+    else if (!strcmp(k, "lab.adaptive_menu")) get_bool(v, &g_config.lab.adaptive_menu);
+    else if (!strcmp(k, "lab.idle_sleep")) get_bool(v, &g_config.lab.idle_sleep);
+    else if (!strcmp(k, "lab.improved_schedule")) get_bool(v, &g_config.lab.improved_schedule);
+    else if (!strcmp(k, "lab.extended_stats")) get_bool(v, &g_config.lab.extended_stats);
     else if (!strncmp(k, "psn.", 4)) apply_psn(k + 4, v);
 }
 

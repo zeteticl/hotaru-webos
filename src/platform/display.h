@@ -13,7 +13,7 @@
 #include <lvgl.h>
 
 /* SDL video + fullscreen window + renderer + LVGL driver; call after lv_init() */
-bool display_init(void);
+bool display_init(bool single_buffer);
 void display_shutdown(void);
 lv_disp_t *display_get(void);
 
@@ -29,10 +29,9 @@ void display_set_video(bool on);
  * its graphics plane into the HDR output itself, so the app must not tone-map it. */
 void display_set_draw(bool draw);
 
-/* While streaming and drawing, repaint the whole surface every 30 ms: on for the overlay menu, which
- * the video moves under. Off, LVGL draws only what changed, so the pill costs one frame when it
- * appears and none while it stays. */
-void display_set_repaint(bool on);
+/* Periodic menu refresh keeps the NDL plane visible. A slower idle refresh
+ * still allows LVGL to draw control updates on the next normal frame. */
+void display_set_repaint(bool on, bool adaptive);
 
 /* frames presented and pixels redrawn since the last call (probe mode's frame line) */
 void display_take_stats(unsigned *frames, unsigned long *pixels);

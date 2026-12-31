@@ -14,6 +14,7 @@ static lv_disp_t *g_disp;
 static bool g_video;       /* streaming: clear the app surface transparent (NDL plane below) */
 static bool g_draw = true; /* draw the LVGL UI (false while streaming with nothing over the video) */
 static bool g_repaint;     /* streaming: repaint the whole surface every tick (the menu over the stream) */
+static lv_timer_t *g_video_timer;
 
 /* the NDL video plane is composited below the app surface: while the menu is open over the
  * stream, keep repainting it. Anything else over the stream (the low-battery pill) is drawn when
@@ -23,7 +24,21 @@ static void video_tick(lv_timer_t *t) {
     if (g_video && g_draw && g_repaint) lv_obj_invalidate(lv_scr_act());
 }
 
-void display_set_repaint(bool on) { g_repaint = on; }
+void display_set_repaint(bool on, bool adaptive) {
+    if (!on && !g_repaint) return;
+    if (g_video_timer) {
+        if (!on) lv_timer_pause(g_video_timer);
+        else {
+            uint32_t period = adaptive && g_repaint && lv_disp_get_inactive_time(g_disp) >= 500 ? 100 : 30;
+            if (g_video_timer->period != period) lv_timer_set_period(g_video_timer, period);
+            if (!g_repaint) {
+                lv_timer_resume(g_video_timer);
+                lv_timer_ready(g_video_timer);
+            }
+        }
+    }
+    g_repaint = on;
+}
 
 /* one empty frame: transparent over the video, black otherwise */
 static void present_empty(void) {
@@ -134,7 +149,7 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) 
     lv_disp_flush_ready(drv);
 }
 
-bool display_init(void) {
+bool display_init(bool single_buffer) {
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         log_msg("SDL_Init: %s", SDL_GetError());
         return false;
@@ -194,8 +209,9 @@ bool display_init(void) {
     }
 
     lv_color_t *buf1 = malloc((size_t)w * h * sizeof(lv_color_t));
-    lv_color_t *buf2 = malloc((size_t)w * h * sizeof(lv_color_t));
-    if (!buf1 || !buf2) {
+    /* flush_cb copies pixels synchronously into the SDL texture before flush_ready. */
+    lv_color_t *buf2 = single_buffer ? NULL : malloc((size_t)w * h * sizeof(lv_color_t));
+    if (!buf1 || (!single_buffer && !buf2)) {
         log_msg("no memory for %dx%d draw buffers", w, h);
         free(buf1);
         free(buf2);
@@ -211,8 +227,9 @@ bool display_init(void) {
     drv.hor_res = w;
     drv.ver_res = h;
     g_disp = lv_disp_drv_register(&drv);
-    lv_timer_create(video_tick, 30, NULL); /* keep the menu over the stream refreshed */
-    log_msg("display %dx%d ready", w, h);
+    g_video_timer = lv_timer_create(video_tick, 30, NULL);
+    if (g_video_timer) lv_timer_pause(g_video_timer);
+    log_msg("display %dx%d ready buffers=%d", w, h, single_buffer ? 1 : 2);
     return true;
 }
 

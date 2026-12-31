@@ -1565,6 +1565,11 @@ static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
     row->sample_ms += w->ms;
     row->gaps += w->gaps;
     row->rejects += w->rejects;
+    row->audio_attempts += w->audio_attempts;
+    row->audio_rejects += w->audio_rejects;
+    row->audio_drops += w->audio_drops;
+    if (!w->audio_attempts) row->audio_missing = true;
+    if (bench_audio_excess(w->audio_attempts, w->audio_rejects)) row->audio_over_limit = true;
     row->skips += w->skips;
     row->restarts += w->restarts;
     if (w->max_gap_ms > row->max_gap_ms) row->max_gap_ms = w->max_gap_ms;
@@ -1630,7 +1635,7 @@ static void bench_tick(void) {
     }
     bench_accumulate(row, &w);
     if ((uint64_t)w.accepted * 1000 < (uint64_t)w.ms * 50 || (uint64_t)w.rejects * 99 > w.accepted) {
-        bench_finish(BENCH_FAILED, "Under 50 fps or over 1% rejected.", BENCH_CONTINUE);
+        bench_finish(BENCH_FAILED, "Video under 50 fps or over 1% rejected.", BENCH_CONTINUE);
         return;
     }
     if (row->windows == BENCH_WINDOWS) {

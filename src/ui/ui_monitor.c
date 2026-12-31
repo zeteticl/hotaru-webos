@@ -164,7 +164,7 @@ static void refresh(uint32_t elapsed) {
     metric(1, 0, "UI avg", n ? w.ui / n : -1, 1, " ms");
     metric(1, 1, "UI p95", p95, 1, " ms");
     metric(1, 2, "Slow >33 ms", n ? (double)w.slow : -1, 0, "");
-    metric(1, 3, "SDL input to draw", w.inputs ? w.input / w.inputs : -1, 1, " ms");
+    metric(1, 3, "SDL to next draw", w.inputs ? w.input / w.inputs : -1, 1, " ms");
     metric(2, 0, "LVGL incl. present", n ? w.lvgl / n : -1, 1, " ms");
     metric(2, 1, "SDL present", n ? w.present / n : -1, 1, " ms");
     metric(2, 2, "App tick", n ? w.app / n : -1, 1, " ms");
@@ -176,12 +176,16 @@ static void refresh(uint32_t elapsed) {
     g_monitor.window = (window_t){ 0 };
 }
 
-static bool allowed(void) {
-    return config_get()->lab.ui_monitor && app_conn_state() == CONN_IDLE && home_root() &&
-           !lv_obj_has_flag(home_root(), LV_OBJ_FLAG_HIDDEN) && !splash_active() && !ui_overlay_open() &&
-           !ui_register_active() && !ui_dialog_active() && !ui_bench_visible() && !app_bench_running() &&
-           !home_connecting() && !home_menu_open() && !home_settings_menu_open() && !home_notice_text()[0];
+static bool uncovered(void) {
+    return app_conn_state() == CONN_IDLE && home_root() && !lv_obj_has_flag(home_root(), LV_OBJ_FLAG_HIDDEN) &&
+           !splash_active() && !ui_overlay_open() && !ui_register_active() && !ui_dialog_active() &&
+           !ui_bench_visible() && !app_bench_running() && !home_connecting() && !home_menu_open() &&
+           !home_settings_menu_open() && !home_notice_text()[0];
 }
+
+static bool allowed(void) { return config_get()->lab.ui_monitor && uncovered(); }
+
+bool ui_monitor_idle_home(void) { return uncovered() && home_section() == HOME_CONSOLES; }
 
 bool ui_monitor_tick(void) {
     if (!allowed()) {
@@ -211,9 +215,8 @@ lv_obj_t *ui_monitor_panel(void) { return g_monitor.visible ? g_monitor.panel : 
 
 /* First observed input in a batch to the next completed UI redraw. This cannot
  * measure physical controller, display or panel latency. Ignore stale events. */
-void ui_monitor_input(void) {
-    if (!g_monitor.visible) return;
-    uint64_t now = SDL_GetPerformanceCounter();
+void ui_monitor_input(uint64_t now) {
+    if (!now || !g_monitor.visible) return;
     if (!g_monitor.input_at || (now - g_monitor.input_at) * 1000.0 > INPUT_MAX_MS * SDL_GetPerformanceFrequency())
         g_monitor.input_at = now;
 }

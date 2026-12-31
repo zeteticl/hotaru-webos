@@ -22,7 +22,7 @@
 #include "../input/input.h"
 
 void home_create(lv_obj_t *parent);
-void home_tap(lv_coord_t x, lv_coord_t y); /* a completed tap in LVGL screen coordinates */
+bool home_tap(lv_coord_t x, lv_coord_t y); /* true if a control handled the tap in LVGL screen coordinates */
 /* Start with *steps = 0 per contact. A drag owns the whole contact, including its release. */
 void home_drag(lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish, bool cancel);
 void home_key(uint32_t key);     /* LV_KEY_UP/DOWN/LEFT/RIGHT/ENTER from the key sink */

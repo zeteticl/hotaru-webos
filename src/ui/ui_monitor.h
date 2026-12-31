@@ -14,8 +14,10 @@
 bool ui_monitor_tick(void);
 lv_obj_t *ui_monitor_panel(void); /* visible panel or NULL */
 
-/* Record only the time of an observed SDL key press or tap release. */
-void ui_monitor_input(void);
+/* No menu, splash, notice, Settings screen or active session covering Home. */
+bool ui_monitor_idle_home(void);
+/* Time of a filtered SDL key press or completed gesture, in SDL counter ticks. */
+void ui_monitor_input(uint64_t now);
 
 /* One main-loop pass which actually redrew Home. Total excludes the loop
  * sleep. Present is a subset of LVGL. presented_at is the SDL counter value

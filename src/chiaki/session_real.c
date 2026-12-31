@@ -286,11 +286,14 @@ static struct {
     bool window_started;
     unsigned frames, frames_lost, recovered, fec_failures, idr_requests;
     uint64_t bytes;
-    uint32_t last_frame_ms;    /* arrival of the previous frame */
-    unsigned gap_max_ms;       /* the longest wait between two frames arriving */
-    unsigned push_max_ms;      /* the longest NDL_DirectVideoPlay call */
-    int vbuf_max, abuf_max_ms; /* NDL's render queue (frames) and unplayed audio, -1 unknown */
+    uint32_t last_frame_ms;                          /* arrival of the previous frame */
+    unsigned gap_max_ms;                             /* the longest wait between two frames arriving */
+    unsigned push_max_ms;                            /* the longest NDL_DirectVideoPlay call */
+    unsigned video_query_max_ms, audio_query_max_ms; /* longest individual NDL queue status calls */
+    unsigned video_wait_max_ms;                      /* time in the feeder before this frame's own pacing wait */
+    int vbuf_max, abuf_max_ms;                       /* NDL's render queue (frames) and unplayed audio, -1 unknown */
     unsigned video_accepted, video_rejects, audio_rejects; /* NDL calls, not hardware decode completion */
+    unsigned audio_attempts, audio_drops;                  /* PCM submissions and refused Opus packets, respectively */
     bool have_accepted;
     uint32_t last_accepted_ms; /* retained across report windows, reset by media_begin */
     int accepted_submit_gap_max;
@@ -323,13 +326,14 @@ static uint32_t g_audio_channels = 2;
 static pacer_t g_vpace; /* video feeder thread only */
 static double g_frame_ms = 1000.0 / 60;
 static SDL_atomic_t g_av_delay_ms; /* the video delay the pacer adds right now, for the audio side */
-/* Pass all three knobs to both feeder threads as one atomic snapshot. */
-enum { PACE_LIMIT = 511, PACE_AUTO = 512, PACE_IMPROVED = 1024 };
+/* Only the main thread reads the live settings. Both feeders see an atomic snapshot. */
+enum { PACE_LIMIT = 511, PACE_AUTO = 512, PACE_IMPROVED = 1024, PACE_SCHEDULE = 2048, PACE_STATS = 4096 };
 static SDL_atomic_t g_pace;
 static void sync_playback(void) {
     const lab_settings_t *lab = active_lab();
-    int bits =
-        (active_smooth_ms() & PACE_LIMIT) | (lab->adaptive ? PACE_AUTO : 0) | (lab->improved ? PACE_IMPROVED : 0);
+    int bits = (active_smooth_ms() & PACE_LIMIT) | (lab->adaptive ? PACE_AUTO : 0) |
+               (lab->improved ? PACE_IMPROVED : 0) | (lab->improved_schedule ? PACE_SCHEDULE : 0) |
+               (lab->logging && lab->extended_stats ? PACE_STATS : 0);
     if (SDL_AtomicGet(&g_pace) != bits) SDL_AtomicSet(&g_pace, bits);
 }
 static bool g_audio_refill = true; /* audio feeder thread: build the queue up before playing */
@@ -362,9 +366,10 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
     (void)tag;
     (void)user;
     int mode = SDL_AtomicGet(&g_pace);
+    unsigned queue_wait = mode & PACE_STATS ? SDL_GetTicks() - pushed_ms : 0;
     if (mode & (PACE_AUTO | PACE_LIMIT)) {
-        double due = pacer_schedule_x2(&g_vpace, pushed_ms, g_frame_ms, mode & PACE_LIMIT, (mode & PACE_IMPROVED) != 0,
-                                       (mode & PACE_AUTO) != 0);
+        double due = pacer_schedule_ex(&g_vpace, pushed_ms, g_frame_ms, mode & PACE_LIMIT, (mode & PACE_IMPROVED) != 0,
+                                       (mode & PACE_AUTO) != 0, (mode & PACE_SCHEDULE) != 0);
         SDL_AtomicSet(&g_av_delay_ms, (int)g_vpace.delay_ms);
         int32_t wait = (int32_t)(due - (double)SDL_GetTicks());
         if (wait > 0) SDL_Delay((Uint32)wait);
@@ -376,14 +381,32 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
     bool accepted = ndl_push_video(data, len, 0);
     uint32_t submitted = SDL_GetTicks();
     unsigned took = submitted - t0;
-    int queued = ndl_video_buffered();
-    lab_video(accepted, queued, submitted);
+    /* Publish the submission before the status query can block across a window boundary. */
     if (g_lock) SDL_LockMutex(g_lock);
     video_submission_locked(accepted, submitted);
     if (took > g_stats.push_max_ms) g_stats.push_max_ms = took;
-    if (queued > g_stats.vbuf_max) g_stats.vbuf_max = queued;
+    if (queue_wait > g_stats.video_wait_max_ms) g_stats.video_wait_max_ms = queue_wait;
     g_stats.pace_restarts = g_vpace.restarts;
     if (g_lock) SDL_UnlockMutex(g_lock);
+    uint32_t query_start = mode & PACE_STATS ? SDL_GetTicks() : 0;
+    int queued = ndl_video_buffered();
+    unsigned query_ms = mode & PACE_STATS ? SDL_GetTicks() - query_start : 0;
+    lab_video(accepted, queued, submitted);
+    if (g_lock) SDL_LockMutex(g_lock);
+    if (queued > g_stats.vbuf_max) g_stats.vbuf_max = queued;
+    if (query_ms > g_stats.video_query_max_ms) g_stats.video_query_max_ms = query_ms;
+    if (g_lock) SDL_UnlockMutex(g_lock);
+}
+
+/* Time the same queries used for pacing and queue depth. Never query NDL just for diagnostics. */
+static int audio_buffered_ms(int mode, unsigned *peak_ms) {
+    uint32_t start = mode & PACE_STATS ? SDL_GetTicks() : 0;
+    int ms = ndl_audio_buffered_ms();
+    if (mode & PACE_STATS) {
+        unsigned elapsed = SDL_GetTicks() - start;
+        if (elapsed > *peak_ms) *peak_ms = elapsed;
+    }
+    return ms;
 }
 
 /* audio feeder thread, smoothing on: keep the packets the video delay asks for queued (NDL
@@ -393,14 +416,14 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
 #define NDL_AUDIO_HELD_MS   80
 #define AUDIO_PACKET_MS     10
 #define AUDIO_REFILL_MAX_MS 400
-static bool audio_pace(void) {
+static bool audio_pace(int mode, unsigned *peak_ms) {
     int delay = SDL_AtomicGet(&g_av_delay_ms) - NDL_AUDIO_HELD_MS;
     unsigned want = delay > 0 ? (unsigned)(delay / AUDIO_PACKET_MS) : 0;
-    if (!(SDL_AtomicGet(&g_pace) & (PACE_AUTO | PACE_LIMIT)) || !want) {
+    if (!(mode & (PACE_AUTO | PACE_LIMIT)) || !want) {
         g_audio_refill = true;
         return true;
     }
-    int held = ndl_audio_buffered_ms();
+    int held = audio_buffered_ms(mode, peak_ms);
     if (held >= 0 && held < AUDIO_PACKET_MS) g_audio_refill = true; /* NDL ran dry: a stall emptied the queue */
     if (g_audio_refill) {
         for (int waited = 0; feeder_depth(g_audio_feed) < want && waited < AUDIO_REFILL_MAX_MS; waited += 2)
@@ -420,17 +443,18 @@ static void audio_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
         memcpy(&h, data, sizeof(h));
         g_opus_sink.header_cb(&h, g_opus_sink.user);
     } else if (tag == AUDIO_FRAME) {
-        if (!audio_pace()) {
-            /* This packet reached the feeder but was deliberately skipped to catch up. */
-            if (g_lock) SDL_LockMutex(g_lock);
-            ++g_stats.audio_skips;
-            if (g_lock) SDL_UnlockMutex(g_lock);
-            return;
+        int mode = SDL_AtomicGet(&g_pace);
+        unsigned peak_ms = 0;
+        bool play = audio_pace(mode, &peak_ms);
+        int ms = -1;
+        if (play) {
+            g_opus_sink.frame_cb(data, len, g_opus_sink.user);
+            ms = audio_buffered_ms(mode, &peak_ms);
         }
-        g_opus_sink.frame_cb(data, len, g_opus_sink.user);
-        int ms = ndl_audio_buffered_ms();
         if (g_lock) SDL_LockMutex(g_lock);
+        if (!play) ++g_stats.audio_skips; /* deliberately skipped to catch up */
         if (ms > g_stats.abuf_max_ms) g_stats.abuf_max_ms = ms;
+        if (peak_ms > g_stats.audio_query_max_ms) g_stats.audio_query_max_ms = peak_ms;
         if (g_lock) SDL_UnlockMutex(g_lock);
     }
 }
@@ -443,11 +467,11 @@ static void opus_settings_cb(uint32_t channels, uint32_t rate, void *user) {
 
 static void opus_frame_cb(int16_t *buf, size_t samples_count, void *user) {
     (void)user;
-    if (!ndl_push_audio((const uint8_t *)buf, samples_count * g_audio_channels * sizeof(int16_t), 0)) {
-        if (g_lock) SDL_LockMutex(g_lock);
-        g_stats.audio_rejects++;
-        if (g_lock) SDL_UnlockMutex(g_lock);
-    }
+    bool accepted = ndl_push_audio((const uint8_t *)buf, samples_count * g_audio_channels * sizeof(int16_t), 0);
+    if (g_lock) SDL_LockMutex(g_lock);
+    ++g_stats.audio_attempts;
+    if (!accepted) ++g_stats.audio_rejects;
+    if (g_lock) SDL_UnlockMutex(g_lock);
 }
 
 /* the feeders, the decoder and NDL for one session; the libchiaki callbacks below fall back to
@@ -543,9 +567,18 @@ static void audio_header_cb(ChiakiAudioHeader *header, void *user) {
     else g_opus_sink.header_cb(header, g_opus_sink.user);
 }
 
+/* Both engines count only refused audio packets here. Headers carry no playout time. */
+static bool enqueue_audio_frame(const uint8_t *data, size_t size) {
+    if (feeder_push(g_audio_feed, AUDIO_FRAME, data, size)) return true;
+    if (g_lock) SDL_LockMutex(g_lock);
+    ++g_stats.audio_drops;
+    if (g_lock) SDL_UnlockMutex(g_lock);
+    return false;
+}
+
 static void audio_frame_cb(uint8_t *buf, size_t buf_size, void *user) {
     (void)user;
-    if (g_audio_feed) feeder_push(g_audio_feed, AUDIO_FRAME, buf, buf_size); /* full: a 10 ms gap */
+    if (g_audio_feed) enqueue_audio_frame(buf, buf_size);
     else g_opus_sink.frame_cb(buf, buf_size, g_opus_sink.user);
 }
 
@@ -1041,7 +1074,7 @@ static void stream_format(CoreAudioFormat format, void *token) {
 
 static bool stream_audio(const uint8_t *data, size_t size, void *token) {
     (void)token;
-    return audio_ready && feeder_push(g_audio_feed, AUDIO_FRAME, data, size);
+    return audio_ready && enqueue_audio_frame(data, size);
 }
 
 static void stream_haptics(const uint8_t *data, size_t size, void *token) {
@@ -1193,8 +1226,9 @@ static bool start_profile(const config_host_t *host, const stream_settings_t *st
     g_using_core = false;
     lab_reset(!lab->core && lab->recovery);
     lab_playback(lab->core, 0, 0);
-    log_msg("HL session core=%d improved=%d adaptive=%d udp_exact=%d smooth=%d", lab->core, lab->improved,
-            lab->adaptive, lab->udp_exact, stream->smooth_ms);
+    log_msg("HL session core=%d improved=%d adaptive=%d udp_exact=%d smooth=%d improved_schedule=%d extended_stats=%d",
+            lab->core, lab->improved, lab->adaptive, lab->udp_exact, stream->smooth_ms, lab->improved_schedule,
+            lab->extended_stats);
     if (lab->core) {
 #ifdef HOTARU_HAVE_CORE
         log_msg("HL route psn=0 policy=%d core=1", LAB_LAN_ONLY);
@@ -1414,6 +1448,9 @@ static void stats_tick(void) {
     int vbuf = g_stats.vbuf_max, abuf = g_stats.abuf_max_ms;
     unsigned restarts = g_stats.pace_restarts;
     unsigned vrej = g_stats.video_rejects, arej = g_stats.audio_rejects;
+    unsigned audio_attempts = g_stats.audio_attempts, audio_drops = g_stats.audio_drops;
+    unsigned video_query = g_stats.video_query_max_ms, audio_query = g_stats.audio_query_max_ms;
+    unsigned video_wait = g_stats.video_wait_max_ms;
     int submit_gap = g_stats.accepted_submit_gap_max;
     unsigned long_gaps = g_stats.accepted_submit_gap_ge50, audio_skips = g_stats.audio_skips;
     uint32_t last = g_stats.last_frame_ms;
@@ -1429,6 +1466,9 @@ static void stats_tick(void) {
                                            .gaps = long_gaps,
                                            .rejects = vrej,
                                            .skips = audio_skips,
+                                           .audio_attempts = audio_attempts,
+                                           .audio_rejects = arej,
+                                           .audio_drops = audio_drops,
                                            .restarts = restarts - g_bench.previous_restarts,
                                            .bytes = bytes,
                                            .first_bytes = g_stats.first_bytes,
@@ -1446,6 +1486,8 @@ static void stats_tick(void) {
     }
     g_stats.video_accepted = 0;
     g_stats.video_rejects = g_stats.audio_rejects = 0;
+    g_stats.audio_attempts = g_stats.audio_drops = 0;
+    g_stats.video_query_max_ms = g_stats.audio_query_max_ms = g_stats.video_wait_max_ms = 0;
     g_stats.accepted_submit_gap_max = -1;
     g_stats.accepted_submit_gap_ge50 = g_stats.audio_skips = 0;
     g_stats.frames = g_stats.frames_lost = g_stats.recovered = g_stats.fec_failures = g_stats.idr_requests = 0;
@@ -1459,8 +1501,20 @@ static void stats_tick(void) {
     lab_submit_window(submit_gap, long_gaps, audio_skips, SDL_GetTicks());
     log_msg("HL decoder accepted_submit_gap_max=%d accepted_submit_gap_ge50=%u audio_skips=%u window_ms=%u id=%u",
             submit_gap, long_gaps, audio_skips, (unsigned)dt, report_id);
-    log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u", (int)seen_video,
-            seen_video ? (unsigned)(SDL_GetTicks() - last) : 0U, vrej, arej, report_id);
+    feeder_stats_t vs, as;
+    feeder_stats(g_video_feed, &vs, true);
+    feeder_stats(g_audio_feed, &as, true);
+    unsigned age = seen_video ? (unsigned)(SDL_GetTicks() - last) : 0U;
+    if (SDL_AtomicGet(&g_pace) & PACE_STATS) {
+        log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u audio_attempts=%u "
+                "audio_drops=%u video_query_max_ms=%u audio_query_max_ms=%u video_wait_max_ms=%u "
+                "video_capacity_bytes=%zu audio_capacity_bytes=%zu",
+                (int)seen_video, age, vrej, arej, report_id, audio_attempts, audio_drops, video_query, audio_query,
+                video_wait, vs.capacity_bytes, as.capacity_bytes);
+    } else {
+        log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u", (int)seen_video, age, vrej,
+                arej, report_id);
+    }
     int64_t drops = stream_socket_drops(stream);
     int64_t delta = session_socket_drop_delta(sock_drops_prev, drops);
     char sock[80] = "socket drops n/a";
@@ -1475,9 +1529,6 @@ static void stats_tick(void) {
         lab_record(line, now);
         log_msg("HL frames missing=%u recovered=%u core=1", lost, rec);
     }
-    feeder_stats_t vs, as;
-    feeder_stats(g_video_feed, &vs, true);
-    feeder_stats(g_audio_feed, &as, true);
     double secs = dt / 1000.0;
     if (g_using_core)
         log_msg("stats: %.1f s, %.1f fps, %.1f Mbps, %u frame(s) lost, FEC failures n/a, IDR requests n/a, "
@@ -2116,7 +2167,9 @@ bool session_psn_fetch_devices(const uint8_t account_id[8]) {
     psn_ensure_token(ai); /* refresh an expired access token before listing */
     psn_dev_job *job = malloc(sizeof(*job));
     if (!job) return false;
-    job->op = ++g_reg_gen;
+    /* On success the worker owns job and may free it before SDL_CreateThread returns. */
+    unsigned op = ++g_reg_gen;
+    job->op = op;
     memcpy(job->account_id, config_psn_at(ai)->account_id, sizeof(job->account_id));
     snprintf(job->token, sizeof(job->token), "%s", config_psn_at(ai)->access_token);
     SDL_Thread *t = SDL_CreateThread(psn_devices_thread, "psn-devices", job);
@@ -2125,7 +2178,7 @@ bool session_psn_fetch_devices(const uint8_t account_id[8]) {
         return false;
     }
     g_psn_fetching = true;
-    g_fetch_gen = job->op;
+    g_fetch_gen = op;
     SDL_DetachThread(t);
     return true;
 }

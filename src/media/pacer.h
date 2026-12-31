@@ -33,6 +33,10 @@ typedef struct {
     double target_ms; /* zero in manual mode */
     double source_ms, low_ms, high_ms;
     double last_ms, batch_ms;
+
+    /* Optional cadence tracking is independent of Auto's source clock. */
+    double cadence_arrival_ms, slow_ms;
+    unsigned slow_gaps;
 } pacer_t;
 
 void pacer_reset(pacer_t *p);
@@ -44,5 +48,10 @@ double pacer_schedule(pacer_t *p, double arrival_ms, double interval_ms, double 
  * and ignores max_ms (including zero). The switches can change on any frame. */
 double pacer_schedule_x2(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved,
                          bool adaptive);
+
+/* When improved_schedule is on, follow a sustained slower input cadence. A return
+ * to nominal speed, a burst or a long pause immediately restores interval_ms. */
+double pacer_schedule_ex(pacer_t *p, double arrival_ms, double interval_ms, double max_ms, bool improved, bool adaptive,
+                         bool improved_schedule);
 
 #endif
