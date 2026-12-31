@@ -28,6 +28,10 @@
 
 typedef enum { PAD_NONE, PAD_ONLINE, PAD_OFFLINE } pad_state_t;
 
+/* Capture of the preferred controller. During a handover the previous controller
+ * can remain PAD_ONLINE while its replacement waits for a safe, exclusive grab. */
+typedef enum { CAPTURE_NONE, CAPTURE_WAIT_KEYS, CAPTURE_WAIT_AXES, CAPTURE_READY, CAPTURE_FAILED } pad_capture_t;
+
 /* the controllers the map knows; the UI names the pad and its menu chord from it */
 typedef enum { PAD_KIND_DS4, PAD_KIND_DS3, PAD_KIND_DUALSENSE, PAD_KIND_SWITCH_PRO } pad_kind_t;
 
@@ -93,8 +97,9 @@ void input_tick(void); /* every main-loop iteration: pad, hotplug, repeat, scrol
 void input_remote_key(SDL_Keycode key, Uint16 mod);
 void input_remote_text(const char *utf8); /* SDL_TEXTINPUT: USB/desktop keyboard typing */
 pad_state_t input_pad_state(void);
-const char *input_pad_name(void); /* the attached controller's name, "" if none */
-pad_kind_t input_pad_kind(void);  /* which controller it is; a DualShock 4 when none is attached */
+pad_capture_t input_pad_capture(void); /* keys includes the D-pad, axes includes sticks awaiting their first report */
+const char *input_pad_name(void);      /* the attached controller's name, "" if none */
+pad_kind_t input_pad_kind(void);       /* which controller it is; a DualShock 4 when none is attached */
 /* "DualShock 4", "DualShock 3", "DualSense" or "Switch Pro Controller", for the UI and the log */
 const char *input_pad_title(void);
 /* its battery, 0..100; false when the controller reports none. On webOS 6 only the DualShock 4

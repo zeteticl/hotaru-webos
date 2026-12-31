@@ -64,15 +64,15 @@ static const struct {
                                               "Stream or turn on Adaptive smoothing here." },
     [ADAPTIVE] = { "Adaptive smoothing #52", "Auto adjusts buffering up to 200 ms to smooth out stalls. This can delay "
                                              "controls. Turn it off to restore your manual delay." },
-    [HEALTH] = { "Stream Health", "Show video rate, console target and fps. Drag the panel to move it until you quit. "
+    [HEALTH] = { "Stream Health", "Check the controller, video rate and fps. Drag the panel to move it until you quit. "
                                   "On Resume use L1 or R1, or Up or Down on the remote." },
     [COMPACT] = { "Compact view", "Use a small Stream Health panel. Turn this off to see 60-second trends and detailed "
                                   "readings. Enable Stream Health to see the panel." },
     [TRANSPARENT] = { "Transparent background", "See the game through Stream Health. Turn this off for a solid "
                                                 "background if the numbers are hard to read." },
     [LOGGING] = { "Log stream metrics",
-                  "Save readings on this TV in " LOG_PATH
-                  ". Turning this off keeps version, route and error entries and pauses extra diagnostics." },
+                  "Save metrics on this TV in " LOG_PATH ". The first 60 s include pad status every second. "
+                  "Off pauses diagnostics and keeps basic connection logs." },
     [ROUTE] = { "Connection", "Auto can try PSN if LAN fails. Prefer LAN retries, then asks before using PSN. LAN only "
                               "and PSN only keep to one route." },
     [REORDER] = { "Packet reordering", "Auto adapts to late packets. A longer wait gives packets more time to arrive, "

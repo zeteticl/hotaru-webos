@@ -50,10 +50,10 @@ static bool starts(const char *s, const char *prefix) { return !strncmp(s, prefi
 
 /* Reject malformed, truncated or multiline messages rather than passing private text to the file. */
 static bool numeric(const char *s) {
-    static const char *groups[] = { "build ",      "cc ",      "sources ", "audio ",   "quality ",
-                                    "reorder ",    "output ",  "profile ", "frames ",  "recovery ",
-                                    "route ",      "decoder ", "logger ",  "display ", "session ",
-                                    "connection ", "touch ",   "evdev ",   NULL };
+    static const char *groups[] = { "build ",  "cc ",      "sources ", "audio ",      "quality ", "reorder ",
+                                    "output ", "profile ", "frames ",  "recovery ",   "route ",   "decoder ",
+                                    "logger ", "display ", "session ", "connection ", "touch ",   "evdev ",
+                                    "pad ",    "startup ", NULL };
     unsigned i = 0;
     while (groups[i] && !starts(s, groups[i])) i++;
     if (!groups[i]) return false;
@@ -273,13 +273,10 @@ void log_msg(const char *fmt, ...) {
             enqueue("backend: SDL", false);
             return;
         }
-        if (starts(fmt, "gamepad ") && strstr(fmt, "grabbed")) {
-            enqueue("gamepad grabbed", false);
-            return;
-        }
         if (!(starts(fmt, "stats: ") || starts(fmt, "UI created (") || starts(fmt, "Hotaru Lab X2 ") ||
-              starts(fmt, "indev ready") || starts(fmt, "stream: socket receive buffer ") ||
-              starts(fmt, "media: feeder thread failed") || !strcmp(fmt, "exiting")))
+              starts(fmt, "indev ready") || !strcmp(fmt, "gamepad grabbed") ||
+              starts(fmt, "stream: socket receive buffer ") || starts(fmt, "media: feeder thread failed") ||
+              !strcmp(fmt, "exiting")))
             return;
     }
     va_list ap;

@@ -57,6 +57,7 @@
 #include "../input/haptic.h"
 #include "../input/input.h"
 #include "bench_session.h"
+#include "startup.h"
 #include "lab_metrics.h"
 #include "socket_drops.h"
 #ifdef HOTARU_HAVE_CORE
@@ -294,6 +295,7 @@ static void reg_push(const session_reg_event_t *ev) {
 /* ---------- stream stats (counted on libchiaki's threads, logged by session_poll) ---------- */
 
 static struct {
+    startup_trace_t startup;
     bool connected; /* counting starts at the active engine's connected event */
     session_socket_t socket_id;
     unsigned report_id;
@@ -348,6 +350,7 @@ static bool g_audio_refill = true; /* audio feeder thread: build the queue up be
 /* g_lock held. Measure successful NDL call completions, not presentation.
  * A gap belongs to the window where its second submission succeeded. */
 static void video_submission_locked(bool accepted, uint32_t now) {
+    startup_submit(&g_stats.startup, now, accepted);
     if (!accepted) {
         ++g_stats.video_rejects;
         return;
@@ -517,6 +520,7 @@ static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
     if (g_stats.last_frame_ms && now - g_stats.last_frame_ms > g_stats.gap_max_ms)
         g_stats.gap_max_ms = now - g_stats.last_frame_ms;
     g_stats.last_frame_ms = now;
+    startup_receive(&g_stats.startup, now, buf_size);
     g_stats.frames++;
     g_stats.bytes += buf_size;
     g_stats.total_frames++;
@@ -559,6 +563,7 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
             session_socket_t id = session_socket_id(g_session.stream_connection.takion.sock);
             if (g_lock) SDL_LockMutex(g_lock);
             g_stats.socket_id = id;
+            startup_begin(&g_stats.startup, SDL_GetTicks());
             g_stats.connected = true;
             if (g_lock) SDL_UnlockMutex(g_lock);
             ev.type = SESSION_EV_CONNECTED;
@@ -610,6 +615,7 @@ static void session_event_cb(ChiakiEvent *event, void *user) {
             if (g_lock) SDL_UnlockMutex(g_lock);
             log_msg("HL connection connected=0 reason=%d", (int)event->quit.reason);
             ev.type = SESSION_EV_QUIT;
+            ev.busy = event->quit.reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE;
             const char *reason =
                 event->quit.reason_str ? event->quit.reason_str : chiaki_quit_reason_string(event->quit.reason);
             /* A refused local session falls in the same reason as a console that never answered: an
@@ -977,6 +983,7 @@ static void core_event(const session_event_t *event) {
             SDL_UnlockMutex(g_lock);
             return;
         }
+        startup_begin(&g_stats.startup, SDL_GetTicks());
         g_stats.connected = true;
     }
     if (event->type == SESSION_EV_QUIT) g_stats.connected = false;
@@ -1002,6 +1009,7 @@ static void stream_event(Result result, int detail, void *token) {
         ev.type = SESSION_EV_LOGIN_PIN;
     } else {
         ev.type = SESSION_EV_QUIT;
+        ev.busy = result == RP_IN_USE;
         ev.unreachable = result == RP_TIMEOUT || result == RP_REFUSED;
         const char *why = "The session ended";
         switch (result) {
@@ -1336,6 +1344,19 @@ static void stats_tick(void) {
     }
 #endif
     SDL_LockMutex(g_lock);
+    startup_second_t sample;
+    if (g_stats.connected && g_stats.startup.next < STARTUP_SECONDS) {
+        /* Read the clock while holding the same lock as the connected event. */
+        unsigned sec = startup_take(&g_stats.startup, SDL_GetTicks(), input_pad_capture(), &sample);
+        if (sec) {
+            SDL_UnlockMutex(g_lock);
+            log_msg("HL startup sec=%u rx_mbps=%.4f rx_fps=%u accepted=%u rejects=%u gap_ms=%d pad=%d", sec,
+                    (double)sample.bytes * 8.0 / 1e6, sample.frames, sample.accepted, sample.rejects, sample.gap_ms,
+                    sample.capture);
+            SDL_LockMutex(g_lock);
+            now = SDL_GetTicks();
+        }
+    }
     session_socket_t stream = g_stats.socket_id;
     if (!g_stats.connected || !g_stats.window_started) {
         bool start = g_stats.connected;

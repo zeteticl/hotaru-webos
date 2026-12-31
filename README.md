@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 0.5.5
+# Hotaru Lab X2 · 0.5.6
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -24,8 +24,13 @@ TV remote or the controller.
 Open **Settings > Lab > Stream benchmark** to compare 8 playback modes or 64 video and
 playback combinations. Each trial reconnects to the same PIN-paired PS5. Both movement
 switches start off. Select a safe single-player scene before enabling either stick.
-See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark-in-055).
-Results suggest settings without applying them. The preview uses simulated data.
+See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark-in-056).
+Hotaru retries the same profile if the PS5 is busy. A complete comparison suggests
+settings without applying them. Partial results stay in test order. The preview uses simulated data.
+
+Both Stream Health layouts show whether Hotaru has captured the controller.
+[Startup diagnostics](docs/lab-x2.md#controller-and-startup-diagnostics) can help separate
+a slow handover from a gap in video delivery.
 
 ![Benchmark setup with independent stick controls](screenshots/benchmark-x2.png)
 

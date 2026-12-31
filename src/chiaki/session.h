@@ -66,6 +66,7 @@ typedef struct {
     uint8_t trigger_left[11], trigger_right[11]; /* SESSION_EV_TRIGGERS: [0] the mode, [1..10] its params */
     int trigger_power;                           /* SESSION_EV_TRIGGER_POWER: a trig_power_t (input.h) */
     char reason[128];
+    bool busy;          /* QUIT: the console explicitly reported Remote Play in use. */
     bool media_refused; /* QUIT: local playback failed. Do not retry, switch routes or start a session. */
     bool unreachable;   /* QUIT of a local-network session that did not start a session on this network
                          * (no answer, or the console answered and refused): it may be elsewhere, so

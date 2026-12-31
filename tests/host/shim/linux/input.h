@@ -219,7 +219,9 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
     bool dualsense = strstr(name, "DualSense") != NULL, ds3 = layout && !strcmp(layout, "ds3");
     if (req == 0x1000 + EV_ABS) {
         memset(arg, 0, (ABS_CNT + 7) / 8);
-        ((unsigned char *)arg)[0] |= 3;
+        /* Report the same stick and trigger capabilities as EVIOCGABS. */
+        ((unsigned char *)arg)[0] |= ds3 ? 0x27 : nintendo ? 0x1b : 0x3f;
+        if (!ds3) ((unsigned char *)arg)[ABS_HAT0X / 8] |= 3;
         if (ds3) /* the sticks, then 19 button pressures from 0x28 and the motion axes from 0x3b */
             for (int k = 0x28; k <= 0x3e; k++) ((unsigned char *)arg)[k / 8] |= 1 << (k % 8);
         else if (!dualsense && !nintendo) ((unsigned char *)arg)[ABS_MT_POSITION_X / 8] |= 1 << (ABS_MT_POSITION_X % 8);

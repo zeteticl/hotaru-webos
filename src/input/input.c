@@ -12,6 +12,12 @@ void input_init(lv_group_t *group, const input_hooks_t *hooks) {
     keypad_init(group);
     if (gamepad_try_acquire()) {
         log_event(LOG_OK, "INPUT", "%s ready: D-pad or left stick to move, Cross to select", input_pad_title());
+    } else if (input_pad_capture() == CAPTURE_WAIT_KEYS) {
+        log_event(LOG_WARN, "INPUT", "Release the buttons and D-pad to use the controller.");
+    } else if (input_pad_capture() == CAPTURE_WAIT_AXES) {
+        log_event(LOG_WARN, "INPUT", "Move both sticks once, then let them centre to use the controller.");
+    } else if (input_pad_capture() == CAPTURE_FAILED) {
+        log_event(LOG_WARN, "INPUT", "Controller unavailable. Use the TV remote while Hotaru retries.");
     } else {
         log_msg("no gamepad found");
         log_event(LOG_WARN, "INPUT", "no gamepad found, use the TV remote (still looking)");

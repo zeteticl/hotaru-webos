@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.5
+# Hotaru Lab X2 · 0.5.6
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -11,7 +11,7 @@ require pairing again. On first launch with a saved configuration, X2 makes and 
 copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
 Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
 
-## Stream benchmark in 0.5.5
+## Stream benchmark in 0.5.6
 
 Select a local, PIN-paired PS5 on Home. Turn it on, sign in and prepare a safe
 single-player scene. Open **Settings > Lab > Stream benchmark** below Log stream
@@ -21,8 +21,8 @@ request or rest-mode request is made by the test. Allow extra time for reconnect
 
 | Test | Video requests | Runs | Time before connection overhead |
 |---|---|---:|---:|
-| Quick | 1080p60, H.265, 20 Mbps | 8 | about 6 min |
-| Full | 720p60 and 1080p60, H.264 and H.265, 10 and 20 Mbps | 64 | about 48 min |
+| Quick | 1080p60, H.265, 20 Mbps | 8 | about 7 min |
+| Full | 720p60 and 1080p60, H.264 and H.265, 10 and 20 Mbps | 64 | about 55 min |
 
 For each video request, the two engines alternate across all combinations of improved
 frame pacing off/on and fixed 100 ms/automatic 150–200 ms smoothing. Other Lab options
@@ -39,13 +39,20 @@ the run and releases the sticks. App focus loss also cancels the test. Both swit
 reset when testing ends.
 
 The first complete 10-second interval warms up playback. Three more intervals supply
-the measurements. The app waits 5 seconds after disconnecting before the next run.
-A missing interval, invalid video sample or failed connection cannot win. Three
-consecutive failures or a console passcode request stop the test.
+the measurements. Hotaru waits 12 seconds after disconnecting before the next run.
+A full set takes 40 seconds per run plus 12 seconds between runs, before connection
+time. If the PS5 reports Remote Play in use, Hotaru waits 12 seconds and tries the
+same profile again. A second busy response extends that wait to 24 seconds. Each
+retry starts with a fresh warm-up. A third busy response counts as one failed profile.
+Three failed profiles in a row or a console passcode request stop the test.
+Back also cancels during a retry countdown.
 
 **Results** appear automatically. Left and Right change pages. Back returns to setup.
 **View last results** keeps the most recent report available until you start a new test
 or quit the app. The recommendation is advisory and never changes settings.
+A recommendation requires all 8 or 64 requested profiles with three valid windows
+each, including a matching run on both engines for every setting. Partial results
+show completed measurements and failure reasons in test order without a ranking.
 
 - Gaps/min counts intervals of at least 50 ms between successful submissions to the
   TV's decoder, multiplied by 60 and divided by measured seconds. Fewer wins.
@@ -57,6 +64,36 @@ or quit the app. The recommendation is advisory and never changes settings.
   input latency or visual detail. Scene changes and varying Wi-Fi conditions can
   influence a comparison. Verify the recommendation in a normal extended session,
   especially if blur usually takes several minutes to appear.
+
+## Controller and startup diagnostics
+
+Enable **Settings > Lab > Stream Health** to check controller status in either
+layout. Release held buttons and the D-pad when prompted. If a stick has yet to
+report its centre, move it once and let both sticks return to rest. A preferred
+controller waiting to take over can leave the previous controller active.
+
+Hotaru checks a waiting controller about every 150 ms using its open descriptor.
+It discards queued input and checks the current button and axis state at capture.
+Device discovery still uses its slower schedule. A failed grab never counts as
+a ready controller.
+
+With **Log stream metrics** enabled, the local log includes the following entries.
+
+- `HL pad` records capture state changes with elapsed milliseconds. State 0 means no
+  pad, 1 means waiting for buttons or D-pad, 2 means waiting for centred sticks,
+  3 means captured, and 4 means unavailable. The compatibility entry
+  `gamepad grabbed` is emitted only on successful activation.
+- `HL startup` covers the first 60 complete one-second windows after the engine
+  connects, or fewer for short sessions. The two engines use the same counters.
+  RX Mbps is payload bytes times eight divided by one million per second. RX fps
+  counts incoming video samples. Accepted and rejected counts measure submissions
+  to the TV decoder. Gap is the largest interval in milliseconds between accepted
+  submissions ending in that second. A gap of -1 means no usable pair. Pad is the
+  last capture state observed that second, or -1 if the main loop missed it.
+- These entries contain no button identities, stick values, addresses or credentials.
+  They cannot establish physical button latency or whether a submitted frame appeared
+  on the screen. Turning logging off suppresses both entries. Stream Health and test
+  scoring remain available.
 
 ## Changes in 0.5.4
 

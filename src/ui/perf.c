@@ -10,6 +10,7 @@
 #include "../chiaki/lab_metrics.h"
 #include "../chiaki/session.h"
 #include "../log.h"
+#include "../input/input.h"
 #include <SDL.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,9 +18,11 @@
 
 #define PANEL_MARGIN    34
 #define COMPACT_W       352
-#define COMPACT_H       106
+#define COMPACT_H       135
+#define COMPACT_PAD_Y   101
 #define FULL_W          500
-#define FULL_H          629
+#define FULL_H          658
+#define FULL_PAD_Y      625
 #define INSET           SP_L
 #define TRANSLUCENT_OPA 190
 #define TRACE_X         (FULL_W - INSET - TRACE_W - 2)
@@ -44,7 +47,7 @@ static const uint32_t g_colors[SERIES] = { COL_PSN_HI, COL_INFO, COL_PS_CROSS, C
  * separate from its temporarily clamped position above the stream menu. */
 static lv_point_t g_preferred = { PANEL_MARGIN, PANEL_MARGIN };
 static struct {
-    lv_obj_t *box, *heading, *source, *target, *wait, *estimate, *gap, *long_gaps;
+    lv_obj_t *box, *pad, *heading, *source, *target, *wait, *estimate, *gap, *long_gaps;
     lv_obj_t *line[SERIES], *value[SERIES], *left[ROWS], *right[ROWS];
     lv_point_t pts[SERIES][SAMPLES];
     double hist[SERIES][SAMPLES];
@@ -139,6 +142,7 @@ static void create_panel(bool compact, bool transparent) {
     lv_obj_clear_flag(g_panel.box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_set_style_border_color(g_panel.box, C(COL_LINE), 0);
     lv_obj_set_style_border_width(g_panel.box, 1, 0);
+    g_panel.pad = label(INSET, compact ? COMPACT_PAD_Y : FULL_PAD_Y, FONT_SMALL, COL_SUBTLE, "");
     g_panel.heading = label(INSET, 12, FONT_CAPTION, COL_PSN_HI, "");
     if (compact) {
         g_panel.value[1] = label(-INSET, 12, FONT_CAPTION, COL_INFO, "--");
@@ -304,6 +308,25 @@ static void details(const lab_snapshot_t *s, uint32_t now) {
     totals(g_panel.right[AUDIO], "Late audio", audio, s->late);
 }
 
+/* While waiting for a preferred pad, an existing controller can still be active. */
+static void update_pad(void) {
+    pad_capture_t state = input_pad_capture();
+    bool active = input_pad_state() == PAD_ONLINE;
+    const char *text;
+    switch (state) {
+        case CAPTURE_READY: text = "Controller ready"; break;
+        case CAPTURE_WAIT_KEYS: text = active ? "Release new pad buttons" : "Release all pad buttons"; break;
+        case CAPTURE_WAIT_AXES: text = active ? "Centre new pad sticks" : "Centre both pad sticks"; break;
+        case CAPTURE_FAILED: text = active ? "New pad unavailable" : "Pad unavailable. Reconnect."; break;
+        default: text = "No controller detected"; break;
+    }
+    if (strcmp(lv_label_get_text(g_panel.pad), text)) {
+        put(g_panel.pad, "%s", text);
+        uint32_t color = state == CAPTURE_READY ? COL_PSN_HI : state == CAPTURE_NONE ? COL_SUBTLE : COL_WARN;
+        lv_obj_set_style_text_color(g_panel.pad, C(color), 0);
+    }
+}
+
 static void update(uint32_t now) {
     lab_snapshot_t s;
     lab_snapshot(&s);
@@ -393,6 +416,7 @@ bool ui_perf_tick(bool streaming) {
         g_panel.transparent = lab->transparent;
         lv_obj_set_style_bg_opa(g_panel.box, lab->transparent ? TRANSLUCENT_OPA : LV_OPA_COVER, 0);
     }
+    update_pad();
     if (!poll && g_panel.visible) return true;
     lv_obj_clear_flag(g_panel.box, LV_OBJ_FLAG_HIDDEN);
     g_panel.visible = true;

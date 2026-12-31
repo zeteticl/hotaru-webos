@@ -49,6 +49,7 @@
 #include "ui/stream_menu.h"
 #include "ui/perf.h"
 #include "chiaki/lab_metrics.h"
+#include "chiaki/startup.h"
 #include "ui/theme.h"
 #include "ui/tap.h"
 #include "net/psn_transfer.h"
@@ -1522,16 +1523,20 @@ static void bench_complete(bool full, const config_t *saved) {
              !r->rejects && !r->skips && !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE &&
              bench_sticks(0, 0);
         if (i + 1 < count) {
-            bench_advance(4999);
+            bench_advance(BENCH_PAUSE_MS - 1);
             ok = ok && s->phase == BENCH_PAUSE && !session_active_host() && bench_sticks(0, 0);
             bench_advance(1);
         }
         if (!ok) printf("Benchmark mismatch at round %d, phase %d, windows %u\n", i + 1, s->phase, r->windows);
     }
+    expect(bench_comparison_ready(s), "only the complete paired matrix is ready for comparison");
+    bench_state_t invalid = *s;
+    invalid.row[1] = invalid.row[0];
+    expect(!bench_comparison_ready(&invalid), "a duplicate profile cannot replace a missing engine");
     expect(ok && s->phase == BENCH_END && s->passed == count && !app_bench_running() && !bench_move_enabled() &&
                !bench_pan_enabled() && !memcmp(config_get(), saved, sizeof(*saved)),
            full ? "Full completes all 64 profiles without movement or settings changes"
-                : "Quick completes eight LAN profiles with two sticks, warm-up excluded and a 5 s reconnect delay");
+                : "Quick completes eight LAN profiles with two sticks, warm-up excluded and a 12 s reconnect delay");
     if (app_bench_running()) app_bench_cancel();
     pump(750);
     expect(ui_bench_visible() && find_visible_part(lv_layer_top(), "Benchmark results") &&
@@ -1542,7 +1547,39 @@ static void bench_complete(bool full, const config_t *saved) {
     bench_shot(full ? "lab-bench-full" : "lab-bench-result");
 }
 
+static void test_startup_trace(void) {
+    startup_trace_t t = { 0 };
+    startup_second_t z;
+    uint32_t start = UINT32_MAX - 799;
+    startup_receive(&t, start - 8, 8000000);
+    expect(!startup_take(&t, start - 2, CAPTURE_READY, &z), "a handshake cannot create startup samples");
+    startup_begin(&t, start);
+    startup_receive(&t, start + 25, 25000);
+    startup_submit(&t, start + 990, true);
+    startup_begin(&t, start + 999); /* duplicate connected event */
+    expect(!startup_take(&t, start + 999, CAPTURE_WAIT_KEYS, &z), "first second stays open across clock wrap");
+    startup_receive(&t, start + 1000, 1250000);
+    startup_submit(&t, start + 1040, false);
+    startup_submit(&t, start + 1090, true);
+    expect(startup_take(&t, start + 3100, CAPTURE_READY, &z) == 1 && z.capture == CAPTURE_WAIT_KEYS && z.frames == 1 &&
+               z.bytes == 25000 && z.accepted == 1 && !z.rejects && z.gap_ms == -1,
+           "a late poll preserves the first second (0.2 Mbps), with no invented gap");
+    expect(startup_take(&t, start + 3100, CAPTURE_READY, &z) == 2 && z.capture == -1 && z.frames == 1 &&
+               z.bytes == 1250000 && z.accepted == 1 && z.rejects == 1 && z.gap_ms == 100,
+           "startup puts the cross-second gap in the second sample, missing pad state stays unknown");
+    expect(startup_take(&t, start + 3100, CAPTURE_READY, &z) == 3 && z.frames == 0 && z.accepted == 0 &&
+               z.gap_ms == -1 && z.capture == -1 && !startup_take(&t, start + 3101, CAPTURE_READY, &z),
+           "a second without arrivals is distinct from a missing poll");
+    startup_receive(&t, start + 59999, 2048);
+    startup_receive(&t, start + 60000, 512);
+    bool once = true;
+    for (unsigned sec = 4; sec <= 60; ++sec) once = once && startup_take(&t, start + 60000, CAPTURE_READY, &z) == sec;
+    expect(once && z.frames == 1 && z.bytes == 2048 && !startup_take(&t, start + 62000, CAPTURE_READY, &z),
+           "the startup trace emits 60 seconds once, excluding the end boundary");
+}
+
 static void test_benchmark(void) {
+    test_startup_trace();
     /* Independent test data. No codec or engine gets a built-in advantage. */
     bench_state_t ranked = { .count = 8 };
     int order[BENCH_COUNT];
@@ -1671,6 +1708,55 @@ static void test_benchmark(void) {
         if (!side) bench_shot("lab-bench-cancel");
         tap(1695, 970);
     }
+    /* Inject the console's explicit busy event on the simulated LAN backend. */
+    tap(500, 275);
+    setenv("HOTARU_SIM_BENCH_BUSY", "1", 1);
+    tap(280, 970);
+    bench_advance(1000);
+    expect(s->phase == BENCH_PAUSE && !s->done && s->retry == 1 && s->pause_ms == 12000 && !session_active_host() &&
+               bench_sticks(0, 0) && find_visible_part(lv_layer_top(), "Retry 1 of 2"),
+           "a busy PS5 delays the same profile 12 seconds without a result");
+    Uint32 retry_start = g_now;
+    bench_shot("lab-bench-busy");
+    bench_advance(11999 - (g_now - retry_start)); /* shot_ex advances the clock */
+    expect(s->phase == BENCH_PAUSE && !s->index, "no early retry");
+    bench_advance(1);
+    expect(s->phase == BENCH_CONNECT && s->retry == 1 && !s->index && bench_local("192.0.2.55"),
+           "retry stays on the paired PS5 using the same LAN profile");
+    bench_advance(1000);
+    expect(s->phase == BENCH_PAUSE && !s->done && s->retry == 2 && s->pause_ms == 24000 &&
+               find_visible_part(lv_layer_top(), "Retry 2 of 2"),
+           "a second busy response doubles the wait to 24 seconds");
+    unsetenv("HOTARU_SIM_BENCH_BUSY");
+    bench_advance(23999);
+    expect(s->phase == BENCH_PAUSE && !session_active_host(), "second retry waits the full interval");
+    bench_advance(1);
+    bench_advance(3000);
+    for (int i = 0; i < 4; ++i) bench_advance(10000);
+    expect(s->done == 1 && s->passed == 1 && s->row[0].result == BENCH_OK && s->phase == BENCH_PAUSE && !s->retry &&
+               s->pause_ms == 12000,
+           "a successful retry warms up again and scores once");
+    setenv("HOTARU_SIM_BENCH_BUSY", "1", 1);
+    bench_advance(BENCH_PAUSE_MS);
+    for (int i = 0; i < 3; ++i) {
+        bench_advance(1000);
+        if (i != 2) bench_advance(i == 0 ? 12000 : 24000);
+    }
+    expect(s->done == 2 && s->passed == 1 && s->row[1].result == BENCH_FAILED && !s->retry && s->row[1].reason &&
+               strstr(s->row[1].reason, "busy") && !app_psn_offer(),
+           "three busy attempts count once and preserve the previous engine's result");
+    bench_advance(BENCH_PAUSE_MS);
+    bench_advance(1000);
+    unsetenv("HOTARU_SIM_BENCH_BUSY");
+    key(SDLK_ESCAPE);
+    pump(400);
+    expect(s->phase == BENCH_END && s->done == 2 && s->passed == 1 && !bench_comparison_ready(s) &&
+               s->row[2].result == BENCH_CANCELLED && !session_active_host() &&
+               find_visible_part(lv_layer_top(), "Comparison incomplete") &&
+               !find_visible_part(lv_layer_top(), "BEST MEASURED"),
+           "cancel during busy wait keeps partial measurements without naming a winner");
+    bench_shot("lab-bench-incomplete");
+    tap(1695, 970);
     key(SDLK_ESCAPE);
     pump(800);
     expect(!ui_bench_visible() && app_host(0) && app_host(0)->state == HOST_READY && app_host(0)->route == ROUTE_PSN,
@@ -1682,7 +1768,7 @@ static void test_benchmark(void) {
         local_only = s->phase == BENCH_CONNECT && bench_local("192.0.2.98");
         bench_advance(1000);
         local_only = local_only && s->row[i].result == BENCH_FAILED && !session_active_host() && !app_psn_offer();
-        if (i < 2) bench_advance(5000);
+        if (i < 2) bench_advance(BENCH_PAUSE_MS);
     }
     expect(local_only && s->phase == BENCH_END && s->done == 3 && !s->passed && app_conn_state() == CONN_IDLE,
            "three unreachable LAN sessions stop the test without PSN fallback or a permission prompt");
@@ -2227,11 +2313,12 @@ int main(int argc, char **argv) {
     expect(sticks_delay_grab(ABS_Z, ABS_RZ), "uhid waits for both ends of both sticks before grabbing");
     setenv("SHIM_PAD_AXIS", "16", 1); /* ABS_HAT0X */
     setenv("SHIM_PAD_VALUE", "-1", 1);
-    expect(!gamepad_try_acquire(), "a held D-pad still delays the grab");
+    expect(!gamepad_try_acquire() && input_pad_capture() == CAPTURE_WAIT_KEYS, "a held D-pad delays capture");
     unsetenv("SHIM_PAD_AXIS");
     unsetenv("SHIM_PAD_VALUE");
-    pump(1800);
-    expect(input_pad_state() == PAD_ONLINE, "replug on a new node -> reconnected");
+    pump(240);
+    expect(input_pad_state() == PAD_ONLINE && input_pad_capture() == CAPTURE_READY,
+           "D-pad release captured within 240 ms");
 
     /* the low-battery pill's tick: the first reading 3 s into a stream, the pill up for 6 s, every 2 minutes
      * from 10% down, nothing while the pad charges, a fresh start per stream and per controller */
@@ -3668,9 +3755,17 @@ int main(int argc, char **argv) {
     setenv("SHIM_PAD_DOWN", "1", 1);
     pad_plug("event9");
     for (int i = 0; i < 40; i++) pump(100);
-    bool grab_waited = input_pad_state() != PAD_ONLINE;
+    bool grab_waited = input_pad_state() != PAD_ONLINE && input_pad_capture() == CAPTURE_WAIT_KEYS;
+    lab_settings_t old_panel = config_get()->lab;
+    config_get()->lab.overlay = true;
+    config_get()->lab.compact = true;
+    expect(ui_perf_tick(true) && find_visible_part(lv_layer_top(), "Release all pad buttons"),
+           "Stream Health explains how to finish a pending grab");
+    shot_ex("lab-pad-wait", true);
+    config_get()->lab = old_panel;
+    ui_perf_tick(false);
     unsetenv("SHIM_PAD_DOWN");
-    for (int i = 0; i < 60 && input_pad_state() != PAD_ONLINE; i++) pump(100);
+    pump(240);
     expect(grab_waited, "a controller with a button down is not grabbed, so webOS gets that release");
     expect(input_pad_state() == PAD_ONLINE, "the pad comes back after it was lost mid-stream, once nothing is held");
     expect(input_streaming() && !ui_overlay_open() && app_selected() == sel_streaming &&
@@ -3766,13 +3861,15 @@ int main(int argc, char **argv) {
         unsigned pro_serial = input_pad_serial();
         setenv("SHIM_PAD_NO_GRAB", "1", 1);
         pump(3200);
-        expect(input_pad_state() == PAD_ONLINE && input_pad_kind() == PAD_KIND_SWITCH_PRO &&
-                   input_pad_serial() == pro_serial && have_pro_st && shim_grabbed(pro_st.st_dev, pro_st.st_ino),
+        expect(input_pad_capture() == CAPTURE_FAILED && input_pad_state() == PAD_ONLINE &&
+                   input_pad_kind() == PAD_KIND_SWITCH_PRO && input_pad_serial() == pro_serial && have_pro_st &&
+                   shim_grabbed(pro_st.st_dev, pro_st.st_ino),
                "a failed grab of the preferred pad leaves the active controller alone");
         unsetenv("SHIM_PAD_NO_GRAB");
         setenv("SHIM_PAD_AXIS", "2", 1); /* uhid right stick, ABS_Z */
         setenv("SHIM_PAD_VALUE", "0", 1);
         pump(3200);
+        expect(input_pad_capture() == CAPTURE_WAIT_AXES, "a deflected stick has its own waiting state");
         keys[1].value = 1; /* Switch A is Circle, while 0x130 on uhid would be Square */
         bool sent = write(pro_w, &keys[1], sizeof(keys[1])) == (ssize_t)sizeof(keys[1]);
         pump(80);
@@ -3781,9 +3878,23 @@ int main(int argc, char **argv) {
                "the old pad keeps its input mapping while the preferred stick is deflected");
         keys[1].value = 0;
         if (write(pro_w, &keys[1], sizeof(keys[1])) != (ssize_t)sizeof(keys[1])) printf("pro write failed\n");
+        /* The pending evdev device disappears and comes back with the same node name. */
+        pad_unplug();
+        pad_plug(ps_name);
+        pump(600);
+        expect(input_pad_state() == PAD_ONLINE && input_pad_capture() == CAPTURE_WAIT_AXES &&
+                   input_pad_serial() == pro_serial,
+               "reopen a replaced pending node without dropping the active pad");
+        setenv("SHIM_PAD_AXIS", "0", 1);
+        setenv("SHIM_PAD_VALUE", "170", 1);
+        /* Stale queued press from before the grant must not reach the PS5. */
+        pad_ev(EV_KEY, 0x132, 1);
+        pump(240);
         unsetenv("SHIM_PAD_AXIS");
         unsetenv("SHIM_PAD_VALUE");
-        pump(7000);
+        expect(input_pad_capture() == CAPTURE_READY && input_pad_serial() != pro_serial &&
+                   !session_last_pad()->buttons && !session_last_pad()->left_x,
+               "fresh snapshot drops stale button events and resting drift on takeover");
         pad_ev(EV_KEY, 0x131, 1); /* Cross */
         pump(80);
         bool back = input_pad_state() == PAD_ONLINE && input_pad_kind() != PAD_KIND_SWITCH_PRO &&
@@ -3795,6 +3906,22 @@ int main(int argc, char **argv) {
                    shim_grabbed(pro_st.st_dev, pro_st.st_ino),
                "a demoted controller drops its rumble effect while staying grabbed");
         expect(g_pad_offline_events == offline_before, "a planned takeover does not notify PAD_OFFLINE to the UI");
+        /* No active pad, with the preferred device reporting a stale extreme.
+         * A safe second controller can take over while the preferred one waits. */
+        pad_unplug();
+        pump(100);
+        pad_plug(ps_name);
+        setenv("SHIM_PAD_AXIS", "2", 1);
+        setenv("SHIM_PAD_VALUE", "0", 1);
+        pump(2100);
+        expect(input_pad_state() == PAD_ONLINE && input_pad_capture() == CAPTURE_WAIT_AXES &&
+                   input_pad_kind() == PAD_KIND_SWITCH_PRO,
+               "a busy first choice cannot strand an idle second pad");
+        unsetenv("SHIM_PAD_AXIS");
+        unsetenv("SHIM_PAD_VALUE");
+        pump(240);
+        expect(input_pad_capture() == CAPTURE_READY && input_pad_kind() != PAD_KIND_SWITCH_PRO,
+               "the preferred pad resumes after centring without a full new scan");
         close(pro_w);
         close(pro_r);
         unlink(pro_node);
@@ -3857,6 +3984,7 @@ int main(int argc, char **argv) {
                snap.missing == 3 && snap.recovered == 12,
            "Lab live sample parsing and trend wrap");
     pump(500);
+    expect(find_visible_part(lv_layer_top(), "Controller ready") != NULL, "full health shows pad capture");
     shot_ex("lab-monitor", true);
     expect(snap.has_target && snap.target_bitrate == 14563000 && snap.has_cc && snap.loss_delta == 117 &&
                snap.udp_delta == 7 && snap.restarts == 2 && snap.delay_ms == 132 && !snap.core,
@@ -3865,6 +3993,7 @@ int main(int argc, char **argv) {
     config_get()->lab.compact = true;
     ui_perf_tick(true);
     pump(100);
+    expect(find_visible_part(lv_layer_top(), "Controller ready") != NULL, "compact health shows pad capture");
     shot_ex("lab-mini", true);
     overflow_check(lv_layer_top());
     int translucent = fb_alpha(45, 85);

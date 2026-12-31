@@ -99,6 +99,12 @@ static void sim_session_step(void) {
     if (!g_session.active || session_available()) return;
     Uint32 elapsed = SDL_GetTicks() - g_session.start;
     if (g_session.quit_sent) return;
+    if (g_session.bench && getenv("HOTARU_SIM_BENCH_BUSY") && elapsed >= SIM_UNREACHABLE_MS) {
+        g_session.quit_sent = true;
+        session_event_t ev = { .type = SESSION_EV_QUIT, .busy = true };
+        sess_push(&ev);
+        return;
+    }
     if (sim_addr_is(g_session.host.addr, ".98") && elapsed >= SIM_UNREACHABLE_MS) {
         g_session.quit_sent = true;
         session_event_t ev = { .type = SESSION_EV_QUIT, .unreachable = true };

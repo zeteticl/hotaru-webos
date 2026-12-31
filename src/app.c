@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <ifaddrs.h>
+#include <math.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -1237,7 +1238,14 @@ void app_reg_cancel(void) {
 
 /* ---------- LAN benchmark (main thread, one session and one settings snapshot at a time) ---------- */
 
-enum { BENCH_QUICK = 8, BENCH_CONNECT_MS = 30000, BENCH_WINDOW_MS = 10000, BENCH_FAILURE_LIMIT = 3 };
+enum {
+    BENCH_QUICK = 8,
+    BENCH_CONNECT_MS = 30000,
+    BENCH_WINDOW_MS = 10000,
+    BENCH_FAILURE_LIMIT = 3,
+    BENCH_BUSY_RETRIES = 2
+};
+typedef enum { BENCH_CONTINUE, BENCH_ABORT, BENCH_BUSY } bench_action_t;
 static bench_state_t g_bench;
 static struct {
     lab_settings_t lab;
@@ -1308,20 +1316,62 @@ int bench_rank_rows(const bench_state_t *s, int order[BENCH_COUNT]) {
     return rows;
 }
 
+bool bench_comparison_ready(const bench_state_t *s) {
+    if (!s || s->phase != BENCH_END || (s->count != BENCH_QUICK && s->count != BENCH_COUNT) || s->done != s->count ||
+        s->passed != s->count)
+        return false;
+    /* The raw rows stay in profile order even when the report sorts its index list.
+     * Checking every slot excludes duplicate profiles and missing engine partners. */
+    for (int i = 0; i < s->count; ++i) {
+        const bench_row_t *r = &s->row[i];
+        if (r->result != BENCH_OK || r->windows != BENCH_WINDOWS || r->sample_ms < BENCH_WINDOWS * BENCH_WINDOW_MS ||
+            r->sample_ms >= 2 * BENCH_WINDOWS * BENCH_WINDOW_MS || r->max_gap_ms < 0 || !isfinite(r->fps) ||
+            r->fps <= 0 || !isfinite(r->accepted_fps) || r->accepted_fps <= 0 || !isfinite(r->mbps) || r->mbps <= 0 ||
+            !isfinite(r->gaps_min) || r->gaps_min < 0)
+            return false;
+        bench_row_t expected;
+        bench_profile(i, s->count == BENCH_COUNT, &expected);
+        const stream_settings_t *a = &r->stream, *b = &expected.stream;
+        if (r->core != expected.core || r->improved != expected.improved || r->adaptive != expected.adaptive ||
+            a->width != b->width || a->height != b->height || a->fps != b->fps || a->codec != b->codec ||
+            a->hdr != b->hdr || a->bitrate_kbps != b->bitrate_kbps || a->smooth_ms != b->smooth_ms)
+            return false;
+    }
+    return true;
+}
+
 static void bench_phase(bench_phase_t phase) {
     g_bench.phase = phase;
     g_bench.seconds = 0;
+    g_bench.pause_ms = 0;
     g_bench.note = NULL;
     g_run.phase_at = SDL_GetTicks();
 }
 
-static void bench_finish(bench_result_t result, const char *reason, bool stop) {
+static void bench_pause(const char *reason) {
+    bench_phase(BENCH_PAUSE);
+    g_bench.note = reason;
+    g_bench.pause_ms = BENCH_PAUSE_MS;
+    if (g_bench.retry > 1) g_bench.pause_ms <<= g_bench.retry - 1;
+    conn_close();
+    if (g_bench.phase == BENCH_PAUSE) g_run.phase_at = SDL_GetTicks(); /* wait after stop has joined */
+}
+
+static void bench_finish(bench_result_t result, const char *reason, bench_action_t action) {
     /* Release the sticks while the session is still live. Never take the normal
      * Disconnect route, which can ask the console to enter rest mode. */
     bench_pan_neutral();
     bool paused = g_bench.phase == BENCH_PAUSE;
-    if (!paused) {
-        bench_row_t *row = &g_bench.row[g_bench.index];
+    bench_row_t *row = &g_bench.row[g_bench.index];
+    if (action == BENCH_BUSY && g_bench.retry < BENCH_BUSY_RETRIES) {
+        /* Keep done and the failure streak unchanged. Discard any partial samples
+         * before reconnecting to this same profile and warming up from scratch. */
+        ++g_bench.retry;
+        bench_profile(g_bench.index, g_bench.count == BENCH_COUNT, row);
+        bench_pause("PS5 busy.");
+        return;
+    }
+    if (!paused || g_bench.retry) { /* an ordinary pause belongs to an already recorded profile */
         row->result = result;
         row->reason = reason;
         if (result != BENCH_CANCELLED) g_bench.done++;
@@ -1332,20 +1382,19 @@ static void bench_finish(bench_result_t result, const char *reason, bool stop) {
             ++g_run.failures;
         }
     }
-    if (stop || g_run.failures >= BENCH_FAILURE_LIMIT || g_bench.done == g_bench.count) {
-        bench_pan_set(false);
-        bench_move_set(false);
-        bench_phase(BENCH_END);
-        if (stop) g_bench.note = reason;
-        else if (g_run.failures >= BENCH_FAILURE_LIMIT) g_bench.note = "Stopped after 3 failed rounds in a row.";
-        else g_bench.note = g_bench.passed == g_bench.count ? "Test complete." : "Finished with failed rounds.";
-    } else {
-        bench_phase(BENCH_PAUSE);
-        g_bench.note = reason;
+    g_bench.retry = 0;
+    if (action != BENCH_ABORT && g_run.failures < BENCH_FAILURE_LIMIT && g_bench.done < g_bench.count) {
+        bench_pause(reason);
+        return;
     }
+    bench_pan_set(false);
+    bench_move_set(false);
+    bench_phase(BENCH_END);
+    if (action != BENCH_CONTINUE) g_bench.note = reason;
+    else if (g_run.failures >= BENCH_FAILURE_LIMIT) g_bench.note = "Stopped after 3 failed rounds in a row.";
+    else g_bench.note = g_bench.passed == g_bench.count ? "Test complete." : "Finished with failed rounds.";
     if (paused) set_conn(CONN_IDLE); /* cancelled between sessions, resume discovery */
     else conn_close();
-    if (g_bench.phase == BENCH_PAUSE) g_run.phase_at = SDL_GetTicks(); /* wait after stop has joined */
     if (g_bench.phase == BENCH_END) {
         memset(&g_conn_cfg, 0, sizeof(g_conn_cfg));
         memset(&g_run, 0, sizeof(g_run));
@@ -1365,7 +1414,7 @@ static void bench_begin_round(void) {
     g_stream_used = row->stream;
     bench_phase(BENCH_CONNECT);
     if (!session_start_bench(&g_conn_cfg, &row->stream, &g_run.lab)) {
-        bench_finish(BENCH_FAILED, "Session could not start.", false);
+        bench_finish(BENCH_FAILED, "Session could not start.", BENCH_CONTINUE);
         return;
     }
     set_conn(CONN_CONNECTING);
@@ -1396,7 +1445,7 @@ bool app_bench_start(bool full) {
 }
 
 void app_bench_cancel(void) {
-    if (app_bench_running()) bench_finish(BENCH_CANCELLED, "Test cancelled.", true);
+    if (app_bench_running()) bench_finish(BENCH_CANCELLED, "Test cancelled.", BENCH_ABORT);
 }
 
 static void bench_event(const session_event_t *ev) {
@@ -1409,13 +1458,17 @@ static void bench_event(const session_event_t *ev) {
             g_progress = 100;
             set_conn(CONN_STREAMING);
             break;
-        case SESSION_EV_LOGIN_PIN: bench_finish(BENCH_FAILED, "Sign in on the PS5 before testing.", true); break;
+        case SESSION_EV_LOGIN_PIN: bench_finish(BENCH_FAILED, "Sign in on the PS5 before testing.", BENCH_ABORT); break;
         case SESSION_EV_QUIT:
+            if (ev->busy && !ev->media_refused) {
+                bench_finish(BENCH_FAILED, "PS5 busy after retries.", BENCH_BUSY);
+                break;
+            }
             bench_finish(BENCH_FAILED,
                          ev->media_refused ? "TV playback refused."
                          : ev->unreachable ? "PS5 refused or timed out."
                                            : "Connection ended.",
-                         false);
+                         BENCH_CONTINUE);
             break;
         case SESSION_EV_PROGRESS:
             if (g_bench.phase == BENCH_CONNECT && ev->progress != g_progress) {
@@ -1456,29 +1509,29 @@ static void bench_tick(void) {
     Uint32 elapsed = now - g_run.phase_at;
     g_bench.seconds = elapsed / 1000;
     if (g_bench.phase == BENCH_PAUSE) {
-        if (elapsed >= BENCH_PAUSE_MS) bench_begin_round();
+        if (elapsed >= g_bench.pause_ms) bench_begin_round();
         return;
     }
     if (g_bench.phase == BENCH_CONNECT) {
-        if (elapsed >= BENCH_CONNECT_MS) bench_finish(BENCH_FAILED, "Connection timed out.", false);
+        if (elapsed >= BENCH_CONNECT_MS) bench_finish(BENCH_FAILED, "Connection timed out.", BENCH_CONTINUE);
         return;
     }
     bench_window_t w;
     bench_row_t *row = &g_bench.row[g_bench.index];
     unsigned expected = g_bench.phase == BENCH_WARM ? 1u : row->windows + 2u;
     if (!session_bench_window(&w) || w.id < expected) {
-        if (now - g_run.window_at >= 2 * BENCH_WINDOW_MS) bench_finish(BENCH_FAILED, "No new samples.", false);
+        if (now - g_run.window_at >= 2 * BENCH_WINDOW_MS) bench_finish(BENCH_FAILED, "No new samples.", BENCH_CONTINUE);
         return;
     }
     if (w.core != row->core || w.id != expected || w.ms < BENCH_WINDOW_MS || w.ms >= 2 * BENCH_WINDOW_MS) {
-        bench_finish(BENCH_FAILED, "Incomplete sample window.", false);
+        bench_finish(BENCH_FAILED, "Incomplete sample window.", BENCH_CONTINUE);
         return;
     }
     g_run.window_at = now;
     /* Never drive a stick into a session that failed to deliver a picture.
      * A single submission cannot establish a gap interval. */
     if (!w.frames || !w.bytes || w.accepted < 2 || w.max_gap_ms < 0) {
-        bench_finish(BENCH_FAILED, "Too few video submissions.", false);
+        bench_finish(BENCH_FAILED, "Too few video submissions.", BENCH_CONTINUE);
         return;
     }
     if (g_bench.phase == BENCH_WARM) {
@@ -1486,7 +1539,7 @@ static void bench_tick(void) {
         return;
     }
     bench_accumulate(row, &w);
-    if (row->windows == BENCH_WINDOWS) bench_finish(BENCH_OK, NULL, false);
+    if (row->windows == BENCH_WINDOWS) bench_finish(BENCH_OK, NULL, BENCH_CONTINUE);
 }
 
 /* ---------- main loop ---------- */
