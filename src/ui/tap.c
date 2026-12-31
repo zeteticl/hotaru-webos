@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include "../app.h"
 #include "../log.h"
+#include "benchmark_ui.h"
 #include "dialog.h"
 #include "home.h"
 #include "perf.h"
@@ -17,7 +18,7 @@
 #define TAP_ECHO_MS  200
 
 enum { NONE, FINGER, MOUSE, EMULATED };
-enum { SPLASH, DIALOG, REGISTER, VIDEO, MENU, CLOSING, CONNECTING, HOME };
+enum { SPLASH, DIALOG, REGISTER, VIDEO, MENU, CLOSING, CONNECTING, HOME, BENCHMARK };
 
 static struct {
     int source, layer, x, y;
@@ -32,6 +33,7 @@ static struct {
 
 static int surface(void) {
     if (splash_active()) return SPLASH;
+    if (ui_bench_visible()) return BENCHMARK;
     if (ui_dialog_active()) return DIALOG;
     if (ui_register_active()) return REGISTER;
     if (app_conn_state() == CONN_STREAMING) {
@@ -49,6 +51,7 @@ static void dispatch(int layer, lv_coord_t x, lv_coord_t y) {
             ui_dialog_tap(x, y);
             break;
         case REGISTER: ui_register_tap(x, y); break;
+        case BENCHMARK: ui_bench_tap(x, y); break;
         case MENU: stream_menu_tap(x, y); break;
         case VIDEO: ui_overlay_toggle(); break;
         case HOME:

@@ -11,6 +11,11 @@
 #include <string.h>
 #include <strings.h>
 
+#include "benchmark.h"
+#include "chiaki/bench_session.h"
+#ifdef HOTARU_HAVE_CORE
+#include "chiaki/core_loader.h"
+#endif
 #include "chiaki/session.h"
 #include "config/config.h"
 #include "input/input.h"
@@ -421,13 +426,19 @@ void app_init(app_listener_t listener) {
 }
 bool app_running(void) { return g_running; }
 void app_quit(void) {
+    bool testing = app_bench_running();
+    g_running = false;
+    if (testing) app_bench_cancel(); /* releases both sticks and stops the test session */
+    else {
+        bench_pan_set(false);
+        bench_move_set(false);
+    }
     save_pending();
     disc_set(false);
-    session_stop(); /* release the session thread before the logger closes */
+    if (!testing) session_stop(); /* release the session thread before the logger closes */
     session_reg_stop();
     input_rumble(0, 0); /* main.c exits without letting the pad go: free the motors and the triggers here */
     input_triggers_off();
-    g_running = false;
 }
 
 void app_settings_changed(void) {
@@ -443,6 +454,7 @@ const app_host_t *app_host(int index) { return index >= 0 && index < g_host_coun
 int app_selected(void) { return g_selected; }
 
 void app_select(int index) {
+    if (app_bench_running()) return;
     const app_host_t *h = app_host(index);
     if (!h) return;
     g_selected = index;
@@ -460,9 +472,10 @@ static void set_conn(conn_state_t s) {
         g_lan_retry_at = 0;
         g_psn_offer = false;
     }
-    disc_set(s != CONN_STREAMING); /* broadcasts every 500 ms would cost the stream Wi-Fi airtime */
+    /* Keep the selected route stable across benchmark reconnects. */
+    disc_set(g_running && s != CONN_STREAMING && !app_bench_running());
     if (s == CONN_IDLE) g_progress = 0;
-    if (s == CONN_STREAMING) {
+    if (s == CONN_STREAMING && !app_bench_running()) {
         const stream_settings_t *st = &config_get()->stream;
         const app_host_t *h = app_host(g_selected);
         log_event(LOG_OK, "STREAM", "Session started with %s at %dx%d", h ? h->name : "the console", st->width,
@@ -472,6 +485,7 @@ static void set_conn(conn_state_t s) {
 }
 
 void app_set_route(host_route_t route) {
+    if (app_bench_running()) return;
     if (config_get()->lab.core || config_get()->lab.route != LAB_AUTO) return;
     app_host_t *h = g_selected >= 0 && g_selected < g_host_count ? &g_hosts[g_selected] : NULL;
     if (!h || h->route == route || (route == ROUTE_LAN && !h->lan) || (route == ROUTE_PSN && !h->psn)) return;
@@ -565,7 +579,7 @@ static void lan_retry_tick(void) {
 }
 
 void app_connect(void) {
-    if (g_conn != CONN_IDLE) return;
+    if (g_conn != CONN_IDLE || app_bench_running()) return;
     const app_host_t *h = app_host(g_selected);
     config_host_t ch;
     if (!h) {
@@ -686,6 +700,10 @@ static void conn_close(void) {
 }
 
 void app_disconnect(void) {
+    if (app_bench_running()) {
+        app_bench_cancel();
+        return;
+    }
     g_restart_at = 0;
     g_restart_tries = 0;
     g_conn_error_what[0] = g_conn_error_why[0] = '\0';
@@ -701,7 +719,7 @@ void app_disconnect(void) {
 }
 
 bool app_stream_settings_pending(void) {
-    if (g_conn == CONN_IDLE) return false;
+    if (g_conn == CONN_IDLE || app_bench_running()) return false;
     const stream_settings_t *a = &g_stream_used, *b = &config_get()->stream;
     /* a v1 media TV is asked for H.264 SDR whatever the saved settings say (session_real.c): the
      * saved codec and HDR switch are no change to restart a running stream for */
@@ -721,7 +739,7 @@ static void restart_after(Uint32 ms) {
  * ("Remote Play is already in use"), so a restart stays Connecting and retries until it is
  * free, for up to RESTART_TRIES attempts. */
 void app_restart_stream(void) {
-    if (g_conn != CONN_STREAMING) return;
+    if (g_conn != CONN_STREAMING || app_bench_running()) return;
     const stream_settings_t *s = &config_get()->stream;
     log_event(LOG_INFO, "STREAM", "Restarting the stream for the new video settings (%dp%d, %d.%d Mbps)", s->height,
               s->fps, s->bitrate_kbps / 1000, (s->bitrate_kbps % 1000) / 100);
@@ -754,6 +772,7 @@ static void restart_attempt(void) {
 bool app_login_pin_pending(void) { return g_login_pin; }
 
 void app_login_pin_submit(const char *pin) {
+    if (app_bench_running()) return;
     g_login_pin = false;
     if (pin && *pin) {
         session_set_login_pin(pin);
@@ -764,6 +783,7 @@ void app_login_pin_submit(const char *pin) {
 }
 
 void app_wake(void) {
+    if (app_bench_running()) return;
     const app_host_t *h = app_host(g_selected);
     if (!h) return;
     const config_host_t *ch = config_host(g_routes[g_selected].lan);
@@ -774,6 +794,7 @@ void app_wake(void) {
 /* Destructive: the caller (Home's "Forget this console") confirms in ui/dialog first. Forgetting drops the
  * pairing keys and needs a new registration. */
 bool app_forget(void) {
+    if (app_bench_running()) return false;
     const app_host_t *h = app_host(g_selected);
     if (!h) return false;
     if (g_conn != CONN_IDLE) {
@@ -800,6 +821,7 @@ const char *app_reg_error(void) { return g_reg.error; }
 const char *app_reg_psn_url(void) { return session_reg_psn_url(); }
 
 static bool reg_begin(app_reg_method_t method, bool ps5, int account) {
+    if (app_bench_running()) return false;
     if (g_reg.state == APP_REG_RUNNING) {
         log_msg("reg: a registration is already running");
         return false;
@@ -1088,6 +1110,7 @@ int app_psn_account_consoles(int account) {
 }
 
 int app_psn_set_account_id(const char *b64) {
+    if (app_bench_running()) return -1;
     uint8_t id[8];
     bool nonzero = false;
     if (!b64 || !b64_decode8(b64, id)) return -1;
@@ -1155,6 +1178,7 @@ void app_psn_refresh(int account) {
 /* Signing out drops the account and its PSN-only consoles; PIN pairings keep their keys. A running
  * session or registration on that account must end first. */
 bool app_psn_sign_out(int account) {
+    if (app_bench_running()) return false;
     const config_psn_t *p = config_psn_at(account);
     if (!p) return false;
     uint8_t id[8];
@@ -1211,10 +1235,268 @@ void app_reg_cancel(void) {
     notify(APP_CHANGED_REG);
 }
 
+/* ---------- LAN benchmark (main thread, one session and one settings snapshot at a time) ---------- */
+
+enum { BENCH_QUICK = 8, BENCH_CONNECT_MS = 30000, BENCH_WINDOW_MS = 10000, BENCH_FAILURE_LIMIT = 3 };
+static bench_state_t g_bench;
+static struct {
+    lab_settings_t lab;
+    Uint32 phase_at, window_at;
+    int failures;
+    uint64_t frames, accepted, bytes, delay_sum;
+    unsigned delay_weight;
+} g_run;
+
+const bench_state_t *app_bench_state(void) { return &g_bench; }
+
+bool app_bench_running(void) { return g_bench.phase != BENCH_IDLE && g_bench.phase != BENCH_END; }
+
+void bench_profile(int index, bool full, bench_row_t *out) {
+    if (!out) return;
+    *out = (bench_row_t){ .max_gap_ms = -1, .delay_ms = -1 };
+    if (index < 0 || index >= (full ? BENCH_COUNT : BENCH_QUICK)) return;
+    /* Alternate engines on each identical video/pacing profile. Quick uses the last eight combinations. */
+    int mode = full ? index : BENCH_COUNT - BENCH_QUICK + index;
+    out->core = (mode & 1) != 0;
+    out->improved = (mode & 2) != 0;
+    out->adaptive = (mode & 4) != 0;
+    out->stream = (stream_settings_t){ .codec = (mode & 32) ? CODEC_H265 : CODEC_H264,
+                                       .width = (mode & 16) ? 1920 : 1280,
+                                       .height = (mode & 16) ? 1080 : 720,
+                                       .fps = 60,
+                                       .bitrate_kbps = (mode & 8) ? 20000 : 10000,
+                                       .smooth_ms = out->adaptive ? 0 : 100,
+                                       .custom = true };
+}
+
+const char *app_bench_unavailable(void) {
+    if (!g_running || app_bench_running() || g_conn != CONN_IDLE) return "End the current session first.";
+    if (g_reg.state == APP_REG_RUNNING || g_reg.state == APP_REG_TEMPORARY) return "Finish pairing first.";
+    const app_host_t *h = app_host(g_selected);
+    if (!h || !h->ps5 || !h->lan) return "Select a PS5 paired by PIN on this network.";
+    if (h->state == HOST_STANDBY) return "Turn on the PS5 before starting.";
+    if (app_stream_blocked()[0] || app_stream_h264_only() || !session_bench_available())
+        return "Both engines and H.265 playback are required.";
+#ifdef HOTARU_HAVE_CORE
+    if (!session_core_eligible(config_host(g_routes[g_selected].lan)))
+        return "Core needs a local IP address and a complete PIN pairing.";
+#endif
+    return NULL;
+}
+
+/* Successful runs only. Preserve test order for exact ties and for unranked attempts. */
+static bool better(const bench_row_t *a, const bench_row_t *b) {
+    if (a->result != BENCH_OK) return false;
+    if (b->result != BENCH_OK) return true;
+    if (a->gaps_min != b->gaps_min) return a->gaps_min < b->gaps_min;
+    if (a->accepted_fps != b->accepted_fps) return a->accepted_fps > b->accepted_fps;
+    if (a->stream.height != b->stream.height) return a->stream.height > b->stream.height;
+    return a->max_gap_ms >= 0 && (b->max_gap_ms < 0 || a->max_gap_ms < b->max_gap_ms);
+}
+
+int bench_rank_rows(const bench_state_t *s, int order[BENCH_COUNT]) {
+    int rows = 0;
+    for (int i = 0; i < s->count && i < BENCH_COUNT; ++i) {
+        if (s->row[i].result == BENCH_EMPTY) continue;
+        int j = rows++;
+        while (j && better(&s->row[i], &s->row[order[j - 1]])) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = i;
+    }
+    return rows;
+}
+
+static void bench_phase(bench_phase_t phase) {
+    g_bench.phase = phase;
+    g_bench.seconds = 0;
+    g_bench.note = NULL;
+    g_run.phase_at = SDL_GetTicks();
+}
+
+static void bench_finish(bench_result_t result, const char *reason, bool stop) {
+    /* Release the sticks while the session is still live. Never take the normal
+     * Disconnect route, which can ask the console to enter rest mode. */
+    bench_pan_neutral();
+    bool paused = g_bench.phase == BENCH_PAUSE;
+    if (!paused) {
+        bench_row_t *row = &g_bench.row[g_bench.index];
+        row->result = result;
+        row->reason = reason;
+        if (result != BENCH_CANCELLED) g_bench.done++;
+        if (result == BENCH_OK) {
+            ++g_bench.passed;
+            g_run.failures = 0;
+        } else if (result == BENCH_FAILED) {
+            ++g_run.failures;
+        }
+    }
+    if (stop || g_run.failures >= BENCH_FAILURE_LIMIT || g_bench.done == g_bench.count) {
+        bench_pan_set(false);
+        bench_move_set(false);
+        bench_phase(BENCH_END);
+        if (stop) g_bench.note = reason;
+        else if (g_run.failures >= BENCH_FAILURE_LIMIT) g_bench.note = "Stopped after 3 failed rounds in a row.";
+        else g_bench.note = g_bench.passed == g_bench.count ? "Test complete." : "Finished with failed rounds.";
+    } else {
+        bench_phase(BENCH_PAUSE);
+        g_bench.note = reason;
+    }
+    if (paused) set_conn(CONN_IDLE); /* cancelled between sessions, resume discovery */
+    else conn_close();
+    if (g_bench.phase == BENCH_PAUSE) g_run.phase_at = SDL_GetTicks(); /* wait after stop has joined */
+    if (g_bench.phase == BENCH_END) {
+        memset(&g_conn_cfg, 0, sizeof(g_conn_cfg));
+        memset(&g_run, 0, sizeof(g_run));
+        g_conn_host = -1;
+    }
+}
+
+static void bench_begin_round(void) {
+    g_bench.index = g_bench.done;
+    bench_row_t *row = &g_bench.row[g_bench.index];
+    g_run.lab.core = row->core;
+    g_run.lab.improved = row->improved;
+    g_run.lab.adaptive = row->adaptive;
+    g_run.frames = g_run.accepted = g_run.bytes = g_run.delay_sum = 0;
+    g_run.delay_weight = 0;
+    g_progress = 0;
+    g_stream_used = row->stream;
+    bench_phase(BENCH_CONNECT);
+    if (!session_start_bench(&g_conn_cfg, &row->stream, &g_run.lab)) {
+        bench_finish(BENCH_FAILED, "Session could not start.", false);
+        return;
+    }
+    set_conn(CONN_CONNECTING);
+}
+
+bool app_bench_start(bool full) {
+    if (app_bench_unavailable() || !route_entry_for(g_selected, ROUTE_LAN, &g_conn_cfg)) return false;
+    /* Freeze one pairing for the complete run. No saved route or config gets edited,
+     * even if a previous user settings change is saved by app_tick during the test. */
+    g_conn_cfg.via_psn = false;
+    g_conn_host = g_selected;
+    g_conn_policy = LAB_LAN_ONLY;
+    g_conn_local = true;
+    g_login_pin = g_conn_fallback = g_lan_retried = g_psn_offer = g_wake.on = false;
+    g_restart_at = g_lan_retry_at = 0;
+    g_restart_tries = 0;
+    g_conn_error_what[0] = g_conn_error_why[0] = '\0';
+    g_pad_fwd = g_pad_live = false;
+    disc_set(false);
+    memset(&g_run, 0, sizeof(g_run));
+    g_run.lab = config_get()->lab;
+    g_run.lab.route = LAB_LAN_ONLY;
+    memset(&g_bench, 0, sizeof(g_bench));
+    g_bench.count = full ? BENCH_COUNT : BENCH_QUICK;
+    for (int i = 0; i < g_bench.count; ++i) bench_profile(i, full, &g_bench.row[i]);
+    bench_begin_round();
+    return true;
+}
+
+void app_bench_cancel(void) {
+    if (app_bench_running()) bench_finish(BENCH_CANCELLED, "Test cancelled.", true);
+}
+
+static void bench_event(const session_event_t *ev) {
+    if (g_bench.phase == BENCH_PAUSE) return;
+    switch (ev->type) {
+        case SESSION_EV_CONNECTED:
+            if (g_bench.phase != BENCH_CONNECT) break;
+            bench_phase(BENCH_WARM);
+            g_run.window_at = g_run.phase_at;
+            g_progress = 100;
+            set_conn(CONN_STREAMING);
+            break;
+        case SESSION_EV_LOGIN_PIN: bench_finish(BENCH_FAILED, "Sign in on the PS5 before testing.", true); break;
+        case SESSION_EV_QUIT:
+            bench_finish(BENCH_FAILED,
+                         ev->media_refused ? "TV playback refused."
+                         : ev->unreachable ? "PS5 refused or timed out."
+                                           : "Connection ended.",
+                         false);
+            break;
+        case SESSION_EV_PROGRESS:
+            if (g_bench.phase == BENCH_CONNECT && ev->progress != g_progress) {
+                g_progress = ev->progress;
+                notify(APP_CHANGED_PROGRESS);
+            }
+            break;
+        default: break; /* no rumble or adaptive trigger effects during an automated run */
+    }
+}
+
+/* Accumulate actual interval totals. Do not average the menu's smoothed RX samples
+ * or use the measured bitrate as a proxy for picture quality. */
+static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
+    row->windows++;
+    row->sample_ms += w->ms;
+    row->gaps += w->gaps;
+    row->rejects += w->rejects;
+    row->skips += w->skips;
+    row->restarts += w->restarts;
+    if (w->max_gap_ms > row->max_gap_ms) row->max_gap_ms = w->max_gap_ms;
+    g_run.frames += w->frames;
+    g_run.accepted += w->accepted;
+    g_run.bytes += w->bytes;
+    if (w->delay_ms >= 0) {
+        g_run.delay_sum += (uint64_t)w->delay_ms * w->ms;
+        g_run.delay_weight += w->ms;
+        row->delay_ms = (int)((g_run.delay_sum + g_run.delay_weight / 2) / g_run.delay_weight);
+    }
+    row->fps = 1000.0 * (double)g_run.frames / row->sample_ms;
+    row->accepted_fps = 1000.0 * (double)g_run.accepted / row->sample_ms;
+    row->mbps = 8.0 * (double)g_run.bytes / (1000.0 * row->sample_ms);
+    row->gaps_min = 60000.0 * row->gaps / row->sample_ms;
+}
+
+static void bench_tick(void) {
+    Uint32 now = SDL_GetTicks();
+    Uint32 elapsed = now - g_run.phase_at;
+    g_bench.seconds = elapsed / 1000;
+    if (g_bench.phase == BENCH_PAUSE) {
+        if (elapsed >= BENCH_PAUSE_MS) bench_begin_round();
+        return;
+    }
+    if (g_bench.phase == BENCH_CONNECT) {
+        if (elapsed >= BENCH_CONNECT_MS) bench_finish(BENCH_FAILED, "Connection timed out.", false);
+        return;
+    }
+    bench_window_t w;
+    bench_row_t *row = &g_bench.row[g_bench.index];
+    unsigned expected = g_bench.phase == BENCH_WARM ? 1u : row->windows + 2u;
+    if (!session_bench_window(&w) || w.id < expected) {
+        if (now - g_run.window_at >= 2 * BENCH_WINDOW_MS) bench_finish(BENCH_FAILED, "No new samples.", false);
+        return;
+    }
+    if (w.core != row->core || w.id != expected || w.ms < BENCH_WINDOW_MS || w.ms >= 2 * BENCH_WINDOW_MS) {
+        bench_finish(BENCH_FAILED, "Incomplete sample window.", false);
+        return;
+    }
+    g_run.window_at = now;
+    /* Never drive a stick into a session that failed to deliver a picture.
+     * A single submission cannot establish a gap interval. */
+    if (!w.frames || !w.bytes || w.accepted < 2 || w.max_gap_ms < 0) {
+        bench_finish(BENCH_FAILED, "Too few video submissions.", false);
+        return;
+    }
+    if (g_bench.phase == BENCH_WARM) {
+        bench_phase(BENCH_MEASURE);
+        return;
+    }
+    bench_accumulate(row, &w);
+    if (row->windows == BENCH_WINDOWS) bench_finish(BENCH_OK, NULL, false);
+}
+
 /* ---------- main loop ---------- */
 
 /* one queued session event -> app state; the same mapping the real libchiaki backend feeds */
 static void session_ev(const session_event_t *ev) {
+    if (app_bench_running()) {
+        bench_event(ev);
+        return;
+    }
     switch (ev->type) {
         case SESSION_EV_PROGRESS:
             if (g_conn == CONN_CONNECTING && ev->progress != g_progress) {
@@ -1298,6 +1580,14 @@ void app_tick(void) {
     if (g_restart_at && (Sint32)(SDL_GetTicks() - g_restart_at) >= 0) restart_attempt();
     if (update_poll()) notify(APP_CHANGED_UPDATE);
     if (avatar_poll()) notify(APP_CHANGED_AVATAR);
+
+    /* Drain connection events before changing rounds. Only the explicitly enabled
+     * test movements may reach the console, never the physical pad or menu keys. */
+    if (app_bench_running()) {
+        bench_tick();
+        if (app_bench_running()) bench_pan_tick();
+        return;
+    }
 
     /* while streaming (and the menu is not up), forward the pad to the console (~120 Hz) */
     bool fwd = g_conn == CONN_STREAMING && input_streaming();

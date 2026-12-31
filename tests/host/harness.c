@@ -23,12 +23,14 @@
 #include <lvgl.h>
 
 #include "app.h"
+#include "benchmark.h"
 #include "chiaki/session.h"
 #include "config/config.h"
 #include "input/haptic.h"
 #include "input/dstrigger.h"
 #include "input/input_internal.h"
 #include "ui/batt_notice.h"
+#include "ui/benchmark_ui.h"
 #include "log.h"
 #include "media/feeder.h"
 #include "media/pacer.h"
@@ -213,6 +215,7 @@ static void pump(int ms) {
     while ((Sint32)(g_now - end) < 0) {
         input_tick();
         app_tick();
+        ui_bench_tick();
         lv_timer_handler();
         g_now += 5;
     }
@@ -1416,6 +1419,277 @@ static void test_update_versions(void) {
            "a prerelease build (<base>.<run>) is newer than its base release, not the release after it");
     expect(!update_newer("nightly", "0.2.0") && !update_newer("", "0.2.0") && !update_newer(NULL, "0.2.0"),
            "a tag that is no version is never newer");
+}
+
+/* Count each combination independently of the order chosen by the scheduler. Quick fixes
+ * the three video choices, leaving the two engines and both timing switches independent. */
+static bool bench_matrix(bool full, const bench_row_t *actual) {
+    uint64_t seen = 0;
+    for (int i = 0; i < (full ? 64 : 8); ++i) {
+        bench_row_t generated;
+        if (!actual) bench_profile(i, full, &generated);
+        const bench_row_t *r = actual ? &actual[i] : &generated;
+        const stream_settings_t *v = &r->stream;
+        bool hd = v->height == 1080;
+        if ((v->codec != CODEC_H264 && v->codec != CODEC_H265) || v->hdr || v->fps != 60 || (!hd && v->height != 720) ||
+            v->width != (hd ? 1920 : 1280) || (v->bitrate_kbps != 10000 && v->bitrate_kbps != 20000) ||
+            v->smooth_ms != (r->adaptive ? 0 : 100))
+            return false;
+        unsigned code = 32 * (v->codec == CODEC_H265) + 16 * hd + 8 * (v->bitrate_kbps == 20000) + 4 * r->adaptive +
+                        2 * r->improved + r->core;
+        seen |= UINT64_C(1) << code;
+    }
+    return seen == (full ? UINT64_MAX : UINT64_C(0xff) << 56);
+}
+
+/* Advance only the scheduler between key/tap/shot calls. Rendering every 5 ms of a
+ * 51-minute simulated test would obscure the boundary conditions and waste CPU. */
+static void bench_advance(Uint32 ms) {
+    g_now += ms;
+    app_tick();
+    ui_bench_tick();
+}
+
+static bool bench_sticks(int left, int right) {
+    const session_pad_t *p = session_last_pad();
+    return p && p->left_x == left && p->right_x == right && !p->left_y && !p->right_y && !p->buttons && !p->l2 &&
+           !p->r2 && !p->touch_down && !p->motion;
+}
+
+static bool bench_cycle(bool move, bool pan) {
+    static const struct {
+        Uint32 step;
+        int x;
+    } edges[] = { { 499, 0 }, { 1, -16384 }, { 1999, -16384 }, { 1, 0 },
+                  { 499, 0 }, { 1, 16384 },  { 1999, 16384 },  { 1, 0 } };
+    bool ok = bench_sticks(0, 0);
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) {
+        bench_advance(edges[i].step);
+        int x = edges[i].x;
+        ok = bench_sticks(move ? x : 0, pan ? x : 0) && ok;
+    }
+    return ok;
+}
+
+static bool bench_local(const char *address) {
+    const config_host_t *h = session_active_host();
+    return h && !strcmp(h->addr, address) && !h->via_psn && !app_conn_over_psn() && !app_conn_fallback() &&
+           !app_psn_offer() && !app_lan_retry_pending();
+}
+
+static void bench_shot(const char *name) {
+    shot(name);
+    overflow_check(lv_layer_top());
+    rings_fit(lv_layer_top());
+}
+
+/* No manual reconnects. The scheduler owns every session from the first Start to the results. */
+static void bench_complete(bool full, const config_t *saved) {
+    const bench_state_t *s = app_bench_state();
+    int count = full ? 64 : 8;
+    bool ok = s->count == count && bench_matrix(full, s->row);
+    for (int i = 0; i < count && ok; ++i) {
+        const bench_row_t *r = &s->row[i];
+        ok = s->index == i && s->done == i && s->phase == BENCH_CONNECT && bench_local("192.0.2.55") &&
+             app_conn_state() == CONN_CONNECTING && bench_sticks(0, 0);
+        bench_advance(3000);
+        ok = ok && s->phase == BENCH_WARM && app_conn_state() == CONN_STREAMING && !input_streaming() &&
+             !session_sleep() && bench_sticks(0, 0);
+        bench_advance(5000);
+        ok = ok && s->phase == BENCH_WARM && !r->windows && bench_sticks(0, 0);
+        bench_advance(5000);
+        ok = ok && s->phase == BENCH_MEASURE && !r->windows && !r->sample_ms &&
+             !memcmp(config_get(), saved, sizeof(*saved));
+        /* The first cycle starts afresh on every round. Full leaves both switches off. */
+        ok = bench_cycle(!full, !full) && ok;
+        bench_advance(5000);
+        ok = ok && r->windows == 1 && r->sample_ms == 10000 && s->phase == BENCH_MEASURE;
+        if (!full && !i) {
+            bench_shot("lab-bench-run");
+            expect(find_visible_part(lv_layer_top(), "Measuring") && find_visible_text(lv_layer_top(), "Move + Pan"),
+                   "the live strip names the measurement phase and enabled sticks");
+        }
+        bench_advance(5000);
+        bench_advance(5000);
+        ok = ok && r->windows == 2 && r->sample_ms == 20000 && s->phase == BENCH_MEASURE;
+        bench_advance(5000);
+        bench_advance(4000);
+        ok = ok && bench_sticks(full ? 0 : 16384, full ? 0 : 16384);
+        bench_advance(1000);
+        ok = ok && s->done == i + 1 && s->passed == s->done && r->result == BENCH_OK && r->windows == 3 &&
+             r->sample_ms == 30000 && r->fps == 60 && r->accepted_fps == 60 &&
+             r->mbps == r->stream.bitrate_kbps / 1000 && r->delay_ms == (r->adaptive ? 150 : 100) && !r->gaps &&
+             !r->rejects && !r->skips && !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE &&
+             bench_sticks(0, 0);
+        if (i + 1 < count) {
+            bench_advance(4999);
+            ok = ok && s->phase == BENCH_PAUSE && !session_active_host() && bench_sticks(0, 0);
+            bench_advance(1);
+        }
+        if (!ok) printf("Benchmark mismatch at round %d, phase %d, windows %u\n", i + 1, s->phase, r->windows);
+    }
+    expect(ok && s->phase == BENCH_END && s->passed == count && !app_bench_running() && !bench_move_enabled() &&
+               !bench_pan_enabled() && !memcmp(config_get(), saved, sizeof(*saved)),
+           full ? "Full completes all 64 profiles without movement or settings changes"
+                : "Quick completes eight LAN profiles with two sticks, warm-up excluded and a 5 s reconnect delay");
+    if (app_bench_running()) app_bench_cancel();
+    pump(750);
+    expect(ui_bench_visible() && find_visible_part(lv_layer_top(), "Benchmark results") &&
+               find_visible_part(lv_layer_top(), "BEST MEASURED") &&
+               find_visible_text(lv_layer_top(), full ? "Page 1 / 8" : "Page 1 / 1") && app_host(app_selected()) &&
+               app_host(app_selected())->state == HOST_READY,
+           "results appear automatically and disconnect leaves the simulated PS5 awake");
+    bench_shot(full ? "lab-bench-full" : "lab-bench-result");
+}
+
+static void test_benchmark(void) {
+    /* Independent test data. No codec or engine gets a built-in advantage. */
+    bench_state_t ranked = { .count = 8 };
+    int order[BENCH_COUNT];
+    for (int i = 1; i < 8; ++i) {
+        bench_profile(i, false, &ranked.row[i]);
+        ranked.row[i].result = BENCH_OK;
+        ranked.row[i].gaps_min = 2;
+        ranked.row[i].accepted_fps = 59.5;
+        ranked.row[i].max_gap_ms = 72;
+    }
+    ranked.row[1].result = BENCH_FAILED;
+    ranked.row[1].gaps_min = 0;
+    ranked.row[2].gaps_min = 4;
+    ranked.row[2].accepted_fps = 60;
+    ranked.row[3].stream.height = 720;
+    ranked.row[4].accepted_fps = 58;
+    ranked.row[5].max_gap_ms = 95;
+    int expected[] = { 6, 7, 5, 3, 4, 2, 1 };
+    expect(bench_rank_rows(&ranked, order) == 7 && !memcmp(order, expected, sizeof(expected)),
+           "the result page sorts by gaps, decoder input, resolution and longest gap, keeping ties stable and failures "
+           "last");
+    ranked.row[7].gaps_min = 0;
+    ranked.row[6].result = BENCH_CANCELLED;
+    expect(bench_rank_rows(&ranked, order) == 7 && order[0] == 7 && order[5] == 1 && order[6] == 6,
+           "a new lowest gap rate changes the top recommendation, cancelled attempts are excluded");
+    expect(BENCH_COUNT == 64 && bench_matrix(true, NULL), "Full covers all 64 distinct video, engine and timing modes");
+    expect(bench_matrix(false, NULL), "Quick covers all eight 1080p60 H.265 20 Mbps combinations");
+    /* Run last, after the empty-list tests, so large clock jumps cannot expire their discovery fixtures. */
+    config_psn_t account = { .linked = true, .account_id = { 0xd3, 0x55 }, .access_token = "simulated" };
+    config_host_t local = { .nickname = "Test PS5",
+                            .addr = "192.0.2.55",
+                            .is_ps5 = true,
+                            .server_mac = { 2, 0, 0, 0, 0, 55 },
+                            .rp_regist_key = { 1 },
+                            .rp_key = { 2 },
+                            .via_psn = true,
+                            .psn_uid = { 3 },
+                            .psn_account_id = { 0xd3, 0x55 },
+                            .prefer_psn = true };
+    config_host_t offline = local;
+    snprintf(offline.nickname, sizeof(offline.nickname), "Offline PS5");
+    snprintf(offline.addr, sizeof(offline.addr), "192.0.2.98");
+    offline.psn_uid[0] = offline.server_mac[5] = 98;
+    offline.prefer_psn = false;
+    config_host_t remote = {
+        .nickname = "Remote PS5", .is_ps5 = true, .via_psn = true, .psn_uid = { 4 }, .psn_account_id = { 0xd3, 0x55 }
+    };
+    bool seeded = !config_host_count() && config_psn_add(&account) >= 0 && config_host_add(&local) &&
+                  config_host_add(&offline) && config_host_add(&remote);
+    expect(seeded, "benchmark fixtures include a PSN-only console and two LAN consoles with a PSN route");
+    if (!seeded) return;
+    config_get()->lab.route = LAB_AUTO;
+    config_get()->lab.core = false;
+    config_get()->session.sleep_on_disconnect = true;
+    const session_pad_t neutral = { 0 };
+    session_set_pad(&neutral); /* discard the previous simulation's last pad sample */
+    config_t saved;
+    memcpy(&saved, config_get(), sizeof(saved));
+    struct stat before, after;
+    bool saved_file = !stat(config_path(), &before);
+    app_init(ui_app_changed);
+    ui_app_changed(APP_CHANGED_HOSTS);
+    pump(800);
+    app_select(find_host(false, true));
+    expect(app_bench_unavailable() && !app_bench_start(false) && !session_active_host(),
+           "PSN-only consoles cannot start a LAN test");
+    app_select(0);
+    expect(!app_bench_unavailable() && app_host(0) && app_host(0)->route == ROUTE_PSN,
+           "a saved PSN preference does not hide a valid LAN pairing");
+    tap(365, 75);
+    for (int i = 0; i < 5; ++i) key(SDLK_RIGHT);
+    for (int i = 0; i < 8; ++i) key(SDLK_DOWN);
+    expect(home_index() == SET_LAB && home_item() == 14, "Down from Logging reaches Stream benchmark");
+    key(SDLK_RETURN);
+    expect(ui_bench_visible() && !app_bench_running() && !bench_move_enabled() && !bench_pan_enabled(),
+           "opening the benchmark starts neither a session nor controller movement");
+    if (!ui_bench_visible()) return;
+    bench_shot("lab-bench-setup");
+    key(SDLK_DOWN);
+    key(SDLK_RETURN);
+    expect(bench_move_enabled() && !bench_pan_enabled(), "OK toggles the left stick alone");
+    key(SDLK_RIGHT);
+    key(SDLK_RETURN);
+    expect(bench_pan_enabled() && bench_move_enabled(), "the right stick can run with the left stick");
+    key(SDLK_DOWN);
+    key(SDLK_RETURN);
+    bench_complete(false, &saved);
+    key(SDLK_ESCAPE);
+    key(SDLK_ESCAPE);
+    expect(!ui_bench_visible(), "Back returns through setup to Lab");
+    tap(510, 998);
+    expect(ui_bench_visible(), "the Lab benchmark is also reachable by touch");
+    key(SDLK_RIGHT);
+    bench_shot("lab-bench-selected");
+    key(SDLK_DOWN);
+    key(SDLK_DOWN);
+    key(SDLK_RETURN);
+    bench_complete(true, &saved);
+    key(SDLK_RIGHT);
+    expect(find_visible_text(lv_layer_top(), "Page 2 / 8") && find_visible_text(lv_layer_top(), "#9"),
+           "Right opens the second page of ranked runs");
+    bench_shot("lab-bench-next");
+    tap(225, 970);
+    expect(find_visible_text(lv_layer_top(), "Page 1 / 8") && find_visible_text(lv_layer_top(), "#1"),
+           "Previous by touch returns to the top-ranked profile");
+    tap(1695, 970);
+
+    const bench_state_t *s = app_bench_state();
+    for (int side = 0; side < 2; ++side) {
+        tap(500, 275);
+        tap(side ? 1370 : 500, 660);
+        expect(bench_move_enabled() == !side && bench_pan_enabled() == !!side, "touch enables only the chosen stick");
+        tap(280, 970);
+        bench_advance(3000);
+        bool idle = s->phase == BENCH_WARM && bench_sticks(0, 0);
+        bench_advance(10000);
+        expect(idle && s->phase == BENCH_MEASURE && bench_cycle(!side, side), "only the chosen X axis moves");
+        bench_advance(500);
+        bool moved = bench_sticks(side ? 0 : -16384, side ? -16384 : 0);
+        if (side) tap(1660, 945);
+        else key(SDLK_ESCAPE);
+        expect(moved && s->phase == BENCH_END && !s->done && s->row[0].result == BENCH_CANCELLED &&
+                   find_visible_text(lv_layer_top(), "No completed run to recommend") && !bench_move_enabled() &&
+                   !bench_pan_enabled() && bench_sticks(0, 0) && !session_active_host(),
+               side ? "Cancel test by touch releases the right stick" : "Back during a run releases the left stick");
+        if (!side) bench_shot("lab-bench-cancel");
+        tap(1695, 970);
+    }
+    key(SDLK_ESCAPE);
+    pump(800);
+    expect(!ui_bench_visible() && app_host(0) && app_host(0)->state == HOST_READY && app_host(0)->route == ROUTE_PSN,
+           "cancellation keeps the PS5 awake and the saved PSN preference intact");
+
+    app_select(1);
+    bool local_only = app_host(1) && app_host(1)->psn && app_host(1)->lan && app_bench_start(false);
+    for (int i = 0; i < 3 && local_only; ++i) {
+        local_only = s->phase == BENCH_CONNECT && bench_local("192.0.2.98");
+        bench_advance(1000);
+        local_only = local_only && s->row[i].result == BENCH_FAILED && !session_active_host() && !app_psn_offer();
+        if (i < 2) bench_advance(5000);
+    }
+    expect(local_only && s->phase == BENCH_END && s->done == 3 && !s->passed && app_conn_state() == CONN_IDLE,
+           "three unreachable LAN sessions stop the test without PSN fallback or a permission prompt");
+    expect(saved_file && !stat(config_path(), &after) && before.st_ino == after.st_ino &&
+               before.st_dev == after.st_dev && !memcmp(&saved, config_get(), sizeof(saved)) && config_host(0) &&
+               config_host(0)->prefer_psn,
+           "benchmarks preserve the settings, route and saved configuration file");
 }
 
 int main(int argc, char **argv) {
@@ -3996,6 +4270,7 @@ int main(int argc, char **argv) {
     pump(100);
     expect(!app_update_version()[0], "an older release is no update");
 
+    test_benchmark();
     printf("== %d failure(s)\n", g_fail);
     return g_fail ? 1 : 0;
 }

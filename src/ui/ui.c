@@ -6,6 +6,7 @@
 
 #include "../chiaki/session.h"
 #include "../log.h"
+#include "benchmark_ui.h"
 #include "controls.h"
 #include "dialog.h"
 #include "home.h"
@@ -40,11 +41,15 @@ static void overlay_apply_ex(bool home_fade) {
     if (streaming) lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, 0);
     else lv_obj_remove_local_style_prop(scr, LV_STYLE_BG_OPA, 0);
     home_show(!streaming && !g_covered, home_fade);
-    input_set_streaming(streaming && !g_overlay);
+    input_set_streaming(streaming && !g_overlay && !ui_bench_visible());
 }
 static void overlay_apply(void) { overlay_apply_ex(true); }
 
 void ui_overlay_toggle(void) {
+    if (ui_bench_visible()) {
+        ui_bench_back();
+        return;
+    }
     if (app_conn_state() != CONN_STREAMING) return;
     if (g_overlay && app_stream_settings_pending()) {
         /* closing the menu with edited video settings: they only apply to a new session */
@@ -103,6 +108,10 @@ void ui_app_changed(app_change_t what) {
 /* Back, one level: a dialog cancels, Add a console steps back; over the stream the menu closes
  * or opens; else Home steps back. False only at Home's top level. */
 bool ui_back(void) {
+    if (ui_bench_visible()) {
+        ui_bench_back();
+        return true;
+    }
     if (ui_dialog_active()) {
         ui_dialog_back();
         return true;
@@ -127,6 +136,10 @@ void ui_pad_shift(void) {
 /* L1/R1: Home's sections; over the stream menu they change the focused card */
 void ui_tab_step(int dir, const char *button) {
     (void)button;
+    if (ui_bench_visible()) {
+        ui_bench_key(dir < 0 ? LV_KEY_LEFT : LV_KEY_RIGHT);
+        return;
+    }
     if (ui_register_active() || ui_dialog_active()) return;
     if (app_conn_state() == CONN_STREAMING) {
         if (g_overlay) stream_menu_adjust(dir);
@@ -140,7 +153,7 @@ void ui_set_pad_state(pad_state_t state) {
     stream_menu_refresh(); /* the Change hint names L1/R1 or the remote's Up/Down */
 }
 
-lv_obj_t *ui_scroll_fallback(void) { return home_scroll_target(); }
+lv_obj_t *ui_scroll_fallback(void) { return ui_bench_visible() ? NULL : home_scroll_target(); }
 
 lv_group_t *ui_group(void) { return g_group; }
 
@@ -151,7 +164,8 @@ static void sink_key_cb(lv_event_t *e) {
     uint32_t k = lv_event_get_key(e);
     lv_indev_t *in = lv_indev_get_act();
     if (in && lv_indev_get_type(in) == LV_INDEV_TYPE_KEYPAD) lv_indev_wait_release(in);
-    if (ui_dialog_active()) ui_dialog_key(k);
+    if (ui_bench_visible()) ui_bench_key(k);
+    else if (ui_dialog_active()) ui_dialog_key(k);
     else if (ui_register_active()) ui_register_key(k);
     else if (app_conn_state() == CONN_STREAMING) stream_menu_key(k);
     else home_key(k);

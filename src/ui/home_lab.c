@@ -4,6 +4,7 @@
 #include "../app.h"
 #include "../config/config.h"
 #include "../log.h"
+#include "benchmark_ui.h"
 #include "controls.h"
 #include "dialog.h"
 #include "motion.h"
@@ -26,6 +27,7 @@
 #define LAB_CHOICE_W 206
 #define LAB_IDLE_OPA 18
 #define LAB_FOCUS_MS 130
+#define LAB_TEST_H   46
 
 /* Column-major order. The last button resets both columns. */
 enum {
@@ -45,7 +47,9 @@ enum {
     RESTORE,
     LAB_COUNT
 };
-#define LAB_ROWS (LAB_COUNT / 2)
+#define LAB_ROWS   (LAB_COUNT / 2)
+#define LAB_TEST_Y (LAB_GRID_Y + LAB_ROWS * (LAB_H + LAB_GAP))
+enum { LAB_TEST = LAB_COUNT };
 _Static_assert(ROUTE == LAB_ROWS && LAB_COUNT % 2 == 0, "Lab needs two equal columns");
 
 static const char *const g_routes[] = { "Auto", "LAN only", "Prefer LAN", "PSN only" };
@@ -91,11 +95,20 @@ typedef struct {
 
 static struct {
     lab_cell_t cell[LAB_COUNT];
-    lv_obj_t *heading, *detail, *scope, *status, *hint;
+    lv_obj_t *heading, *detail, *scope, *status, *hint, *test;
     int focus;
 } g_lab;
 
 static void lab_help(int i) {
+    if (i == LAB_TEST) {
+        lv_label_set_text_static(g_lab.hint, "OK / Cross   Open");
+        lv_label_set_text_static(g_lab.scope, "TEST MODE");
+        lv_label_set_text_static(g_lab.heading, "Stream benchmark");
+        lv_label_set_text_static(g_lab.detail,
+                                 "Compare both engines on your local network. Choose a quick or full "
+                                 "test, or review your last results. No test starts until you press Start.");
+        return;
+    }
     const bool choice = i == ENGINE || i == ROUTE || i == REORDER;
     const char *action = i < 0          ? "Down   Enter Lab"
                          : i == RESTORE ? "OK / Cross   Review"
@@ -163,7 +176,7 @@ void home_lab_build(lv_obj_t *panel) {
                                [FEEDBACK] = &lab->feedback,       [AUDIO] = &lab->audio_fec,
                                [VIDEO] = &lab->recovery,          [UDP] = &lab->udp_exact };
     lv_obj_set_y(panel, LAB_TOP);
-    lv_obj_set_height(panel, LAB_GRID_Y + LAB_ROWS * (LAB_H + LAB_GAP) - LAB_GAP);
+    lv_obj_set_height(panel, LAB_TEST_Y + LAB_TEST_H);
     g_lab.focus = -1;
     build_help(panel);
     const char *const headers[] = { "PLAYBACK & MONITORING", "CONNECTION & RECOVERY" };
@@ -175,6 +188,14 @@ void home_lab_build(lv_obj_t *panel) {
     g_lab.status = ctl_label(panel, FONT_CAPTION, COL_SUBTLE, "");
     lv_obj_align(g_lab.status, LV_ALIGN_TOP_RIGHT, -3, LAB_HEAD_Y);
     for (int i = 0; i < LAB_COUNT; i++) build_cell(panel, i, flags[i]);
+    g_lab.test = ctl_rect(panel, LAB_W, LAB_TEST_H, R_MD, COL_PSN_DEEP, LV_OPA_60);
+    lv_obj_set_y(g_lab.test, LAB_TEST_Y);
+    ctl_outline(g_lab.test, 3, 2);
+    lv_obj_t *tag = ctl_label(g_lab.test, FONT_CAPTION, COL_PSN_HI, "TEST MODE");
+    lv_obj_set_style_text_letter_space(tag, 2, 0);
+    lv_obj_align(tag, LV_ALIGN_LEFT_MID, LAB_PAD, 0);
+    lv_obj_center(ctl_label(g_lab.test, FONT_BODY, COL_TEXT, "Stream benchmark"));
+    lv_obj_align(ctl_label(g_lab.test, FONT_BODY, COL_TEXT, LV_SYMBOL_RIGHT), LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
     home_lab_refresh();
 }
 
@@ -200,6 +221,10 @@ void home_lab_refresh(void) {
 
 void home_lab_focus(int row) {
     if (g_lab.focus == row) return;
+    if (row == LAB_TEST || g_lab.focus == LAB_TEST) {
+        motion_to(g_lab.test, MO_OUTLINE_OPA, row == LAB_TEST ? LV_OPA_COVER : LV_OPA_TRANSP, LAB_FOCUS_MS, 0, NULL);
+        motion_to(g_lab.test, MO_BG_OPA, row == LAB_TEST ? LV_OPA_COVER : LV_OPA_60, LAB_FOCUS_MS, 0, NULL);
+    }
     for (int i = 0; i < LAB_COUNT; i++) {
         if (i != row && i != g_lab.focus) continue;
         motion_to(g_lab.cell[i].box, MO_OUTLINE_OPA, i == row ? LV_OPA_COVER : LV_OPA_TRANSP, LAB_FOCUS_MS, 0, NULL);
@@ -222,6 +247,15 @@ static void restore_lab(void *user) {
 
 bool home_lab_key(int *row, uint32_t key) {
     int i = *row;
+    if (i == LAB_TEST) {
+        if (key == LV_KEY_UP) *row = LOGGING;
+        else if (key == LV_KEY_ENTER) ui_bench_open();
+        return true;
+    }
+    if (key == LV_KEY_DOWN && i == LOGGING) {
+        *row = LAB_TEST;
+        return true;
+    }
     if (key == LV_KEY_UP) {
         if (i % LAB_ROWS == 0) return false;
         --*row;
@@ -248,6 +282,10 @@ bool home_lab_key(int *row, uint32_t key) {
 }
 
 int home_lab_tap(lv_coord_t x, lv_coord_t y) {
+    if (ui_tap_hit(g_lab.test, x, y)) {
+        ui_bench_open();
+        return LAB_TEST;
+    }
     for (int i = 0; i < LAB_COUNT; ++i) {
         if (!ui_tap_hit(g_lab.cell[i].box, x, y)) continue;
         home_lab_key(&i, LV_KEY_ENTER); /* Restore still opens its confirmation dialog. */

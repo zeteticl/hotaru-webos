@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.4
+# Hotaru Lab X2 · 0.5.5
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -10,6 +10,53 @@ Uninstalling or clearing data can erase the pairing and the local backup. An upd
 require pairing again. On first launch with a saved configuration, X2 makes and checks a private
 copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
 Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
+
+## Stream benchmark in 0.5.5
+
+Select a local, PIN-paired PS5 on Home. Turn it on, sign in and prepare a safe
+single-player scene. Open **Settings > Lab > Stream benchmark** below Log stream
+metrics. Nothing connects until you select **Start quick test** or **Start full test**.
+Each run establishes a separate LAN session with the same PS5. No PSN fallback, wake
+request or rest-mode request is made by the test. Allow extra time for reconnects.
+
+| Test | Video requests | Runs | Time before connection overhead |
+|---|---|---:|---:|
+| Quick | 1080p60, H.265, 20 Mbps | 8 | about 6 min |
+| Full | 720p60 and 1080p60, H.264 and H.265, 10 and 20 Mbps | 64 | about 48 min |
+
+For each video request, the two engines alternate across all combinations of improved
+frame pacing off/on and fixed 100 ms/automatic 150–200 ms smoothing. Other Lab options
+stay as configured where supported. The benchmark uses temporary settings. It never
+overwrites your chosen engine, saved stream profile or preferred connection route.
+
+**Optional movement**. Left stick (Move) and Right stick (Pan) are independent and
+start off. Games can assign different actions to these sticks. Avoid online play,
+menus and unsafe locations. For camera testing, try the right stick alone first.
+During each measured 30 seconds an enabled stick centres for 0.5 s, moves left at half
+travel for 2 s, centres for 0.5 s and moves right for 2 s. The cycle repeats six times.
+The app sends no game buttons or vertical stick movement. Back or **Cancel test** ends
+the run and releases the sticks. App focus loss also cancels the test. Both switches
+reset when testing ends.
+
+The first complete 10-second interval warms up playback. Three more intervals supply
+the measurements. The app waits 5 seconds after disconnecting before the next run.
+A missing interval, invalid video sample or failed connection cannot win. Three
+consecutive failures or a console passcode request stop the test.
+
+**Results** appear automatically. Left and Right change pages. Back returns to setup.
+**View last results** keeps the most recent report available until you start a new test
+or quit the app. The recommendation is advisory and never changes settings.
+
+- Gaps/min counts intervals of at least 50 ms between successful submissions to the
+  TV's decoder, multiplied by 60 and divided by measured seconds. Fewer wins.
+- Ties favour more accepted submissions per second, then 1080p and a smaller
+  maximum gap. Exact ties keep test order. Incomplete attempts have no rank.
+- RX Mbps is received video bytes times eight divided by measured seconds and one
+  million. The requested settings and received payload can differ. Accepted fps counts
+  decoder input and may include headers. Neither figure measures displayed frames,
+  input latency or visual detail. Scene changes and varying Wi-Fi conditions can
+  influence a comparison. Verify the recommendation in a normal extended session,
+  especially if blur usually takes several minutes to appear.
 
 ## Changes in 0.5.4
 
@@ -54,7 +101,7 @@ unavailable FEC and IDR counts as n/a in the log. Pacing resets count restarts o
 
 ## One Lab screen
 
-Open **Settings > Lab** and press Down. All 14 controls are visible. Use the arrows to move between rows
+Open **Settings > Lab** and press Down. The 14 controls and the Stream benchmark button fit on one screen. Use the arrows to move between rows
 and columns. Press OK on the remote or Cross on the controller to cycle a value or toggle a switch.
 The upper card explains the selected setting. Back returns to the Lab tile.
 

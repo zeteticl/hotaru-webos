@@ -1,0 +1,62 @@
+/* benchmark_pan.c - optional, time-limited horizontal stick motion for LAN trials. */
+#include "benchmark.h"
+#include "chiaki/session.h"
+#include <SDL.h>
+
+enum { HALF_CYCLE_MS = 2500, REST_MS = 500, AXIS = 16384, LIMIT_MS = 30000, REFRESH_MS = 50 };
+static struct {
+    bool pan, move, active;
+    int index;
+    Uint32 start, last;
+    int16_t left, right;
+} motion;
+
+void bench_pan_neutral(void) {
+    if (!motion.active) return;
+    const session_pad_t idle = { 0 };
+    session_set_pad(&idle);
+    motion.active = false;
+    motion.left = motion.right = 0;
+}
+
+void bench_pan_set(bool enabled) {
+    if (enabled && app_bench_running()) return;
+    if (!enabled && motion.pan) bench_pan_neutral();
+    motion.pan = enabled;
+}
+
+void bench_move_set(bool enabled) {
+    if (enabled && app_bench_running()) return;
+    if (!enabled && motion.move) bench_pan_neutral();
+    motion.move = enabled;
+}
+
+bool bench_pan_enabled(void) { return motion.pan; }
+bool bench_move_enabled(void) { return motion.move; }
+
+void bench_pan_tick(void) {
+    const bench_state_t *b = app_bench_state();
+    if (b->phase != BENCH_MEASURE || (!motion.pan && !motion.move)) {
+        bench_pan_neutral();
+        return;
+    }
+    Uint32 now = SDL_GetTicks();
+    if (!motion.active || motion.index != b->index) {
+        bench_pan_neutral();
+        motion.active = true;
+        motion.index = b->index;
+        motion.start = now;
+        motion.last = now - REFRESH_MS;
+    }
+    Uint32 elapsed = now - motion.start;
+    /* Six cycles in 30 s, with a half second at centre before each change.
+     * Use a neutral state after 30 s even if the final report is delayed. */
+    int16_t x = 0;
+    if (elapsed < LIMIT_MS && elapsed % HALF_CYCLE_MS >= REST_MS) x = (elapsed / HALF_CYCLE_MS) % 2 ? AXIS : -AXIS;
+    session_pad_t pad = { .left_x = motion.move ? x : 0, .right_x = motion.pan ? x : 0 };
+    if (motion.left == pad.left_x && motion.right == pad.right_x && now - motion.last < REFRESH_MS) return;
+    motion.left = pad.left_x;
+    motion.right = pad.right_x;
+    motion.last = now;
+    session_set_pad(&pad);
+}

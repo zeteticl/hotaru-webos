@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 0.5.4
+# Hotaru Lab X2 · 0.5.5
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -18,6 +18,16 @@
 PlayStation Remote Play for LG webOS TVs. A native app built on [chiaki-ng](https://github.com/streetpea/chiaki-ng)'s
 libchiaki that streams a PS5 or PS4 to the TV with hardware decoding, played with a DualShock 4 and driven by the
 TV remote or the controller.
+
+### Compare playback modes on a local PS5
+
+Open **Settings > Lab > Stream benchmark** to compare 8 playback modes or 64 video and
+playback combinations. Each trial reconnects to the same PIN-paired PS5. Both movement
+switches start off. Select a safe single-player scene before enabling either stick.
+See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark-in-055).
+Results suggest settings without applying them. The preview uses simulated data.
+
+![Benchmark setup with independent stick controls](screenshots/benchmark-x2.png)
 
 ### One Lab screen for both engines
 

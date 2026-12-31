@@ -20,6 +20,8 @@
 #endif
 
 #include "app.h"
+#include "benchmark.h"
+#include "ui/benchmark_ui.h"
 #include "config/config.h"
 #ifdef HOTARU_HAVE_CORE
 #include "config/upgrade.h"
@@ -140,10 +142,16 @@ static void poll_sdl(void) {
     while (SDL_PollEvent(&e)) {
         probe_sdl_event(&e);
         ui_tap_event(&e);
+        if (app_bench_running() && (e.type == SDL_APP_WILLENTERBACKGROUND ||
+                                    (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+                                                                   e.window.event == SDL_WINDOWEVENT_HIDDEN)))) {
+            app_bench_cancel();
+        }
         if (e.type == SDL_QUIT) {
             log_msg("sdl QUIT");
             /* over a running stream, Back/Home opens the menu instead of quitting */
-            if (app_conn_state() == CONN_STREAMING) ui_overlay_toggle();
+            if (app_bench_running()) app_bench_cancel();
+            else if (app_conn_state() == CONN_STREAMING) ui_overlay_toggle();
             else app_quit();
         } else if (e.type == SDL_TEXTINPUT) input_remote_text(e.text.text);
         else if (e.type == SDL_KEYDOWN) {
@@ -244,15 +252,16 @@ int main(int argc, char **argv) {
         poll_sdl();
         input_tick();
         app_tick();
+        ui_bench_tick();
         /* while streaming the NDL video plane shows through the app surface; the LVGL UI is
          * drawn only for the overlay menu, repainted all the time, and for the low-battery pill, drawn
          * once when it changes (nothing when neither shows) */
         bool streaming = app_conn_state() == CONN_STREAMING;
         display_set_video(streaming);
-        bool monitor = ui_perf_tick(streaming);
+        bool monitor = ui_perf_tick(streaming && !ui_bench_visible());
         batt_notice_tick(streaming); /* a low-battery pill over the stream, a few seconds at a time */
         display_set_repaint(ui_overlay_open());
-        display_set_draw(!streaming || monitor || ui_overlay_open() || batt_notice_visible());
+        display_set_draw(!streaming || monitor || ui_bench_visible() || ui_overlay_open() || batt_notice_visible());
         bool probing = log_probe_on();
         Uint64 t0 = probing ? SDL_GetPerformanceCounter() : 0;
         lv_timer_handler();

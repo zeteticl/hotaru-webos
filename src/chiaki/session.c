@@ -9,6 +9,7 @@
 
 #ifndef HOTARU_HAVE_LIBCHIAKI
 
+#include "bench_session.h"
 #include <SDL.h>
 #include <math.h>
 #include <stdio.h>
@@ -59,6 +60,7 @@ void session_set_login_pin(const char *pin) {
 /* ---------- session event queue + the simulated session (see session.h) ---------- */
 
 #define SIM_SESSION_MS     3000 /* simulated handshake length while libchiaki is missing */
+#define SIM_BENCH_MS       10000u
 #define SIM_UNREACHABLE_MS 1000 /* a ".98" console gives up this soon on the local network */
 #define SESS_QUEUE         16
 
@@ -72,6 +74,8 @@ static struct {
     int progress;
     config_host_t host;
     stream_settings_t stream;
+    bool bench;
+    lab_settings_t bench_lab;
 } g_session;
 
 static void lock_init(void) { /* main thread, before any libchiaki thread can exist */
@@ -124,6 +128,7 @@ static void sim_session_step(void) {
 bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     lock_init();
     if (g_session.active || !host || !stream) return false;
+    g_session.bench = false;
     const char *refused = getenv("HOTARU_SIM_MEDIA_REFUSED");
     if (refused && !strcmp(refused, "1")) {
         session_event_t ev = { .type = SESSION_EV_QUIT, .media_refused = true, .reason = SESSION_MEDIA_REFUSED_WHY };
@@ -143,11 +148,50 @@ bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     return true;
 }
 
+bool session_bench_available(void) { return true; }
+
+bool session_start_bench(const config_host_t *host, const stream_settings_t *stream, const lab_settings_t *lab) {
+    if (!host || !host->is_ps5 || !host->addr[0] || !stream || !lab) return false;
+    config_host_t local = *host;
+    local.via_psn = false;
+    if (!session_start(&local, stream)) return false;
+    if (g_session.active) { /* a simulated decoder refusal only queues a quit */
+        g_session.bench = true;
+        g_session.bench_lab = *lab;
+        g_session.bench_lab.route = LAB_LAN_ONLY;
+    }
+    return true;
+}
+
+bool session_bench_window(bench_window_t *out) {
+    if (!out) return false;
+    *out = (bench_window_t){ 0 };
+    if (!g_session.active || !g_session.bench || !g_session.connected_sent || g_session.quit_sent) return false;
+    uint32_t elapsed = SDL_GetTicks() - g_session.start;
+    unsigned id = elapsed < SIM_SESSION_MS ? 0 : (elapsed - SIM_SESSION_MS) / SIM_BENCH_MS;
+    if (!id) return false;
+    /* Synthetic steady cadence, identical for either backend. No simulated engine advantage. */
+    const stream_settings_t *stream = &g_session.stream;
+    unsigned fps = stream->fps >= 60 ? 60 : 30;
+    unsigned frames = fps * SIM_BENCH_MS / 1000;
+    *out = (bench_window_t){ .id = id,
+                             .ms = SIM_BENCH_MS,
+                             .frames = frames,
+                             .accepted = frames,
+                             .bytes = (uint64_t)stream->bitrate_kbps * SIM_BENCH_MS / 8,
+                             .max_gap_ms = (int)((1000 + fps - 1) / fps),
+                             .delay_ms = g_session.bench_lab.adaptive ? 150 : stream->smooth_ms,
+                             .core = g_session.bench_lab.core };
+    return true;
+}
+
 void session_stop(void) {
     /* A cancelled attempt must not deliver its queued refusal to the next session. */
     if (g_lock) SDL_LockMutex(g_lock);
     g_sess_head = g_sess_tail;
     if (g_lock) SDL_UnlockMutex(g_lock);
+    g_session.bench = false;
+    g_session.bench_lab = (lab_settings_t){ 0 };
     if (!g_session.active) return;
     log_msg("session: simulated stop with %s", g_session.host.nickname);
     g_session.active = false;
@@ -261,7 +305,7 @@ bool session_wakeup(const config_host_t *host) {
 
 /* the session asks its console to go to rest: discovery then hears it in standby until woken */
 bool session_sleep(void) {
-    if (!g_session.active) return false;
+    if (!g_session.active || g_session.bench) return false;
     log_msg("session: simulated rest request to %s", g_session.host.nickname);
     slept_add(g_session.host.addr);
     if (g_session.host.addr[0]) woken_remove(g_session.host.addr);

@@ -56,6 +56,7 @@
 
 #include "../input/haptic.h"
 #include "../input/input.h"
+#include "bench_session.h"
 #include "lab_metrics.h"
 #include "socket_drops.h"
 #ifdef HOTARU_HAVE_CORE
@@ -118,6 +119,22 @@ static const char *motion_jumped(const session_pad_t *pad) {
 
 static config_host_t g_host;
 static bool g_using_core; /* session owner, main thread only */
+/* Only the main thread selects a profile and reads completed intervals. The
+ * feeders use the existing atomic playback snapshot and locked counters. */
+static const char *const g_lab_vars[] = { "HOTARU_LAB_FEEDBACK", "HOTARU_LAB_AUDIO_FEC", "HOTARU_LAB_REORDER" };
+enum { LAB_VAR_COUNT = sizeof(g_lab_vars) / sizeof(g_lab_vars[0]) };
+static struct {
+    bool active;
+    stream_settings_t stream;
+    lab_settings_t lab;
+    bench_window_t window;
+    unsigned previous_restarts;
+    char *saved_env[LAB_VAR_COUNT];
+} g_bench;
+
+static const lab_settings_t *active_lab(void) { return g_bench.active ? &g_bench.lab : &config_get()->lab; }
+static int active_smooth_ms(void) { return g_bench.active ? g_bench.stream.smooth_ms : config_get()->stream.smooth_ms; }
+
 #ifdef HOTARU_HAVE_CORE
 static const session_core_api_t *g_core;
 #endif
@@ -281,13 +298,14 @@ static struct {
     session_socket_t socket_id;
     unsigned report_id;
     uint32_t since_ms;
+    bool window_started;
     unsigned frames, frames_lost, recovered, fec_failures, idr_requests;
     uint64_t bytes;
-    uint32_t last_frame_ms;                /* arrival of the previous frame */
-    unsigned gap_max_ms;                   /* the longest wait between two frames arriving */
-    unsigned push_max_ms;                  /* the longest NDL_DirectVideoPlay call */
-    int vbuf_max, abuf_max_ms;             /* NDL's render queue (frames) and unplayed audio, -1 unknown */
-    unsigned video_rejects, audio_rejects; /* NDL API failures, not hardware decode completion */
+    uint32_t last_frame_ms;    /* arrival of the previous frame */
+    unsigned gap_max_ms;       /* the longest wait between two frames arriving */
+    unsigned push_max_ms;      /* the longest NDL_DirectVideoPlay call */
+    int vbuf_max, abuf_max_ms; /* NDL's render queue (frames) and unplayed audio, -1 unknown */
+    unsigned video_accepted, video_rejects, audio_rejects; /* NDL calls, not hardware decode completion */
     bool have_accepted;
     uint32_t last_accepted_ms; /* retained across report windows, reset by media_begin */
     int accepted_submit_gap_max;
@@ -320,9 +338,9 @@ static SDL_atomic_t g_av_delay_ms; /* the video delay the pacer adds right now, 
 enum { PACE_LIMIT = 511, PACE_AUTO = 512, PACE_IMPROVED = 1024 };
 static SDL_atomic_t g_pace;
 static void sync_playback(void) {
-    const config_t *c = config_get();
+    const lab_settings_t *lab = active_lab();
     int bits =
-        (c->stream.smooth_ms & PACE_LIMIT) | (c->lab.adaptive ? PACE_AUTO : 0) | (c->lab.improved ? PACE_IMPROVED : 0);
+        (active_smooth_ms() & PACE_LIMIT) | (lab->adaptive ? PACE_AUTO : 0) | (lab->improved ? PACE_IMPROVED : 0);
     if (SDL_AtomicGet(&g_pace) != bits) SDL_AtomicSet(&g_pace, bits);
 }
 static bool g_audio_refill = true; /* audio feeder thread: build the queue up before playing */
@@ -334,6 +352,7 @@ static void video_submission_locked(bool accepted, uint32_t now) {
         ++g_stats.video_rejects;
         return;
     }
+    ++g_stats.video_accepted;
     if (g_stats.have_accepted) {
         uint32_t delta = now - g_stats.last_accepted_ms;
         int gap = delta > INT_MAX ? INT_MAX : (int)delta;
@@ -702,10 +721,16 @@ static const session_event_t g_media_refused = { .type = SESSION_EV_QUIT,
 typedef enum { BEGIN_OK, BEGIN_FAILED, BEGIN_MEDIA_REFUSED } begin_t;
 
 /* Both failures leave libchiaki finalised. media_end requires a successful media_begin. */
-static begin_t session_begin(const stream_settings_t *stream) {
+static begin_t session_begin(const stream_settings_t *stream, bool require_feeders) {
     if (!media_begin(stream)) {
         chiaki_session_fini(&g_session);
         return BEGIN_MEDIA_REFUSED;
+    }
+    /* Inline fallback bypasses the pacer. Never score such a run against Core. */
+    if (require_feeders && (!g_video_feed || !g_audio_feed)) {
+        chiaki_session_fini(&g_session);
+        media_end();
+        return BEGIN_FAILED;
     }
     ChiakiAudioSink sink = { .user = NULL, .header_cb = audio_header_cb, .frame_cb = audio_frame_cb };
     chiaki_session_set_audio_sink(&g_session, &sink);
@@ -749,7 +774,7 @@ static bool session_start_lan(const config_host_t *host, const stream_settings_t
         log_event(LOG_ERR, "NET", "chiaki_session_init failed: %s", chiaki_error_string(err));
         return false;
     }
-    begin_t begun = session_begin(stream);
+    begin_t begun = session_begin(stream, g_bench.active);
     if (begun == BEGIN_MEDIA_REFUSED) {
         sess_push(&g_media_refused);
         return true;
@@ -860,7 +885,7 @@ static int psn_conn_thread(void *data) {
         conn_failf("Could not initialise the session (%s)", chiaki_error_string(err));
         goto done;
     }
-    begin_t begun = session_begin(&job->stream);
+    begin_t begun = session_begin(&job->stream, false);
     if (begun == BEGIN_MEDIA_REFUSED) {
         media_refused = true;
         goto done;
@@ -1113,13 +1138,53 @@ static bool start_core(const config_host_t *host, const stream_settings_t *strea
 }
 #endif
 
-bool session_start(const config_host_t *host, const stream_settings_t *stream) {
-    lib_init();
-    if (g_lock) SDL_LockMutex(g_lock);
-    bool busy = g_session_active || g_psn_connect_active;
-    if (g_lock) SDL_UnlockMutex(g_lock);
-    if (busy || !host || !stream) return false;
-    const lab_settings_t *lab = &config_get()->lab;
+bool session_bench_available(void) {
+#if defined(HOTARU_HAVE_CORE) && defined(HOTARU_HAVE_NDL)
+    return ndl_available() && !ndl_h264_only() && session_core_local() != NULL;
+#else
+    return false;
+#endif
+}
+
+/* Lab X reads these process variables while it sets up the connection.
+ * Save their exact state before applying any override, including unset variables. */
+static bool bench_begin(const stream_settings_t *stream, const lab_settings_t *lab) {
+    if (!lab->core) {
+        for (int i = 0; i < LAB_VAR_COUNT; ++i) {
+            const char *value = getenv(g_lab_vars[i]);
+            if (value && !(g_bench.saved_env[i] = strdup(value))) {
+                for (int j = 0; j < i; ++j) free(g_bench.saved_env[j]);
+                memset(&g_bench, 0, sizeof(g_bench));
+                return false;
+            }
+        }
+    }
+    g_bench.active = true;
+    g_bench.stream = *stream;
+    g_bench.lab = *lab;
+    g_bench.lab.route = LAB_LAN_ONLY;
+    return true;
+}
+
+/* Only after the engine and its feeders have stopped, or before they started. */
+static void bench_end(void) {
+    if (!g_bench.active) return;
+    if (!g_bench.lab.core) {
+        for (int i = 0; i < LAB_VAR_COUNT; ++i) {
+            char *value = g_bench.saved_env[i];
+            int rc = value ? SDL_setenv(g_lab_vars[i], value, 1) : unsetenv(g_lab_vars[i]);
+            if (rc) log_event(LOG_ERR, "NET", "Could not restore Lab settings. Restart Hotaru.");
+            free(value);
+        }
+    }
+    memset(&g_bench, 0, sizeof(g_bench));
+    SDL_AtomicSet(&g_av_delay_ms, 0);
+    sync_playback();
+    lab_reset(false);
+}
+
+static bool start_profile(const config_host_t *host, const stream_settings_t *stream) {
+    const lab_settings_t *lab = active_lab();
     sync_playback();
     g_using_core = false;
     lab_reset(!lab->core && lab->recovery);
@@ -1137,17 +1202,53 @@ bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     }
     char wait[12];
     snprintf(wait, sizeof(wait), "%d", lab->reorder_ms);
-    if (SDL_setenv("HOTARU_LAB_FEEDBACK", lab->feedback ? "1" : "0", 1) ||
-        SDL_setenv("HOTARU_LAB_AUDIO_FEC", lab->audio_fec ? "1" : "0", 1) ||
-        SDL_setenv("HOTARU_LAB_REORDER", wait, 1)) {
+    if (SDL_setenv(g_lab_vars[0], lab->feedback ? "1" : "0", 1) ||
+        SDL_setenv(g_lab_vars[1], lab->audio_fec ? "1" : "0", 1) || SDL_setenv(g_lab_vars[2], wait, 1)) {
         log_event(LOG_ERR, "NET", "Could not apply Lab settings. Restart Hotaru and try again.");
         return false;
     }
     log_msg("HL route psn=%d policy=%d reorder_ms=%d feedback=%d audio_fec=%d recovery=%d",
             !!(host->via_psn && !host->addr[0]), lab->route, lab->reorder_ms, (int)lab->feedback, (int)lab->audio_fec,
             (int)lab->recovery);
-    if (host->via_psn && !host->addr[0]) return session_start_psn(host, stream);
+    if (!g_bench.active && host->via_psn && !host->addr[0]) return session_start_psn(host, stream);
     return session_start_lan(host, stream);
+}
+
+static bool start_session(const config_host_t *host, const stream_settings_t *stream, const lab_settings_t *bench) {
+    lib_init();
+    if (!host || !stream || !g_lock) return false;
+    SDL_LockMutex(g_lock);
+    bool busy = g_session_active || g_psn_connect_active || g_bench.active;
+    SDL_UnlockMutex(g_lock);
+    if (busy) return false;
+    if (!bench) return start_profile(host, stream);
+    if (!bench_begin(stream, bench)) return false;
+    config_host_t local = *host;
+    local.via_psn = false;
+    bool ok = start_profile(&local, &g_bench.stream);
+    /* A local media refusal can leave a queued QUIT without an active engine. */
+    if (!ok || !g_session_active) bench_end();
+    return ok;
+}
+
+bool session_start(const config_host_t *host, const stream_settings_t *stream) {
+    return start_session(host, stream, NULL);
+}
+
+bool session_start_bench(const config_host_t *host, const stream_settings_t *stream, const lab_settings_t *lab) {
+    if (!host || !host->is_ps5 || !host->addr[0] || !stream || !lab || !session_bench_available()) return false;
+#ifdef HOTARU_HAVE_CORE
+    if (!session_core_eligible(host)) return false; /* both engines require the same local pairing */
+#endif
+    return start_session(host, stream, lab);
+}
+
+bool session_bench_window(bench_window_t *out) {
+    if (!out) return false;
+    *out = (bench_window_t){ 0 };
+    if (!g_bench.active || !g_session_active || !g_bench.window.id) return false;
+    *out = g_bench.window;
+    return true;
 }
 
 void session_stop(void) {
@@ -1178,6 +1279,7 @@ void session_stop(void) {
     log_msg("session: stopped with %s", g_host.nickname);
     g_session_active = false;
     haptics_clear();
+    bench_end();
     g_motion_was = false; /* the next session's motion starts a fresh orientation */
 }
 
@@ -1207,7 +1309,7 @@ static long legacy_socket_drops(void) {
 
 static int64_t stream_socket_drops(session_socket_t stream) {
     if (g_using_core) return -1;
-    if (!config_get()->lab.udp_exact) return legacy_socket_drops();
+    if (!active_lab()->udp_exact) return legacy_socket_drops();
     if (!stream.inode) return -1;
     FILE *f = fopen(stream.ipv6 ? "/proc/net/udp6" : "/proc/net/udp", "r");
     if (!f) return -1;
@@ -1235,9 +1337,12 @@ static void stats_tick(void) {
 #endif
     SDL_LockMutex(g_lock);
     session_socket_t stream = g_stats.socket_id;
-    if (!g_stats.connected || !g_stats.since_ms) {
+    if (!g_stats.connected || !g_stats.window_started) {
         bool start = g_stats.connected;
-        if (start) g_stats.since_ms = now ? now : 1;
+        if (start) {
+            g_stats.since_ms = now;
+            g_stats.window_started = true;
+        }
         SDL_UnlockMutex(g_lock);
         if (start) sock_drops_prev = stream_socket_drops(stream);
         return;
@@ -1285,6 +1390,24 @@ static void stats_tick(void) {
     uint32_t last = g_stats.last_frame_ms;
     unsigned report_id = ++g_stats.report_id;
     bool seen_video = g_stats.total_frames > 0;
+    if (g_bench.active) {
+        /* The pacer's reset count is cumulative. Attribute only new resets to
+         * the interval, including the warm-up interval that the caller skips. */
+        g_bench.window = (bench_window_t){ .id = report_id,
+                                           .ms = dt,
+                                           .frames = frames,
+                                           .accepted = g_stats.video_accepted,
+                                           .gaps = long_gaps,
+                                           .rejects = vrej,
+                                           .skips = audio_skips,
+                                           .restarts = restarts - g_bench.previous_restarts,
+                                           .bytes = bytes,
+                                           .max_gap_ms = submit_gap,
+                                           .delay_ms = SDL_AtomicGet(&g_av_delay_ms),
+                                           .core = g_using_core };
+        g_bench.previous_restarts = restarts;
+    }
+    g_stats.video_accepted = 0;
     g_stats.video_rejects = g_stats.audio_rejects = 0;
     g_stats.accepted_submit_gap_max = -1;
     g_stats.accepted_submit_gap_ge50 = g_stats.audio_skips = 0;
@@ -1331,8 +1454,8 @@ static void stats_tick(void) {
             "queue max video %u/%u audio %u/%u, queue drops %u/%u id=%u",
             gap, push, vbuf, abuf, vs.depth_max, feeder_slots(g_video_feed), as.depth_max, feeder_slots(g_audio_feed),
             vs.dropped, as.dropped, report_id);
-    int smooth = config_get()->stream.smooth_ms;
-    if (config_get()->lab.adaptive)
+    int smooth = active_smooth_ms();
+    if (active_lab()->adaptive)
         log_msg("stats: smoothing Auto, adding %d ms now, %u pacing restart(s) so far", SDL_AtomicGet(&g_av_delay_ms),
                 restarts);
     else if (smooth > 0)
@@ -1501,7 +1624,7 @@ bool session_wakeup(const config_host_t *host) {
 }
 
 bool session_sleep(void) {
-    if (!g_session_active) return false;
+    if (!g_session_active || g_bench.active) return false;
 #ifdef HOTARU_HAVE_CORE
     if (g_using_core) return g_core->sleep();
 #endif
