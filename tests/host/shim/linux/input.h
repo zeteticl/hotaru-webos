@@ -19,6 +19,7 @@ struct input_absinfo { int32_t value, minimum, maximum, fuzz, flat, resolution; 
 struct input_id { uint16_t bustype, vendor, product, version; };
 #define EV_SYN             0x00
 #define SYN_REPORT         0
+#define SYN_DROPPED        3
 #define EV_KEY             0x01
 #define EV_MSC             0x04
 #define MSC_TIMESTAMP      0x05
@@ -41,7 +42,7 @@ struct input_id { uint16_t bustype, vendor, product, version; };
 #define ABS_MT_SLOT        0x2f
 #define EVIOCGUNIQ(len)    0x2100
 #define EVIOCGBIT(ev, len) (0x1000 + (ev))
-#define EVIOCGNAME(len)    0x2000
+#define EVIOCGNAME(len)    (0x2000UL | ((unsigned long)(len) << 16))
 #define EVIOCGRAB          0x3000
 #define EVIOCGABS(abs)     (0x4000 + (abs))
 #define EVIOCGKEY(len)     0x6100
@@ -106,7 +107,8 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
     const char *layout = getenv("SHIM_PAD_LAYOUT"), *name_env = getenv("SHIM_PAD_NAME");
     const char *pad2 = getenv("SHIM_PAD2_NODE");
     struct stat st2;
-    if (pad2 && stat(pad2, &st2) == 0 && st2.st_ino == st.st_ino && st2.st_dev == st.st_dev) {
+    bool second = pad2 && stat(pad2, &st2) == 0 && st2.st_ino == st.st_ino && st2.st_dev == st.st_dev;
+    if (second) {
         layout = getenv("SHIM_PAD2_LAYOUT");
         name_env = getenv("SHIM_PAD2_NAME");
     }
@@ -125,6 +127,10 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
                   st_motion.st_dev == st.st_dev;
     if (req == EVIOCGRAB) {
 #ifdef HOTARU_HOST_TESTS
+        if (iarg && !second && !touch && !motion && getenv("SHIM_PAD_NO_GRAB")) {
+            errno = EBUSY;
+            return -1;
+        }
         shim_record_grab(fd, st.st_dev, st.st_ino, iarg != 0);
 #else
         (void)iarg;
@@ -138,8 +144,17 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
         else memcpy(arg, uniq, sizeof(uniq));
         return 0;
     }
+    const char *name = name_env ? name_env : "Wireless Controller";
+    if ((req & 0xffffUL) == EVIOCGNAME(0)) {
+        /* evdev includes the NUL in the result when it fits, and returns the number of bytes copied. */
+        const char *suffix = motion ? " Motion Sensors" : touch ? " Touchpad" : "";
+        size_t n = req >> 16, base = strlen(name), full = base + strlen(suffix) + 1;
+        if (n > full) n = full;
+        if (n) memcpy(arg, name, n < base ? n : base);
+        if (n > base) memcpy((char *)arg + base, suffix, n - base);
+        return (int)n;
+    }
     if (motion) {
-        const char *pad_name = getenv("SHIM_PAD_NAME") ? getenv("SHIM_PAD_NAME") : "Wireless Controller";
         if (req == 0x1000 + EV_KEY) {
             memset(arg, 0, (KEY_CNT + 7) / 8);
             return 0;
@@ -147,10 +162,6 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
         if (req == 0x1000 + EV_ABS) {
             memset(arg, 0, (ABS_CNT + 7) / 8);
             ((unsigned char *)arg)[0] |= 0x3f; /* ABS_X..ABS_RZ */
-            return 0;
-        }
-        if (req == 0x2000) {
-            snprintf(arg, 160, "%s Motion Sensors", pad_name);
             return 0;
         }
         if (req >= 0x4000 && req < 0x4040) {
@@ -165,7 +176,6 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
         return -1;
     }
     if (touch) {
-        const char *pad_name = getenv("SHIM_PAD_NAME") ? getenv("SHIM_PAD_NAME") : "Wireless Controller";
         if (req == 0x1000 + EV_KEY) {
             memset(arg, 0, (KEY_CNT + 7) / 8);
             ((unsigned char *)arg)[BTN_LEFT / 8] |= 1 << (BTN_LEFT % 8);
@@ -176,10 +186,6 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
             ((unsigned char *)arg)[0] |= 3;
             ((unsigned char *)arg)[ABS_MT_POSITION_X / 8] |= 1 << (ABS_MT_POSITION_X % 8);
             ((unsigned char *)arg)[ABS_MT_POSITION_Y / 8] |= 1 << (ABS_MT_POSITION_Y % 8);
-            return 0;
-        }
-        if (req == 0x2000) {
-            snprintf(arg, 160, "%s Touchpad", pad_name);
             return 0;
         }
         if (req >= 0x4000 && req < 0x4040) {
@@ -210,7 +216,6 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
     }
     /* SHIM_PAD_NAME picks the controller; a DualSense on webOS 6 has no touches and no rumble, while
      * SHIM_PAD_LAYOUT=linux gives it webOS 11's hid-playstation rumble */
-    const char *name = name_env ? name_env : "Wireless Controller";
     bool dualsense = strstr(name, "DualSense") != NULL, ds3 = layout && !strcmp(layout, "ds3");
     if (req == 0x1000 + EV_ABS) {
         memset(arg, 0, (ABS_CNT + 7) / 8);
@@ -260,15 +265,15 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
 #endif
         return 0;
     }
-    if (req == 0x2000) {
-        snprintf(arg, 160, "%s", name);
-        return 0;
-    }
     if (req >= 0x4000 && req < 0x4040) {
         struct input_absinfo *ai = arg;
         memset(ai, 0, sizeof(*ai));
         ai->maximum = 255;
         ai->value = 128;
+        int code = (int)req - EVIOCGABS(0);
+        bool std_axes = nintendo || (layout && !strcmp(layout, "linux"));
+        if (code == (std_axes ? ABS_Z : ABS_RX) || code == (std_axes ? ABS_RZ : ABS_RY))
+            ai->value = 0;                                                            /* triggers at rest */
         if (req == 0x4000 + ABS_MT_POSITION_X || req == 0x4000 + ABS_MT_POSITION_Y) { /* a DS4's touchpad */
             ai->maximum = req == 0x4000 + ABS_MT_POSITION_X ? 1919 : 941;
             ai->value = 0;
@@ -284,6 +289,11 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
             ai->maximum = 1;
             ai->value = 0;
         }
+#ifdef HOTARU_HOST_TESTS
+        const char *axis = getenv(second ? "SHIM_PAD2_AXIS" : "SHIM_PAD_AXIS");
+        const char *value = getenv(second ? "SHIM_PAD2_VALUE" : "SHIM_PAD_VALUE");
+        if (axis && value && atoi(axis) == code) ai->value = atoi(value);
+#endif
         return 0;
     }
     if (req == 0x6100) { /* the buttons down now: SHIM_PAD_DOWN holds Cross (BTN_SOUTH) */
@@ -298,6 +308,10 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
     if (req == EVIOCGID) {
         struct input_id *id = arg;
         const char *bus = getenv("SHIM_PAD_BUS"); /* 3 is USB; Bluetooth (5) without it */
+        if (bus && !strcmp(bus, "missing")) {
+            errno = ENOTTY;
+            return -1;
+        }
         id->bustype = bus ? (uint16_t)atoi(bus) : 5;
         if (nintendo) {
             id->vendor = 0x057e;

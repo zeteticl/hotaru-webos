@@ -190,8 +190,13 @@ int main(int argc, char **argv) {
     }
     theme_init(display_get());
 #ifdef HOTARU_HAVE_CORE
-    int backup = upgrade_snapshot(config_path());
+    int verified_fd = -1;
+    int backup = upgrade_snapshot(config_path(), &verified_fd);
+#ifdef __linux__
+    bool loaded = backup >= 0 && config_load_verified(verified_fd);
+#else
     bool loaded = config_load();
+#endif
     bool eligible = false;
     for (int i = 0; i < config_host_count(); ++i) {
         const config_host_t *h = config_host(i);

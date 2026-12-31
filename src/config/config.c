@@ -95,6 +95,11 @@ const char *config_path(void) {
     return g_path;
 }
 
+bool config_temporary_storage(void) {
+    resolve_path();
+    return !strcmp(g_dir, FALLBACK_DIR);
+}
+
 /* ---------- writing ---------- */
 
 static void put_str(FILE *f, const char *key, const char *v) {
@@ -116,7 +121,7 @@ static void put_hex(FILE *f, const char *key, const uint8_t *b, size_t n) {
 
 static void put_int(FILE *f, const char *key, int v) { fprintf(f, "%s=%d\n", key, v); }
 
-static void write_all(FILE *f) {
+static void write_all(FILE *f, int omit_a, int omit_b) {
     const config_t *c = &g_config;
     fputs("# Hotaru settings, written by the app (format: see src/config/config.h)\n", f);
     put_int(f, "version", FILE_VERSION);
@@ -158,10 +163,13 @@ static void write_all(FILE *f) {
         if (p->expires_at) fprintf(f, "%s=%lld\n", PKEY("expires_at"), p->expires_at);
 #undef PKEY
     }
+    int next = 0;
     for (int i = 0; i < g_host_count; i++) {
+        if (i == omit_a || i == omit_b) continue;
         const config_host_t *h = &g_hosts[i];
+        int index = next++;
         char key[48];
-#define KEY(field) (snprintf(key, sizeof(key), "host.%d." field, i), key)
+#define KEY(field) (snprintf(key, sizeof(key), "host.%d." field, index), key)
         put_str(f, KEY("nickname"), h->nickname);
         put_str(f, KEY("addr"), h->addr);
         put_int(f, KEY("is_ps5"), h->is_ps5);
@@ -176,18 +184,29 @@ static void write_all(FILE *f) {
     }
 }
 
-bool config_save(void) {
+static bool save_file(int omit_a, int omit_b) {
     resolve_path();
     char tmp[sizeof(g_path) + 8];
     snprintf(tmp, sizeof(tmp), "%s.tmp", g_path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600); /* keys and tokens: owner only */
+    /* Never truncate a link to a pairing file or write secrets through a
+     * non-private leftover. Keep handling ordinary interrupted saves. */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+            ((st.st_mode & 07777) != 0600 && fchmod(fd, 0600) != 0) || ftruncate(fd, 0) != 0) {
+            close(fd);
+            log_event(LOG_ERR, "CONFIG", "cannot prepare private temporary file");
+            return false;
+        }
+    }
     FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!f) {
         log_event(LOG_ERR, "CONFIG", "cannot write %s: %s", tmp, strerror(errno));
         if (fd >= 0) close(fd);
         return false;
     }
-    write_all(f);
+    write_all(f, omit_a, omit_b);
     bool ok = !ferror(f) && fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp, g_path) != 0) {
@@ -195,6 +214,23 @@ bool config_save(void) {
         unlink(tmp);
         return false;
     }
+    return true;
+}
+
+bool config_save(void) { return save_file(-1, -1); }
+
+/* Forget only after the replacement file is in place. Both routes can share a
+ * single entry. The main loop owns the list throughout this synchronous save. */
+bool config_forget_hosts(int a, int b) {
+    if (a < b) {
+        int t = a;
+        a = b;
+        b = t;
+    }
+    if (!config_host(a) || (b != -1 && !config_host(b))) return false;
+    if (!save_file(a, b)) return false;
+    config_host_remove(a);
+    if (b >= 0 && b != a) config_host_remove(b);
     return true;
 }
 
@@ -373,10 +409,8 @@ static void reset(void) {
     g_duid[0] = '\0';
 }
 
-bool config_load(void) {
+static bool load_file(FILE *f) {
     reset();
-    resolve_path();
-    FILE *f = fopen(g_path, "r");
     if (!f) {
         log_msg("config: no file at %s, using defaults", g_path);
         return false;
@@ -402,7 +436,12 @@ bool config_load(void) {
         *eq = '\0';
         apply(line, eq + 1, hosts, seen);
     }
-    fclose(f);
+    bool read_ok = !ferror(f);
+    if (fclose(f) != 0 || !read_ok) {
+        reset();
+        log_event(LOG_ERR, "CONFIG", "Could not finish reading the settings file");
+        return false;
+    }
     validate();
     /* accounts: the indexed block, else the single account an older file stored */
     for (int i = 0; i < CONFIG_MAX_ACCOUNTS; i++) {
@@ -432,6 +471,18 @@ bool config_load(void) {
         if (seen[i]) config_host_add(&hosts[i]); /* drops entries without an identity and duplicates */
     log_msg("config: loaded %s (%d console(s), %d PSN account(s))", g_path, g_host_count, g_psn_count);
     return true;
+}
+
+bool config_load(void) {
+    resolve_path();
+    return load_file(fopen(g_path, "r"));
+}
+
+bool config_load_verified(int fd) {
+    resolve_path();
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!f && fd >= 0) close(fd);
+    return load_file(f);
 }
 
 /* ---------- consoles ---------- */

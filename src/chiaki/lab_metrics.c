@@ -37,6 +37,16 @@ void lab_playback(bool core, int delay_ms, unsigned restarts) {
     SDL_AtomicUnlock(&lock);
 }
 
+void lab_submit_window(int max_gap_ms, unsigned long_gaps, unsigned audio_skips, uint32_t now) {
+    SDL_AtomicLock(&lock);
+    m.s.has_submit = true;
+    m.s.submit_gap_ms = max_gap_ms;
+    m.s.long_gaps = long_gaps;
+    m.s.audio_skips = audio_skips;
+    m.s.submit_at = now;
+    SDL_AtomicUnlock(&lock);
+}
+
 void lab_udp(int64_t delta) {
     SDL_AtomicLock(&lock);
     m.s.udp_delta = delta >= 0 ? delta : -1;
@@ -138,6 +148,9 @@ void lab_video(bool accepted, int queued, uint32_t now) {
     m.s.last_video = now;
     m.s.queued = queued;
     if (accepted) {
+        /* The sender may have been busy, or an earlier request may still be cooling down.
+         * Once submission succeeds, a queued rejection no longer describes the stream. */
+        m.pending = false;
         m.bad = m.attempts = 0;
     } else {
         ++m.s.rejected;

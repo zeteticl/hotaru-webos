@@ -92,7 +92,7 @@ void batt_notice_tick(bool streaming) {
         g.pad_serial = serial;
         g.warn = (batt_warn_t){ 0 };
         g.next_poll = now + FIRST_MS;
-        if (!streaming) batt_notice_hide();
+        batt_notice_hide(); /* A takeover can happen while the old pad's warning is still visible. */
     }
     if (g.shown && (int32_t)(now - g.hide_at) >= 0) batt_notice_hide();
     if (!streaming || (int32_t)(now - g.next_poll) < 0) return;

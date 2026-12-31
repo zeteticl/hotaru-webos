@@ -12,7 +12,7 @@
 #include "../log.h"
 
 #ifdef HOTARU_HAVE_LIBCHIAKI
-#include <curl/curl.h>
+#include "psn_transfer.h"
 #include <json-c/json.h>
 #endif
 
@@ -92,8 +92,8 @@ struct body {
 
 static size_t body_cb(char *ptr, size_t size, size_t nmemb, void *user) {
     struct body *b = user;
+    if (!size || !nmemb || b->len > AVATAR_BODY_MAX || nmemb > (AVATAR_BODY_MAX - b->len) / size) return 0;
     size_t n = size * nmemb;
-    if (b->len + n > AVATAR_BODY_MAX) return 0;
     unsigned char *p = realloc(b->data, b->len + n + 1);
     if (!p) return 0;
     b->data = p;
@@ -105,29 +105,31 @@ static size_t body_cb(char *ptr, size_t size, size_t nmemb, void *user) {
 
 /* GET url into b; the HTTP status, or -1 when there was no answer */
 static long http_get(const char *url, const char *token, struct body *b) {
+    if (token && !psn_profile_origin(url)) return -1;
     CURL *h = curl_easy_init();
     if (!h) return -1;
     struct curl_slist *hdrs = NULL;
-    char auth[300];
-    if (token) {
-        snprintf(auth, sizeof(auth), "Authorization: Bearer %s", token);
-        hdrs = curl_slist_append(hdrs, auth);
-        hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    bool ready = psn_transport(h, url, !token);
+    if (token && ready) {
+        char auth[300];
+        int written = snprintf(auth, sizeof(auth), "Authorization: Bearer %s", token);
+        if (written > 0 && (size_t)written < sizeof(auth)) hdrs = curl_slist_append(NULL, auth);
+        psn_clear_bytes(auth, sizeof(auth));
+        struct curl_slist *more = hdrs ? curl_slist_append(hdrs, "Accept: application/json") : NULL;
+        if (more) hdrs = more;
+        ready = more && curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs) == CURLE_OK;
     }
-    curl_easy_setopt(h, CURLOPT_URL, url);
-    if (hdrs) curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_USERAGENT, "hotaru/" HOTARU_VERSION);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, AVATAR_TIMEOUT_S);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, body_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, b);
-    CURLcode rc = curl_easy_perform(h);
+    ready = ready && curl_easy_setopt(h, CURLOPT_USERAGENT, "hotaru/" HOTARU_VERSION) == CURLE_OK &&
+            curl_easy_setopt(h, CURLOPT_TIMEOUT, AVATAR_TIMEOUT_S) == CURLE_OK &&
+            curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, body_cb) == CURLE_OK &&
+            curl_easy_setopt(h, CURLOPT_WRITEDATA, b) == CURLE_OK;
+    CURLcode rc = ready ? curl_easy_perform(h) : CURLE_FAILED_INIT;
     long status = -1;
     if (rc == CURLE_OK) curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
-    else log_msg("avatar: %s not reached: %s", url, curl_easy_strerror(rc));
-    curl_slist_free_all(hdrs);
+    else log_msg("avatar: request failed (%d)", (int)rc);
     curl_easy_cleanup(h);
+    if (hdrs) psn_clear_bytes(hdrs->data, strlen(hdrs->data));
+    curl_slist_free_all(hdrs);
     return status;
 }
 
@@ -149,7 +151,8 @@ static bool pick_url(const char *json, char *out, size_t cap) {
                 /* a key can be there with a null value: then there is no string to read */
                 if (!json_object_is_type(sz, json_type_string) || !json_object_is_type(u, json_type_string)) continue;
                 if (strcmp(json_object_get_string(sz), pref[p]) != 0) continue;
-                snprintf(out, cap, "%s", json_object_get_string(u));
+                int len = snprintf(out, cap, "%s", json_object_get_string(u));
+                if (len < 0 || (size_t)len >= cap) continue;
                 ok = out[0] != '\0';
             }
     }
@@ -198,8 +201,10 @@ static long legacy_profile(const char *token, struct body *out) {
     }
     json_object *j = base.data ? json_tokener_parse((const char *)base.data) : NULL, *u = NULL;
     char url[512] = "";
-    if (j && json_object_object_get_ex(j, "url", &u) && json_object_is_type(u, json_type_string))
-        snprintf(url, sizeof(url), PROFILE2_FMT, json_object_get_string(u));
+    if (j && json_object_object_get_ex(j, "url", &u) && json_object_is_type(u, json_type_string)) {
+        int len = snprintf(url, sizeof(url), PROFILE2_FMT, json_object_get_string(u));
+        if (len < 0 || (size_t)len >= sizeof(url)) url[0] = 0;
+    }
     if (j) json_object_put(j);
     free(base.data);
     if (!url[0]) return -1;
@@ -209,7 +214,7 @@ static long legacy_profile(const char *token, struct body *out) {
 static int fetch_thread(void *data) {
     job_t job; /* the thread's own copy, its token scrubbed from the heap at once */
     memcpy(&job, data, sizeof(job));
-    memset(data, 0, sizeof(job));
+    psn_clear_bytes(data, sizeof(job));
     free(data);
     struct body prof = { 0 }, pic = { 0 };
     char url[1024] = "";
@@ -241,7 +246,7 @@ static int fetch_thread(void *data) {
     }
     free(prof.data);
     free(pic.data);
-    memset(job.token, 0, sizeof(job.token));
+    psn_clear_bytes(job.token, sizeof(job.token));
     return 0;
 }
 

@@ -26,9 +26,9 @@
  *
  * Registration: app_reg_submit_*() start pairing (PIN, or PSN account via the
  * QR + code flow), app_tick() drives it from session_reg_poll(), and every
- * state/progress change is announced as APP_CHANGED_REG. On success the
- * console is stored in config (and saved), selected, and the list changes
- * (APP_CHANGED_HOSTS).
+ * state/progress change is announced as APP_CHANGED_REG. A paired console is
+ * selected and added to the list (APP_CHANGED_HOSTS). A failed local write
+ * reports APP_REG_TEMPORARY and can be retried without another PIN.
  *
  * Hotaru Lab X2 does not start the upstream release check.
  */
@@ -114,7 +114,7 @@ bool app_stream_settings_pending(void);
 void app_restart_stream(void);
 
 void app_wake(void);   /* over the selected host's LAN route */
-void app_forget(void); /* removes the selected console (all its entries) from config */
+bool app_forget(void); /* false leaves the selected console and all its routes intact */
 
 /* the console asked for the Remote Play login PIN mid-connect: the UI shows a prompt
  * while app_login_pin_pending(); app_login_pin_submit(NULL) cancels */
@@ -135,11 +135,12 @@ bool app_probe_forced(void);
 /* ---------- registration ---------- */
 
 typedef enum { APP_REG_METHOD_PIN, APP_REG_METHOD_PSN } app_reg_method_t;
-typedef enum { APP_REG_IDLE, APP_REG_RUNNING, APP_REG_SUCCESS, APP_REG_FAILED } app_reg_state_t;
+typedef enum { APP_REG_IDLE, APP_REG_RUNNING, APP_REG_SUCCESS, APP_REG_FAILED, APP_REG_TEMPORARY } app_reg_state_t;
 
 /* account: the PSN account to pair the console with, an index into the linked accounts; -1 is refused
  * (a PS5 and a PS4 on 7.0+ need one) */
 void app_reg_submit_pin(const char *addr, const char *pin, bool ps5, int account);
+bool app_reg_retry_save(void);                            /* only for APP_REG_TEMPORARY, local file only */
 void app_reg_submit_psn_code(const char *code, bool ps5); /* PSN path: code -> tokens -> add the account */
 
 /* the linked accounts, for Settings and Add a console */

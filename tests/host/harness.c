@@ -49,6 +49,7 @@
 #include "chiaki/lab_metrics.h"
 #include "ui/theme.h"
 #include "ui/tap.h"
+#include "net/psn_transfer.h"
 #include "ui/ui.h"
 #include "ui/widgets.h"
 
@@ -483,6 +484,46 @@ static void mkpath(const char *path) {
     mkdir(tmp, 0755);
 }
 
+/* Exercise both ends of all four axes before a replug. Released triggers in the shim are at zero. */
+static bool sticks_delay_grab(int rx, int ry) {
+    int sticks[] = { ABS_X, ABS_Y, rx, ry };
+    bool waited = true;
+    for (size_t i = 0; i < sizeof(sticks) / sizeof(sticks[0]); i++) {
+        char code[16];
+        snprintf(code, sizeof(code), "%d", sticks[i]);
+        setenv("SHIM_PAD_AXIS", code, 1);
+        setenv("SHIM_PAD_VALUE", "0", 1);
+        if (gamepad_try_acquire()) waited = false;
+        setenv("SHIM_PAD_VALUE", "255", 1);
+        if (gamepad_try_acquire()) waited = false;
+    }
+    unsetenv("SHIM_PAD_AXIS");
+    unsetenv("SHIM_PAD_VALUE");
+    return waited;
+}
+
+static bool evdev_name_lengths(int fd, const char *name) {
+    unsigned char got[256];
+    size_t full = strlen(name) + 1;
+    if (full >= sizeof(got)) return false;
+    for (size_t len = 0; len <= full + 1; len++) {
+        memset(got, 0xa5, sizeof(got));
+        size_t copied = len < full ? len : full;
+        if (ioctl(fd, EVIOCGNAME(len), (void *)got) != (int)copied || memcmp(got, name, copied) || got[copied] != 0xa5)
+            return false;
+    }
+    return true;
+}
+
+/* A burst logs once per queue. Only the queue and the count belong in the diagnostic. */
+static bool evdev_overruns(int fd) {
+    struct input_event events[] = { { .type = EV_SYN, .code = SYN_DROPPED },
+                                    { .type = EV_SYN, .code = SYN_REPORT },
+                                    { .type = EV_SYN, .code = SYN_DROPPED },
+                                    { .type = EV_SYN, .code = SYN_REPORT } };
+    return write(fd, events, sizeof(events)) == (ssize_t)sizeof(events);
+}
+
 static int g_pad_w = -1, g_pad_r = -1;
 static char g_node[640];
 static void pad_plug(const char *node) {
@@ -752,6 +793,15 @@ static int check_clipping(lv_obj_t *o) {
     return clip && _lv_area_is_in(&need, &clip->coords, 0);
 }
 
+/* A directory at the atomic writer's temporary path forces EISDIR even as root.
+ * Never obstruct a file outside the harness's isolated config directory. */
+static bool block_save(char *tmp, size_t cap) {
+    size_t n = strlen(g_config_dir);
+    if (strncmp(config_path(), g_config_dir, n) || config_path()[n] != '/') return false;
+    int len = snprintf(tmp, cap, "%s.tmp", config_path());
+    return len > 0 && (size_t)len < cap && mkdir(tmp, 0700) == 0;
+}
+
 /* settings, consoles, the PSN account and the device UID survive config_save() + config_load() */
 static void test_persistence(void) {
     expect(!config_load() && config_host_count() == 0 && config_psn_count() == 0,
@@ -798,6 +848,24 @@ static void test_persistence(void) {
     c->lab.core = c->lab.adaptive = true;
     c->lab.improved = c->lab.udp_exact = c->lab.compact = c->lab.transparent = false;
     expect(config_save(), "config_save() writes the file");
+    if (tdir && *tdir && clen && !strncmp(config_path(), g_config_dir, clen) && config_path()[clen] == '/') {
+        char alias[1024];
+        int size = snprintf(alias, sizeof(alias), "%s.tmp", config_path());
+        if (size > 0 && (size_t)size < sizeof(alias)) {
+            bool made = symlink(config_path(), alias) == 0;
+            expect(made && !config_save(), "save refuses a symbolic link at the temporary path");
+            if (made) unlink(alias);
+            made = link(config_path(), alias) == 0;
+            expect(made && !config_save(), "save refuses a hard link to the saved pairing file");
+            if (made) unlink(alias);
+            int stale = open(alias, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            bool prepared = stale >= 0 && fchmod(stale, 0644) == 0;
+            if (stale >= 0) close(stale);
+            struct stat st;
+            expect(prepared && config_save() && stat(config_path(), &st) == 0 && (st.st_mode & 0777) == 0600,
+                   "an interrupted save is private again before it can become the pairing file");
+        }
+    }
 
     c->stream.bitrate_kbps = 5000; /* change memory: what comes back must be the file */
     config_host_remove(0);
@@ -818,6 +886,12 @@ static void test_persistence(void) {
                !strcmp(config_device_uid(), duid),
            "settings, consoles, PSN account and device UID survive save + load");
 
+    config_host_t keep = { .addr = "10.0.0.8", .is_ps5 = true };
+    expect(config_host_add(&keep) && !config_forget_hosts(0, CONFIG_MAX_HOSTS) && config_host_count() == 2 &&
+               config_forget_hosts(0, 0) && config_load() && config_host_count() == 1 && config_host_find(&keep) == 0 &&
+               config_psn_count() == 1 && c->stream.bitrate_kbps == 23000 && !strcmp(config_device_uid(), duid),
+           "a single entry carrying both routes is forgotten once, preserving the rest of the file");
+
     /* bad lines, unknown keys and older builds' keys */
     static const char junk[] = "garbage \x01\x02 no equals sign\nstream.bitrate_kbps=lots\nstream.fps=45\n"
                                "host.99.addr=10.0.0.9\nhost.0.server_mac=zz\ninput.cursor_speed=120\n"
@@ -831,6 +905,10 @@ static void test_persistence(void) {
                !c->input.touchpad && !c->session.sleep_on_disconnect,
            "a corrupt file: bad lines and unknown keys are skipped, good ones kept, the rest defaults");
     unlink(config_path());
+    bool dir_created = mkdir(config_path(), 0700) == 0;
+    expect(dir_created && !config_load() && !config_host_count() && !config_psn_count(),
+           "a settings path that fails on read is not a successful load");
+    if (dir_created) expect(rmdir(config_path()) == 0, "remove the isolated read-error fixture");
     config_load();
 
     /* a file from before accounts were a list: its one psn.* block becomes account 0, and its pairings
@@ -1341,6 +1419,27 @@ static void test_update_versions(void) {
 }
 
 int main(int argc, char **argv) {
+    struct http_buf reply = { 0 };
+    char *piece = malloc(PSN_REPLY_LIMIT);
+    if (!piece) return 1;
+    memset(piece, 'a', PSN_REPLY_LIMIT);
+    expect(http_write_cb(piece, 1, 3, &reply) == 3 &&
+               http_write_cb(piece, 1, PSN_REPLY_LIMIT - 3, &reply) == PSN_REPLY_LIMIT - 3 &&
+               reply.len == PSN_REPLY_LIMIT && reply.data[PSN_REPLY_LIMIT] == 0,
+           "PSN reply accepts exactly the cap and terminates the result");
+    expect(!http_write_cb(piece, 1, 1, &reply) && reply.len == PSN_REPLY_LIMIT,
+           "oversize PSN reply stops before growing the buffer");
+    http_buf_free(&reply);
+    expect(!reply.data && !reply.len && !http_write_cb(piece, SIZE_MAX, 2, &reply),
+           "cleared PSN buffer and oversized callback are safe");
+    free(piece);
+    expect(psn_profile_origin("https://asm.np.community.playstation.net/asm/") &&
+               psn_profile_origin("https://m.np.playstation.com/api/") &&
+               !psn_profile_origin("http://m.np.playstation.com/api/") &&
+               !psn_profile_origin("https://m.np.playstation.com.example.org/") &&
+               !psn_profile_origin("https://example.org@m.np.playstation.com/") &&
+               !psn_profile_origin("https://example.org/?m.np.playstation.com"),
+           "account headers are reserved for HTTPS PlayStation profile hosts");
     lab_reset(true);
     expect(!lab_recovery_due(5000), "Lab never requests a keyframe before the first video submission");
     lab_video(false, 1, 10);
@@ -1355,6 +1454,28 @@ int main(int argc, char **argv) {
     lab_idr_sent(7700);
     expect(!lab_recovery_due(7900) && lab_recovery_due(9700) == 2, "FEC IDR suppresses a simultaneous extra request");
     lab_reset(true);
+    lab_idr_sent(100);
+    for (int k = 0; k < 3; k++) lab_video(false, 1, 300 + k);
+    lab_video(true, 0, 1900);
+    expect(!lab_recovery_pending(2100) && !lab_recovery_due(2100),
+           "successful submission cancels a queued rejection during cooldown");
+    for (int k = 0; k < 3; k++) lab_video(false, 1, 2200 + k);
+    expect(lab_recovery_due(2203) == 1, "a new rejection burst can still trigger recovery");
+    lab_reset(true);
+    lab_submit_window(-1, 0, 2, 300);
+    lab_snapshot_t samples;
+    lab_snapshot(&samples);
+    expect(samples.has_submit && samples.submit_gap_ms < 0 && samples.audio_skips == 2,
+           "no measured interval stays distinct from a zero gap");
+    lab_submit_window(63, 4, 1, 10300);
+    lab_snapshot(&samples);
+    expect(samples.submit_gap_ms == 63 && samples.long_gaps == 4 && samples.audio_skips == 1 &&
+               samples.submit_at == 10300,
+           "NDL submission and deliberate audio skips match one window");
+    lab_reset(true);
+    lab_snapshot(&samples);
+    expect(!samples.has_submit && samples.long_gaps == 0 && samples.audio_skips == 0,
+           "a new session cannot inherit playback gaps");
     lab_video(true, 0, UINT32_MAX - 100);
     expect(!lab_recovery_due(UINT32_MAX - 102) && lab_recovery_due(1700) == 2, "Lab clock race and wrap");
     lab_reset(false);
@@ -1829,6 +1950,12 @@ int main(int argc, char **argv) {
     expect(input_pad_state() == PAD_OFFLINE, "unplug -> offline");
     shot("pad-offline");
     pad_plug("event12");
+    expect(sticks_delay_grab(ABS_Z, ABS_RZ), "uhid waits for both ends of both sticks before grabbing");
+    setenv("SHIM_PAD_AXIS", "16", 1); /* ABS_HAT0X */
+    setenv("SHIM_PAD_VALUE", "-1", 1);
+    expect(!gamepad_try_acquire(), "a held D-pad still delays the grab");
+    unsetenv("SHIM_PAD_AXIS");
+    unsetenv("SHIM_PAD_VALUE");
     pump(1800);
     expect(input_pad_state() == PAD_ONLINE, "replug on a new node -> reconnected");
 
@@ -1860,13 +1987,15 @@ int main(int argc, char **argv) {
         int again = batt_pump(3100, true, last, sizeof(last));
         expect(gone && again == 1, "the pill goes with the stream, and the next stream warns afresh");
         /* another controller during the stream, at 20%: the warnings at 10% were the last pad's */
-        batt_pump(6100, true, last, sizeof(last));
+        expect(batt_notice_visible(), "the outgoing controller still has a visible low battery warning");
         fake_sysfs_supply("event9", "capacity", "20");
         unsigned serial = input_pad_serial();
         pad_unplug();
         pump(100);
         pad_plug("event9");
         pump(1800);
+        batt_notice_tick(true);
+        expect(!batt_notice_visible(), "a controller change immediately dismisses the previous battery warning");
         int swap = batt_pump(3100, true, last, sizeof(last));
         expect(input_pad_serial() != serial && swap == 1 && strstr(last, "Controller battery 20%"),
                "a controller grabbed during the stream starts afresh: 20% warns for it");
@@ -1894,7 +2023,31 @@ int main(int argc, char **argv) {
         pad_unplug();
         pump(100);
 
-        int rd = fake_sysfs_hid("event14", "hid-generic", hr_dir);
+        int rd;
+        const char *bad_bus[] = { "missing", "0", "6" };
+        for (size_t i = 0; i < sizeof(bad_bus) / sizeof(bad_bus[0]); i++) {
+            setenv("SHIM_PAD_BUS", bad_bus[i], 1);
+            rd = fake_sysfs_hid("event14", "playstation", hr_dir);
+            pad_plug("event14");
+            pump(1800);
+            input_set_streaming(true);
+            pad_ev(EV_KEY, 0x131, 1);
+            pump(60);
+            input_pad_t current;
+            bool cross = input_pad_get(&current) && current.buttons == PAD_BTN_CROSS;
+            input_triggers(eff, eff);
+            expect(cross && rd >= 0 && hidraw_read(rd, buf, sizeof(buf)) == 0,
+                   "unknown bus keeps input working without writing a USB trigger report");
+            input_triggers_off();
+            pad_ev(EV_KEY, 0x131, 0);
+            pump(60);
+            input_set_streaming(false);
+            pad_unplug();
+            pump(100);
+            close(rd);
+        }
+        unsetenv("SHIM_PAD_BUS");
+        rd = fake_sysfs_hid("event14", "hid-generic", hr_dir);
         pad_plug("event14");
         pump(1800);
         input_triggers(eff, eff);
@@ -2009,8 +2162,15 @@ int main(int argc, char **argv) {
     setenv("SHIM_PAD_NAME", "DualSense Wireless Controller", 1);
     setenv("SHIM_PAD_LAYOUT", "linux", 1);
     pad_plug("event13");
+    expect(sticks_delay_grab(ABS_RX, ABS_RY), "Linux waits for both ends of both sticks before grabbing");
+    expect(evdev_name_lengths(g_pad_r, "DualSense Wireless Controller"), "evdev respects the requested pad name size");
     pump(1800);
     input_set_streaming(true); /* the presses below stay out of Home */
+    expect(evdev_overruns(g_pad_w), "inject two overrun markers before the standard input tests");
+    pump(60);
+    input_pad_t neutral;
+    expect(input_pad_get(&neutral) && !neutral.buttons && !neutral.l2 && !neutral.r2,
+           "the overrun counters do not inject a button or trigger");
     expect(input_pad_rumbles() && !input_pad_touches(),
            "standard layout: rumble reaches the app, the touchpad is not on the pad's own node");
     static const struct {
@@ -2075,6 +2235,9 @@ int main(int argc, char **argv) {
     setenv("SHIM_TOUCH_NODE", touch_node, 1);
     pad_plug("event13");
     pump(1800);
+    expect(evdev_name_lengths(touch_r, "DualSense Wireless Controller Touchpad"),
+           "evdev respects the requested touchpad name size");
+    expect(evdev_overruns(touch_w), "inject touch overrun markers before testing click and touch");
     bool touch_ok = input_pad_state() == PAD_ONLINE && input_pad_touches();
     struct input_event tev[3];
     memset(tev, 0, sizeof(tev));
@@ -2118,6 +2281,10 @@ int main(int argc, char **argv) {
     setenv("SHIM_MOTION_NODE", motion_node, 1);
     pad_plug("event13");
     pump(1800);
+    expect(evdev_name_lengths(motion_r, "DualSense Wireless Controller Motion Sensors"),
+           "evdev respects the requested motion sensor name size");
+    expect(evdev_overruns(motion_w), "inject motion overrun markers before the first sample");
+    pump(60);
     bool still = input_pad_get(&p) && !p.motion; /* nothing before its first report */
     struct input_event mev[5];
     memset(mev, 0, sizeof(mev));
@@ -2247,6 +2414,8 @@ int main(int argc, char **argv) {
     setenv("SHIM_PAD_NAME", "Sony PLAYSTATION(R)3 Controller", 1);
     setenv("SHIM_PAD_LAYOUT", "ds3", 1);
     pad_plug("event13");
+    expect(sticks_delay_grab(ABS_Z, ABS_RZ),
+           "Sixaxis waits for both sticks without mistaking pressure axes for sticks");
     pump(1800);
     bool ds3 = input_pad_state() == PAD_ONLINE && strcmp(input_pad_title(), "DualShock 3") == 0 &&
                !input_pad_rumbles() && !input_pad_touches();
@@ -2357,6 +2526,7 @@ int main(int argc, char **argv) {
     setenv("SHIM_PAD_NAME", "Nintendo Gamepad", 1);
     setenv("SHIM_PAD_LAYOUT", "nintendo", 1);
     pad_plug("event14");
+    expect(sticks_delay_grab(ABS_RX, ABS_RY), "Switch Pro waits for both sticks before grabbing");
     pump(1800);
     expect(input_pad_state() == PAD_ONLINE && input_pad_kind() == PAD_KIND_SWITCH_PRO &&
                strcmp(input_pad_title(), "Switch Pro Controller") == 0 && art_pad(input_pad_kind()) == ART_PAD,
@@ -2475,11 +2645,37 @@ int main(int argc, char **argv) {
            "the PIN: the pad and the digits type it, Pair takes the focus once it is complete");
     reg_check("add-pin");
     int hosts1 = app_host_count();
+    char blocked_path[640];
+    struct stat old_file = { 0 }, after_write;
+    int pin_entries = config_host_count();
+    bool blocked = block_save(blocked_path, sizeof(blocked_path));
+    expect(blocked && stat(config_path(), &old_file) == 0, "block just the PIN save in the test directory");
     key(SDLK_RETURN);
     pump(400);
     expect(ui_register_step() == REG_PAIRING && app_reg_state() == APP_REG_RUNNING, "Pair starts the pairing");
     reg_check("add-pairing");
     pump(2600);
+    expect(app_reg_state() == APP_REG_TEMPORARY && ui_register_step() == REG_DONE &&
+               config_host_count() == pin_entries + 1 && app_host_count() == hosts1 + 1 &&
+               find_visible_part(ui_register_root(), "not saved") &&
+               find_visible_text(ui_register_root(), "Retry save"),
+           "failed local PIN save warns on the paired screen with a retry instead of requesting a new PIN");
+    reg_check("add-save-failed");
+    shot("lab-pin-unsaved");
+    if (app_reg_state() == APP_REG_TEMPORARY) key(SDLK_RETURN);
+    expect(app_reg_state() == APP_REG_TEMPORARY && ui_register_step() == REG_DONE && app_conn_state() == CONN_IDLE &&
+               config_host_count() == pin_entries + 1 && stat(config_path(), &after_write) == 0 &&
+               old_file.st_ino == after_write.st_ino,
+           "a failed retry leaves the old file and the one in-memory pairing intact");
+    reg_check("add-save-retry-failed");
+    if (blocked) expect(rmdir(blocked_path) == 0, "restore test writes for the PIN retry");
+    tap_center(find_visible_text(ui_register_root(), "Retry save"));
+    expect(app_reg_state() == APP_REG_SUCCESS && !app_reg_retry_save() && app_conn_state() == CONN_IDLE &&
+               ui_register_focus() == 1 && config_host_count() == pin_entries + 1 &&
+               stat(config_path(), &after_write) == 0 && (after_write.st_mode & 0777) == 0600 &&
+               !find_visible_text(ui_register_root(), "Retry save") &&
+               find_visible_text(ui_register_root(), "Start Remote Play"),
+           "a tap retries the local save once, keeps the file private and does not start a session");
     expect(ui_register_step() == REG_DONE && app_host_count() == hosts1 + 1 && app_host(app_selected()) &&
                !strcmp(app_host(app_selected())->addr, "192.168.1.77"),
            "paired: the console is added and selected, the flow says it is ready");
@@ -2918,6 +3114,8 @@ int main(int argc, char **argv) {
            "it shows as one console with both routes, over PSN as chosen");
     app_reg_submit_pin("192.168.1.60", "12345678", true, 0);
     pump(2600);
+    expect(app_reg_state() == APP_REG_SUCCESS && config_host(comb_entry) && config_host(comb_entry)->server_mac[0] != 0,
+           "the combined route check below follows an actual successful PIN renewal");
     app_reg_cancel();
     const config_host_t *after = config_host(comb_entry);
     expect(comb_entry >= 0 && after && after->via_psn && after->prefer_psn && after->psn_uid[0] == 0x5a &&
@@ -2985,6 +3183,20 @@ int main(int argc, char **argv) {
     app_disconnect();
     pump(600);
 
+    setenv("HOTARU_SIM_MEDIA_REFUSED", "1", 1);
+    for (int media_route = 0; media_route < 2; ++media_route) {
+        config_get()->lab.route = media_route ? LAB_PSN_ONLY : LAB_PREFER_LAN;
+        unsigned before_error = app_conn_error_gen();
+        app_connect();
+        pump(3500);
+        expect(app_conn_state() == CONN_IDLE && !app_conn_fallback() && !app_lan_retry_pending() && !app_psn_offer() &&
+                   app_conn_error_gen() == before_error + 1 && !strcmp(app_conn_error_why(), SESSION_MEDIA_REFUSED_WHY),
+               media_route ? "a local playback error ends the PSN attempt once"
+                           : "a rejected TV player cannot trigger a LAN retry or PSN fallback");
+    }
+    config_get()->lab.route = LAB_AUTO;
+    unsetenv("HOTARU_SIM_MEDIA_REFUSED");
+
     /* a console in rest mode (".97") is woken first; the session starts once it answers ready */
     app_reg_submit_pin("192.168.1.97", "12345678", true, 0);
     pump(2600);
@@ -3008,6 +3220,32 @@ int main(int argc, char **argv) {
     expect(app_conn_state() == CONN_STREAMING, "... and streams");
     app_disconnect();
     pump(600);
+
+    /* Discovery simulates only the first response at an IP. Give a different
+     * paired PS5 the same saved address and ensure it cannot borrow that reply. */
+    config_host_t stale_ps5 = { .is_ps5 = true,
+                                .nickname = "Old PS5",
+                                .addr = "192.168.1.97",
+                                .server_mac = { 0x02, 0xff, 0xff, 0xff, 0xff, 0x97 },
+                                .psn_account_id = { 0x55 } };
+    int stale_entry = config_host_count();
+    bool stale_added = config_host_add(&stale_ps5);
+    app_init(ui_app_changed);
+    pump(800);
+    const app_host_t *old_ps5 = app_host(app_host_count() - 1);
+    expect(stale_added && old_ps5 && !strcmp(old_ps5->name, "Old PS5") && !old_ps5->firmware[0] &&
+               old_ps5->state != HOST_READY && old_ps5->state != HOST_STANDBY && app_host(rest) &&
+               app_host(rest)->state == HOST_READY,
+           "same kind and same IP never override a known, different MAC");
+    memset(stale_ps5.server_mac, 0, sizeof(stale_ps5.server_mac));
+    expect(stale_added && config_host_update(stale_entry, &stale_ps5), "simulate a legacy pairing with no MAC");
+    app_init(ui_app_changed);
+    pump(800);
+    old_ps5 = app_host(app_host_count() - 1);
+    expect(stale_added && old_ps5 && old_ps5->state == HOST_READY && old_ps5->firmware[0],
+           "legacy entries still match the address and console kind");
+    if (stale_added) config_host_remove(stale_entry);
+    app_init(ui_app_changed);
 
     /* the unpaired PS5 is offered to Add a console; a paired console the router moved is followed
      * by its MAC (and then it is not offered any more) */
@@ -3073,6 +3311,19 @@ int main(int argc, char **argv) {
            "... and each refusal is a new failure, even while the last one is still up");
     unsetenv("HOTARU_SIM_NO_MEDIA");
 
+    setenv("HOTARU_SIM_MEDIA_REFUSED", "1", 1);
+    config_get()->lab.core = true;
+    app_connect();
+    pump(700);
+    expect(app_conn_state() == CONN_IDLE && !session_active_host() &&
+               !strcmp(app_conn_error_why(), SESSION_MEDIA_REFUSED_WHY) &&
+               !strcmp(home_notice_text(), "TV playback could not start"),
+           "Core surfaces the local TV refusal and returns to Home");
+    home_check("lab-tv-refused");
+    app_connect();
+    app_disconnect();
+    config_get()->lab.core = false;
+    unsetenv("HOTARU_SIM_MEDIA_REFUSED");
     app_connect(); /* the same console, with the media API there */
     pump(400);
     expect(app_conn_state() == CONN_CONNECTING && !strcmp(home_notice_text(), "") &&
@@ -3181,6 +3432,13 @@ int main(int argc, char **argv) {
         setenv("SHIM_PAD2_NAME", "Pro Controller", 1);
         setenv("SHIM_PAD2_LAYOUT", "nintendo", 1);
         struct input_event pev[2] = { { .type = EV_KEY, .code = 0x131, .value = 1 } }; /* B, the bottom button */
+        setenv("SHIM_PAD2_AXIS", "3", 1); /* Switch Pro right stick, ABS_RX */
+        setenv("SHIM_PAD2_VALUE", "0", 1);
+        pump(3200);
+        expect(have_pro_st && !shim_grabbed(pro_st.st_dev, pro_st.st_ino) && input_pad_state() == PAD_ONLINE,
+               "a secondary pad must also centre its own sticks before being held");
+        unsetenv("SHIM_PAD2_AXIS");
+        unsetenv("SHIM_PAD2_VALUE");
         pump(3500);
         if (write(pro_w, pev, sizeof(pev[0])) != (ssize_t)sizeof(pev[0])) printf("pro write failed\n");
         pump(80);
@@ -3231,6 +3489,26 @@ int main(int argc, char **argv) {
         g_pad_r = open(g_node, O_RDONLY | O_NONBLOCK);
         g_pad_w = open(g_node, O_WRONLY | O_NONBLOCK);
         fake_sysfs_pad(ps_name);
+        unsigned pro_serial = input_pad_serial();
+        setenv("SHIM_PAD_NO_GRAB", "1", 1);
+        pump(3200);
+        expect(input_pad_state() == PAD_ONLINE && input_pad_kind() == PAD_KIND_SWITCH_PRO &&
+                   input_pad_serial() == pro_serial && have_pro_st && shim_grabbed(pro_st.st_dev, pro_st.st_ino),
+               "a failed grab of the preferred pad leaves the active controller alone");
+        unsetenv("SHIM_PAD_NO_GRAB");
+        setenv("SHIM_PAD_AXIS", "2", 1); /* uhid right stick, ABS_Z */
+        setenv("SHIM_PAD_VALUE", "0", 1);
+        pump(3200);
+        keys[1].value = 1; /* Switch A is Circle, while 0x130 on uhid would be Square */
+        bool sent = write(pro_w, &keys[1], sizeof(keys[1])) == (ssize_t)sizeof(keys[1]);
+        pump(80);
+        expect(sent && input_pad_serial() == pro_serial && (session_last_pad()->buttons & SESSION_PAD_BTN_CIRCLE) &&
+                   g_pad_offline_events == offline_before,
+               "the old pad keeps its input mapping while the preferred stick is deflected");
+        keys[1].value = 0;
+        if (write(pro_w, &keys[1], sizeof(keys[1])) != (ssize_t)sizeof(keys[1])) printf("pro write failed\n");
+        unsetenv("SHIM_PAD_AXIS");
+        unsetenv("SHIM_PAD_VALUE");
         pump(7000);
         pad_ev(EV_KEY, 0x131, 1); /* Cross */
         pump(80);
@@ -3296,6 +3574,7 @@ int main(int argc, char **argv) {
         ui_perf_tick(true);
         g_now += 1000;
     }
+    lab_submit_window(61, 2, 0, g_now);
     lab_record("HL audio frame_dup=14 frame_late=5", g_now);
     lab_record("HL frames missing=3 recovered=12", g_now);
     lab_snapshot_t snap;
@@ -3369,7 +3648,20 @@ int main(int argc, char **argv) {
     g_now += 1000; /* next one-second health poll */
     ui_perf_tick(true);
     pump(100);
+    expect(find_visible_text(lv_layer_top(), "NDL max gap  --"), "Core has no submission gap until a complete window");
+    lab_submit_window(58, 3, 2, g_now);
+    g_now += 1000;
+    ui_perf_tick(true);
+    pump(50);
+    expect(find_visible_text(lv_layer_top(), "NDL max gap  58 ms") &&
+               find_visible_text(lv_layer_top(), "Gaps 50+ ms  3"),
+           "Core presents NDL submission gaps separately from RX statistics");
     shot_ex("lab-core", true);
+    g_now += 16000;
+    ui_perf_tick(true);
+    pump(50);
+    expect(find_visible_text(lv_layer_top(), "NDL max gap  --"),
+           "stale submission gaps expire without becoming healthy zeroes");
     config_get()->lab.core = false;
     config_get()->lab.compact = true;
     overflow_check(lv_layer_top());
@@ -3617,21 +3909,43 @@ int main(int argc, char **argv) {
     pump(200);
     key(SDLK_RIGHT);
     shot("confirm-forget-focused");
+    blocked = block_save(blocked_path, sizeof(blocked_path));
+    expect(blocked, "block the confirmed Forget write");
     key(SDLK_RETURN);
     pump(400);
+    expect(ui_confirm_active() && ui_dialog_focus() == 0 && app_host_count() == n_before &&
+               find_visible_part(ui_dialog_root(), "Nothing was removed") &&
+               find_visible_text(ui_dialog_root(), "Retry"),
+           "failed Forget keeps the console and offers retry with Cancel selected");
+    if (ui_confirm_active()) overflow_check(ui_dialog_root());
+    shot("lab-forget-failed");
+    if (blocked) expect(rmdir(blocked_path) == 0, "restore test writes for Forget");
+    if (ui_confirm_active()) {
+        key(SDLK_RIGHT);
+        key(SDLK_RETURN);
+        pump(400);
+    }
     expect(!ui_confirm_active() && app_host_count() == n_before - 1, "confirming the dialog forgets the console");
 
     /* forgetting a grouped console removes its PIN pairing and its PSN entry */
     both = find_host(true, true);
     int entries_before = config_host_count(), grouped_before = count_hosts(true, true);
     app_select(both);
-    app_forget();
+    blocked = block_save(blocked_path, sizeof(blocked_path));
+    expect(blocked && !app_forget() && app_selected() == both && config_host_count() == entries_before &&
+               count_hosts(true, true) == grouped_before && app_host(both) && app_host(both)->lan &&
+               app_host(both)->psn,
+           "neither route is removed when saving a grouped Forget fails");
+    if (blocked) expect(rmdir(blocked_path) == 0, "restore writes for grouped Forget");
+    expect(app_forget() && config_load() && config_host_count() == entries_before - 2,
+           "retrying grouped Forget persists both removals in one save");
+    app_init(ui_app_changed);
     pump(150);
     expect(both >= 0 && config_host_count() == entries_before - 2 && count_hosts(true, true) == grouped_before - 1,
            "forgetting a grouped console removes both of its entries");
 
     /* forgetting every console leaves the empty state: only the Add tile, nothing selected */
-    while (app_host_count()) app_forget();
+    while (app_host_count() && app_forget()) {} /* do not loop forever on failed writes */
     pump(600);
     fails0 = g_fail;
     home_check("home-empty");

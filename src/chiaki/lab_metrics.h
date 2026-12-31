@@ -16,6 +16,11 @@ typedef struct {
     unsigned restarts, target_bitrate, cc_windows;
     uint32_t target_at, cc_at;
     bool has_window, has_frames, has_audio, has_target, has_cc, has_playback, core;
+    /* Last completed ~10 s NDL submission window, not display completion. */
+    int submit_gap_ms;
+    unsigned long_gaps, audio_skips;
+    uint32_t submit_at;
+    bool has_submit;
     unsigned last_video;
     bool seen;
 } lab_snapshot_t;
@@ -29,6 +34,7 @@ void lab_snapshot(lab_snapshot_t *out);
  * every ten seconds. Negative delay or drop counts mean no sample is available. */
 void lab_playback(bool core, int delay_ms, unsigned restarts);
 void lab_udp(int64_t delta);
+void lab_submit_window(int max_gap_ms, unsigned long_gaps, unsigned audio_skips, uint32_t now);
 void lab_idr_sent(uint32_t now);
 bool lab_recovery_pending(uint32_t now);
 unsigned lab_recovery_due(uint32_t now); /* 1 for rejected data, 2 for a stall */

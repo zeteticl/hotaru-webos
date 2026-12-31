@@ -183,34 +183,55 @@ static void v1_place(int width, int height) {
     }
 }
 
+/* Keep v2 allocation dimensions separate from the requested stream profile.
+ * Both sizes are still identical, including on H.265. */
+static void load_dimensions(const stream_settings_t *stream, int *width, int *height) {
+    *width = stream->width;
+    *height = stream->height;
+}
+
+enum { MEDIA_API, MEDIA_INIT, MEDIA_V1_VIDEO, MEDIA_V1_AUDIO, MEDIA_V2_LOAD };
+
+static void media_result(int stage, int rc, int width, int height) {
+    log_msg("HL connection api=%d media_stage=%d rc=%d load_w=%d load_h=%d", (int)g_api.kind, stage, rc, width, height);
+}
+
 bool ndl_open(const stream_settings_t *stream) {
     if (g.loaded) return true;
-    if (!stream || !api_load()) return false;
+    if (!stream || !api_load()) {
+        media_result(MEDIA_API, -1, 0, 0);
+        return false;
+    }
     const ndl_api_t *a = &g_api.api;
     const ndl_common_t *c = &g_api.common;
     if (!g.initialized) {
         const char *appid = getenv("APPID");
         if (!appid || !*appid) appid = "com.renjfk.hotaru";
         int r = c->init(appid, NULL);
+        media_result(MEDIA_INIT, r, 0, 0);
         if (r != 0) {
-            log_event(LOG_ERR, "NDL", "DirectMediaInit failed: %s", c->error());
+            log_event(LOG_ERR, "NDL", "DirectMediaInit failed (%d)", r);
             return false;
         }
         g.initialized = true;
-        log_event(LOG_OK, "NDL", "DirectMediaInit ok (%s)", appid);
+        log_event(LOG_OK, "NDL", "DirectMediaInit ok");
     }
 
     if (g_api.kind == NDL_V1) { /* no load step: video and audio are opened one by one */
         int r = ndl_v1_video_open((int)stream->width, (int)stream->height);
+        media_result(MEDIA_V1_VIDEO, r, stream->width, stream->height);
         if (r != 0) {
             log_event(LOG_ERR, "NDL", "DirectVideoOpen failed (%d)", r);
+            ndl_close();
             return false;
         }
         v1_place((int)stream->width, (int)stream->height);
         r = ndl_v1_audio_open(2, NDL_AUDIO_RATE);
+        media_result(MEDIA_V1_AUDIO, r, 0, 0);
         if (r != 0) {
             log_event(LOG_ERR, "NDL", "DirectAudioOpen failed (%d)", r);
             ndl_v1_video_close();
+            ndl_close();
             return false;
         }
         g_hdr = false;
@@ -224,8 +245,7 @@ bool ndl_open(const stream_settings_t *stream) {
 
     NDL_DIRECTMEDIA_DATA_INFO_T info;
     memset(&info, 0, sizeof(info));
-    info.video.width = (int)stream->width;
-    info.video.height = (int)stream->height;
+    load_dimensions(stream, &info.video.width, &info.video.height);
     info.video.type = stream->codec == CODEC_H264 ? NDL_VIDEO_TYPE_H264 : NDL_VIDEO_TYPE_H265;
     info.audio.type = NDL_AUDIO_TYPE_PCM;
     info.audio.pcm.type = NDL_AUDIO_TYPE_PCM;
@@ -234,8 +254,10 @@ bool ndl_open(const stream_settings_t *stream) {
     info.audio.pcm.sampleRate = NDL_DIRECTMEDIA_AUDIO_PCM_SAMPLE_RATE_OF(NDL_AUDIO_RATE);
 
     int r = a->load(&info, load_cb);
+    media_result(MEDIA_V2_LOAD, r, info.video.width, info.video.height);
     if (r != 0) {
-        log_event(LOG_ERR, "NDL", "DirectMediaLoad failed: %s", c->error());
+        log_event(LOG_ERR, "NDL", "DirectMediaLoad failed (%d)", r);
+        ndl_close();
         return false;
     }
     g_hdr = (stream->hdr || stream->codec == CODEC_H265_HDR);
@@ -262,6 +284,7 @@ void ndl_close(void) {
         g_api.common.quit();
         g.initialized = false;
     }
+    g.video_error_logged = g.audio_error_logged = false;
 }
 
 /* ---------- HDR10 ----------

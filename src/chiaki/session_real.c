@@ -26,6 +26,7 @@
 
 #include <SDL.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -39,7 +40,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-#include <curl/curl.h>
+#include "../net/psn_transfer.h"
 #include <json-c/json.h>
 
 #include <chiaki/audioreceiver.h>
@@ -287,7 +288,11 @@ static struct {
     unsigned push_max_ms;                  /* the longest NDL_DirectVideoPlay call */
     int vbuf_max, abuf_max_ms;             /* NDL's render queue (frames) and unplayed audio, -1 unknown */
     unsigned video_rejects, audio_rejects; /* NDL API failures, not hardware decode completion */
-    unsigned pace_restarts;                /* smoothing: stalls longer than the delay (pacer_t.restarts) */
+    bool have_accepted;
+    uint32_t last_accepted_ms; /* retained across report windows, reset by media_begin */
+    int accepted_submit_gap_max;
+    unsigned accepted_submit_gap_ge50, audio_skips;
+    unsigned pace_restarts; /* smoothing: stalls longer than the delay (pacer_t.restarts) */
     /* session_stats(): monotonic totals and the live window over them, for the stream menu */
     uint64_t total_frames, total_bytes;
     uint32_t live_ms; /* when the live window started, 0 = not yet */
@@ -322,6 +327,23 @@ static void sync_playback(void) {
 }
 static bool g_audio_refill = true; /* audio feeder thread: build the queue up before playing */
 
+/* g_lock held. Measure successful NDL call completions, not presentation.
+ * A gap belongs to the window where its second submission succeeded. */
+static void video_submission_locked(bool accepted, uint32_t now) {
+    if (!accepted) {
+        ++g_stats.video_rejects;
+        return;
+    }
+    if (g_stats.have_accepted) {
+        uint32_t delta = now - g_stats.last_accepted_ms;
+        int gap = delta > INT_MAX ? INT_MAX : (int)delta;
+        if (gap > g_stats.accepted_submit_gap_max) g_stats.accepted_submit_gap_max = gap;
+        if (gap >= 50) ++g_stats.accepted_submit_gap_ge50;
+    }
+    g_stats.last_accepted_ms = now;
+    g_stats.have_accepted = true;
+}
+
 /* video feeder thread: the still-encoded NAL units go to the TV's hardware decoder */
 static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms, void *user) {
     (void)tag;
@@ -339,11 +361,12 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
     }
     uint32_t t0 = SDL_GetTicks();
     bool accepted = ndl_push_video(data, len, 0);
-    unsigned took = SDL_GetTicks() - t0;
+    uint32_t submitted = SDL_GetTicks();
+    unsigned took = submitted - t0;
     int queued = ndl_video_buffered();
-    lab_video(accepted, queued, SDL_GetTicks());
+    lab_video(accepted, queued, submitted);
     if (g_lock) SDL_LockMutex(g_lock);
-    if (!accepted) g_stats.video_rejects++;
+    video_submission_locked(accepted, submitted);
     if (took > g_stats.push_max_ms) g_stats.push_max_ms = took;
     if (queued > g_stats.vbuf_max) g_stats.vbuf_max = queued;
     g_stats.pace_restarts = g_vpace.restarts;
@@ -384,7 +407,13 @@ static void audio_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
         memcpy(&h, data, sizeof(h));
         g_opus_sink.header_cb(&h, g_opus_sink.user);
     } else if (tag == AUDIO_FRAME) {
-        if (!audio_pace()) return;
+        if (!audio_pace()) {
+            /* This packet reached the feeder but was deliberately skipped to catch up. */
+            if (g_lock) SDL_LockMutex(g_lock);
+            ++g_stats.audio_skips;
+            if (g_lock) SDL_UnlockMutex(g_lock);
+            return;
+        }
         g_opus_sink.frame_cb(data, len, g_opus_sink.user);
         int ms = ndl_audio_buffered_ms();
         if (g_lock) SDL_LockMutex(g_lock);
@@ -410,8 +439,10 @@ static void opus_frame_cb(int16_t *buf, size_t samples_count, void *user) {
 
 /* the feeders, the decoder and NDL for one session; the libchiaki callbacks below fall back to
  * running the work inline if a feeder could not be started */
-static void media_begin(const stream_settings_t *stream) {
-    ndl_open(stream); /* best effort: real on the TV, a stub otherwise */
+static bool media_begin(const stream_settings_t *stream) {
+#ifdef HOTARU_HAVE_NDL
+    if (!ndl_open(stream)) return false; /* no feeders or decoder acquired yet */
+#endif
     chiaki_opus_decoder_init(&g_opus, &g_log);
     chiaki_opus_decoder_set_cb(&g_opus, opus_settings_cb, opus_frame_cb, NULL);
     chiaki_opus_decoder_get_sink(&g_opus, &g_opus_sink);
@@ -424,8 +455,10 @@ static void media_begin(const stream_settings_t *stream) {
     if (!g_video_feed || !g_audio_feed) log_msg("media: feeder thread failed, decoding on the receive thread");
     if (g_lock) SDL_LockMutex(g_lock);
     memset(&g_stats, 0, sizeof(g_stats));
+    g_stats.accepted_submit_gap_max = -1;
     g_stats.vbuf_max = g_stats.abuf_max_ms = -1;
     if (g_lock) SDL_UnlockMutex(g_lock);
+    return true;
 }
 
 /* only once libchiaki's threads are joined: nothing may push any more */
@@ -474,12 +507,11 @@ static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
     if (g_lock) SDL_UnlockMutex(g_lock);
     if (!g_video_feed) {
         bool accepted = ndl_push_video(buf, buf_size, 0);
-        lab_video(accepted, -1, SDL_GetTicks());
-        if (!accepted) {
-            if (g_lock) SDL_LockMutex(g_lock);
-            g_stats.video_rejects++;
-            if (g_lock) SDL_UnlockMutex(g_lock);
-        }
+        uint32_t submitted = SDL_GetTicks();
+        lab_video(accepted, -1, submitted);
+        if (g_lock) SDL_LockMutex(g_lock);
+        video_submission_locked(accepted, submitted);
+        if (g_lock) SDL_UnlockMutex(g_lock);
         return accepted;
     }
     /* a full queue refuses the frame; returning false keeps libchiaki from using it as a reference */
@@ -661,9 +693,20 @@ static void fill_video_profile(ChiakiConnectInfo *info, const config_host_t *hos
             stream->width, stream->height, stream->fps, (int)codec);
 }
 
-/* libchiaki startup shared by both paths: media, callbacks + chiaki_session_start */
-static bool session_begin(const stream_settings_t *stream) {
-    media_begin(stream);
+/* A synchronous start failure normally triggers a route fallback. Enqueue the
+ * terminal local error instead, as on the asynchronous PSN path. */
+static const session_event_t g_media_refused = { .type = SESSION_EV_QUIT,
+                                                 .media_refused = true,
+                                                 .reason = SESSION_MEDIA_REFUSED_WHY };
+
+typedef enum { BEGIN_OK, BEGIN_FAILED, BEGIN_MEDIA_REFUSED } begin_t;
+
+/* Both failures leave libchiaki finalised. media_end requires a successful media_begin. */
+static begin_t session_begin(const stream_settings_t *stream) {
+    if (!media_begin(stream)) {
+        chiaki_session_fini(&g_session);
+        return BEGIN_MEDIA_REFUSED;
+    }
     ChiakiAudioSink sink = { .user = NULL, .header_cb = audio_header_cb, .frame_cb = audio_frame_cb };
     chiaki_session_set_audio_sink(&g_session, &sink);
     chiaki_session_set_event_cb(&g_session, session_event_cb, NULL);
@@ -679,9 +722,9 @@ static bool session_begin(const stream_settings_t *stream) {
         log_event(LOG_ERR, "NET", "chiaki_session_start failed: %s", chiaki_error_string(err));
         chiaki_session_fini(&g_session);
         media_end();
-        return false;
+        return BEGIN_FAILED;
     }
-    return true;
+    return BEGIN_OK;
 }
 
 static bool session_start_lan(const config_host_t *host, const stream_settings_t *stream) {
@@ -706,7 +749,12 @@ static bool session_start_lan(const config_host_t *host, const stream_settings_t
         log_event(LOG_ERR, "NET", "chiaki_session_init failed: %s", chiaki_error_string(err));
         return false;
     }
-    if (!session_begin(stream)) return false;
+    begin_t begun = session_begin(stream);
+    if (begun == BEGIN_MEDIA_REFUSED) {
+        sess_push(&g_media_refused);
+        return true;
+    }
+    if (begun != BEGIN_OK) return false;
 
     g_host = *host;
     g_host.nickname[sizeof(g_host.nickname) - 1] = '\0';
@@ -755,7 +803,7 @@ static int psn_conn_thread(void *data) {
     psn_conn_job *job = data;
     ChiakiHolepunchSession hp = NULL;
     ChiakiErrorCode err;
-    bool announced = false;
+    bool announced = false, media_refused = false;
 
     conn_progress(5);
     hp = chiaki_holepunch_session_init(job->token, &g_log);
@@ -812,7 +860,12 @@ static int psn_conn_thread(void *data) {
         conn_failf("Could not initialise the session (%s)", chiaki_error_string(err));
         goto done;
     }
-    if (!session_begin(&job->stream)) {
+    begin_t begun = session_begin(&job->stream);
+    if (begun == BEGIN_MEDIA_REFUSED) {
+        media_refused = true;
+        goto done;
+    }
+    if (begun != BEGIN_OK) {
         conn_failf("The console did not start the session");
         goto done;
     }
@@ -847,6 +900,8 @@ cleanup:
 done:
     if (!announced) {
         if (g_lock) SDL_LockMutex(g_lock);
+        /* Drop a cancelled attempt's event and release the busy flag atomically. */
+        if (media_refused) sess_push_locked(&g_media_refused);
         g_psn_connect_active = false;
         if (g_lock) SDL_UnlockMutex(g_lock);
     }
@@ -1033,7 +1088,10 @@ static bool start_core(const config_host_t *host, const stream_settings_t *strea
     lab_record(msg, SDL_GetTicks());
     log_msg("HL profile kbps=%d width=%d height=%d fps=%d codec=%d", effective.bitrate_kbps, effective.width,
             effective.height, effective.fps, (int)effective.codec);
-    media_begin(&effective);
+    if (!media_begin(&effective)) {
+        sess_push(&g_media_refused);
+        return true; /* no Core session started, nothing to stop */
+    }
     Result result = IO_ERROR;
     if (g_video_feed && g_audio_feed)
         result = g_core->start(&local, effective.height, effective.fps, effective.bitrate_kbps, effective.codec, &sink,
@@ -1222,10 +1280,14 @@ static void stats_tick(void) {
     int vbuf = g_stats.vbuf_max, abuf = g_stats.abuf_max_ms;
     unsigned restarts = g_stats.pace_restarts;
     unsigned vrej = g_stats.video_rejects, arej = g_stats.audio_rejects;
+    int submit_gap = g_stats.accepted_submit_gap_max;
+    unsigned long_gaps = g_stats.accepted_submit_gap_ge50, audio_skips = g_stats.audio_skips;
     uint32_t last = g_stats.last_frame_ms;
     unsigned report_id = ++g_stats.report_id;
     bool seen_video = g_stats.total_frames > 0;
     g_stats.video_rejects = g_stats.audio_rejects = 0;
+    g_stats.accepted_submit_gap_max = -1;
+    g_stats.accepted_submit_gap_ge50 = g_stats.audio_skips = 0;
     g_stats.frames = g_stats.frames_lost = g_stats.recovered = g_stats.fec_failures = g_stats.idr_requests = 0;
     g_stats.bytes = 0;
     g_stats.gap_max_ms = g_stats.push_max_ms = 0;
@@ -1234,6 +1296,9 @@ static void stats_tick(void) {
     SDL_UnlockMutex(g_lock);
 
     /* Read the clock after the snapshot so a newly received frame cannot underflow the age. */
+    lab_submit_window(submit_gap, long_gaps, audio_skips, SDL_GetTicks());
+    log_msg("HL decoder accepted_submit_gap_max=%d accepted_submit_gap_ge50=%u audio_skips=%u window_ms=%u id=%u",
+            submit_gap, long_gaps, audio_skips, (unsigned)dt, report_id);
     log_msg("HL output seen=%d last_age_ms=%u video_reject=%u audio_reject=%u id=%u", (int)seen_video,
             seen_video ? (unsigned)(SDL_GetTicks() - last) : 0U, vrej, arej, report_id);
     int64_t drops = stream_socket_drops(stream);
@@ -1596,45 +1661,21 @@ bool session_reg_begin_pin(const char *addr, const char *pin, bool ps5, const ui
 
 /* ---------- PSN account: OAuth token exchange + the attached-device list ---------- */
 
-struct http_buf {
-    char *data;
-    size_t len;
-};
-
-static size_t http_write_cb(char *ptr, size_t size, size_t nmemb, void *user) {
-    struct http_buf *b = user;
-    size_t n = size * nmemb;
-    char *p = realloc(b->data, b->len + n + 1);
-    if (!p) return 0;
-    b->data = p;
-    memcpy(b->data + b->len, ptr, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return n;
-}
-
-static void http_buf_free(struct http_buf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-}
-
 /* POST a form body to the PSN token endpoint (Basic auth with the app's client id/secret).
  * Returns the HTTP status, or -1 on a transfer error; both are logged (never the body/tokens). */
 static long psn_post_form(const char *body, struct http_buf *out) {
     CURL *h = curl_easy_init();
     if (!h) return -1;
     struct curl_slist *hdrs = curl_slist_append(NULL, "Content-Type: application/x-www-form-urlencoded");
-    curl_easy_setopt(h, CURLOPT_URL, PSN_TOKEN_URL);
-    curl_easy_setopt(h, CURLOPT_POST, 1L);
-    curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_USERPWD, PSN_CLIENT_ID ":" PSN_CLIENT_SECRET);
-    curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, http_write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
-    CURLcode rc = curl_easy_perform(h);
+    bool ready = hdrs && psn_transport(h, PSN_TOKEN_URL, false) && curl_easy_setopt(h, CURLOPT_POST, 1L) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_POSTFIELDS, body) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_USERPWD, PSN_CLIENT_ID ":" PSN_CLIENT_SECRET) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, http_write_cb) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_WRITEDATA, out) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L) == CURLE_OK;
+    CURLcode rc = ready ? curl_easy_perform(h) : CURLE_FAILED_INIT;
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     curl_slist_free_all(hdrs);
@@ -1650,16 +1691,24 @@ static long psn_post_form(const char *body, struct http_buf *out) {
 /* GET the account info (user_id + online_id); the access token is part of the URL. -1 on transfer error */
 static long psn_get_account(const char *access_token, struct http_buf *out) {
     char url[512];
-    snprintf(url, sizeof(url), "%s/%s", PSN_TOKEN_URL, access_token);
+    int length = snprintf(url, sizeof(url), "%s/%s", PSN_TOKEN_URL, access_token);
+    if (length < 0 || (size_t)length >= sizeof(url)) {
+        psn_clear_bytes(url, sizeof(url));
+        return -1;
+    }
     CURL *h = curl_easy_init();
-    if (!h) return -1;
-    curl_easy_setopt(h, CURLOPT_URL, url);
-    curl_easy_setopt(h, CURLOPT_USERPWD, PSN_CLIENT_ID ":" PSN_CLIENT_SECRET);
-    curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, http_write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
-    CURLcode rc = curl_easy_perform(h);
+    if (!h) {
+        psn_clear_bytes(url, sizeof(url));
+        return -1;
+    }
+    bool ready = psn_transport(h, url, false) &&
+                 curl_easy_setopt(h, CURLOPT_USERPWD, PSN_CLIENT_ID ":" PSN_CLIENT_SECRET) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, http_write_cb) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_WRITEDATA, out) == CURLE_OK &&
+                 curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L) == CURLE_OK;
+    psn_clear_bytes(url, sizeof(url)); /* curl copies CURLOPT_URL */
+    CURLcode rc = ready ? curl_easy_perform(h) : CURLE_FAILED_INIT;
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_cleanup(h);
@@ -1705,11 +1754,13 @@ static bool psn_token_refresh(int ai) {
     char body[1024];
     snprintf(body, sizeof(body), "grant_type=refresh_token&refresh_token=%s&scope=%s&redirect_uri=%s&", rt ? rt : "",
              sc ? sc : "", PSN_REDIRECT);
+    if (rt) psn_clear_bytes(rt, strlen(rt));
     curl_free(rt);
     curl_free(sc);
 
     struct http_buf tok = { 0 };
     long st = psn_post_form(body, &tok);
+    psn_clear_bytes(body, sizeof(body));
     bool ok = false;
     if (st == 200) {
         json_object *j = tok.data ? json_tokener_parse(tok.data) : NULL;
@@ -1726,10 +1777,13 @@ static bool psn_token_refresh(int ai) {
             ok = true;
             log_msg("psn: access token refreshed");
         }
+        psn_clear_bytes(access, sizeof(access));
+        psn_clear_bytes(new_refresh, sizeof(new_refresh));
         if (j) json_object_put(j);
     } else {
         log_msg("psn: token refresh failed (HTTP %ld)", st);
     }
+    psn_clear_bytes(refresh, sizeof(refresh));
     http_buf_free(&tok);
     return ok;
 }
@@ -1768,10 +1822,13 @@ static int psn_code_thread(void *data) {
     char body[SESSION_PSN_CODE_MAX * 3 + 512];
     snprintf(body, sizeof(body), "grant_type=authorization_code&code=%s&scope=%s&redirect_uri=%s&",
              code_esc ? code_esc : "", scope_esc ? scope_esc : "", PSN_REDIRECT);
+    if (code_esc) psn_clear_bytes(code_esc, strlen(code_esc));
     curl_free(code_esc);
     curl_free(scope_esc);
 
+    char access[256] = "", refresh[256] = "";
     long st = psn_post_form(body, &tok);
+    psn_clear_bytes(body, sizeof(body));
     if (st != 200) {
         if (st < 0) reg_push_failf(op, "Could not reach the PSN sign-in service");
         else if (st == 400 || st == 401)
@@ -1780,7 +1837,6 @@ static int psn_code_thread(void *data) {
         goto out;
     }
     json_object *jt = tok.data ? json_tokener_parse(tok.data) : NULL;
-    char access[256] = "", refresh[256] = "";
     if (!jt || !json_string(jt, "access_token", access, sizeof(access))) {
         if (jt) json_object_put(jt);
         reg_push_failf(op, "PSN did not return a token");
@@ -1819,8 +1875,12 @@ static int psn_code_thread(void *data) {
     snprintf(ev.psn.refresh_token, sizeof(ev.psn.refresh_token), "%s", refresh);
     ev.psn.expires_at = (long long)time(NULL) + (expires_in > 0 ? expires_in : 3600);
     reg_push(&ev);
+    psn_clear_bytes(&ev, sizeof(ev));
 
 out:
+    psn_clear_bytes(access, sizeof(access));
+    psn_clear_bytes(refresh, sizeof(refresh));
+    psn_clear_bytes(job, sizeof(*job));
     http_buf_free(&tok);
     http_buf_free(&acc);
     free(job);
@@ -1836,6 +1896,7 @@ bool session_reg_submit_code(const char *code) {
     snprintf(job->code, sizeof(job->code), "%s", code);
     SDL_Thread *t = SDL_CreateThread(psn_code_thread, "psn-code", job);
     if (!t) {
+        psn_clear_bytes(job, sizeof(*job));
         free(job);
         return false;
     }

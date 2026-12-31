@@ -19,7 +19,7 @@
 #define COMPACT_W       352
 #define COMPACT_H       106
 #define FULL_W          500
-#define FULL_H          600
+#define FULL_H          629
 #define INSET           SP_L
 #define TRANSLUCENT_OPA 190
 #define TRACE_X         (FULL_W - INSET - TRACE_W - 2)
@@ -29,9 +29,9 @@
 #define TRACE_BASE      22
 #define VALUE_X         172
 #define TARGET_Y        84
-#define DETAIL_TOP      330
+#define DETAIL_TOP      359
 #define DETAIL_STEP     29
-#define TOTAL_TOP       506
+#define TOTAL_TOP       535
 #define TOTAL_STEP      27
 #define POLL_MS         1000
 #define TARGET_FRESH_MS 15000
@@ -44,7 +44,7 @@ static const uint32_t g_colors[SERIES] = { COL_PSN_HI, COL_INFO, COL_PS_CROSS, C
  * separate from its temporarily clamped position above the stream menu. */
 static lv_point_t g_preferred = { PANEL_MARGIN, PANEL_MARGIN };
 static struct {
-    lv_obj_t *box, *heading, *source, *target, *wait, *estimate;
+    lv_obj_t *box, *heading, *source, *target, *wait, *estimate, *gap, *long_gaps;
     lv_obj_t *line[SERIES], *value[SERIES], *left[ROWS], *right[ROWS];
     lv_point_t pts[SERIES][SAMPLES];
     double hist[SERIES][SAMPLES];
@@ -172,16 +172,18 @@ static void create_panel(bool compact, bool transparent) {
         lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
     }
     g_panel.wait = label(INSET, 287, FONT_SMALL, COL_SUBTLE, "");
-    divider(width, 317);
+    g_panel.gap = label(INSET, 315, FONT_SMALL, COL_TEXT, "");
+    g_panel.long_gaps = label(-INSET, 315, FONT_SMALL, COL_TEXT, "");
+    divider(width, 346);
     for (int i = 0; i < ROWS; i++) {
         int y = i < VIDEO ? DETAIL_TOP + i * DETAIL_STEP : TOTAL_TOP + (i - VIDEO) * TOTAL_STEP;
         g_panel.left[i] = label(INSET, y, FONT_SMALL, COL_TEXT, "");
         g_panel.right[i] = label(-INSET, y, FONT_SMALL, COL_TEXT, "");
     }
-    g_panel.estimate = label(INSET, 443, FONT_SMALL, COL_SUBTLE, "");
-    divider(width, 471);
-    label(INSET, 480, FONT_SMALL, COL_PSN_HI, "Session totals");
-    label(-INSET, 480, FONT_SMALL, COL_SUBTLE, "-- = unavailable");
+    g_panel.estimate = label(INSET, 472, FONT_SMALL, COL_SUBTLE, "");
+    divider(width, 500);
+    label(INSET, 509, FONT_SMALL, COL_PSN_HI, "Session totals");
+    label(-INSET, 509, FONT_SMALL, COL_SUBTLE, "-- = unavailable");
 }
 
 static void trace(int i, double v, double scale, const char *fmt) {
@@ -254,21 +256,43 @@ static void details(const lab_snapshot_t *s, uint32_t now) {
     if (delay) put(g_panel.left[PLAYBACK], "Smoothing delay  %d ms", s->delay_ms);
     else put(g_panel.left[PLAYBACK], "Smoothing delay  --");
     totals(g_panel.right[PLAYBACK], "Pacing resets", s->has_playback, s->restarts);
-    put(g_panel.left[UDP], "UDP socket drops (10 s)");
-    if (!s->core && s->udp_delta >= 0) put(g_panel.right[UDP], "%lld", (long long)s->udp_delta);
-    else put(g_panel.right[UDP], "--");
-    put(g_panel.left[FEEDBACK], "Capped loss estimate");
-    if (!s->core && s->has_cc && (int32_t)(now - s->cc_at) < WINDOW_FRESH_MS) {
-        if (s->loss_delta == 1 || s->loss_delta == -1)
-            put(g_panel.right[FEEDBACK], "%+lld packet", (long long)s->loss_delta);
-        else if (s->loss_delta) put(g_panel.right[FEEDBACK], "%+lld packets", (long long)s->loss_delta);
-        else put(g_panel.right[FEEDBACK], "0 packets");
-        if (s->cc_windows == 1) put(g_panel.estimate, "Legacy minus corrected for one report");
-        else if (s->cc_windows) put(g_panel.estimate, "Legacy minus corrected over %u reports", s->cc_windows);
-        else put(g_panel.estimate, "Legacy minus corrected for the same sample");
+    /* A missing interval means fewer than two usable timestamps. Never show it as zero gaps. */
+    bool recent = s->has_submit && (int32_t)(now - s->submit_at) < 15000;
+    if (recent && s->submit_gap_ms >= 0) {
+        put(g_panel.gap, "NDL max gap  %d ms", s->submit_gap_ms);
+        put(g_panel.long_gaps, "Gaps 50+ ms  %u", s->long_gaps);
     } else {
-        put(g_panel.right[FEEDBACK], "--");
-        put(g_panel.estimate, s->core ? "Core #54 does not compare loss reports" : "Waiting for paired loss reports");
+        put(g_panel.gap, "NDL max gap  --");
+        put(g_panel.long_gaps, "Gaps 50+ ms  --");
+    }
+    if (!s->core) {
+        put(g_panel.left[UDP], "UDP socket drops (10 s)");
+        if (s->udp_delta >= 0) put(g_panel.right[UDP], "%lld", (long long)s->udp_delta);
+        else put(g_panel.right[UDP], "--");
+        put(g_panel.left[FEEDBACK], "Capped loss estimate");
+        if (s->has_cc && (int32_t)(now - s->cc_at) < WINDOW_FRESH_MS) {
+            if (s->loss_delta == 1 || s->loss_delta == -1)
+                put(g_panel.right[FEEDBACK], "%+lld packet", (long long)s->loss_delta);
+            else if (s->loss_delta) put(g_panel.right[FEEDBACK], "%+lld packets", (long long)s->loss_delta);
+            else put(g_panel.right[FEEDBACK], "0 packets");
+            if (s->cc_windows == 1) put(g_panel.estimate, "Legacy minus corrected for one report");
+            else if (s->cc_windows) put(g_panel.estimate, "Legacy minus corrected over %u reports", s->cc_windows);
+            else put(g_panel.estimate, "Legacy minus corrected for the same sample");
+        } else {
+            put(g_panel.right[FEEDBACK], "--");
+            put(g_panel.estimate, "Waiting for paired loss reports");
+        }
+    } else {
+        /* The Core module has no socket or paired loss report API. Use the space
+         * for the actual local pipeline instead of rows of unavailable counts. */
+        put(g_panel.left[UDP], "Audio packets skipped");
+        if (recent) put(g_panel.right[UDP], "%u", s->audio_skips);
+        else put(g_panel.right[UDP], "--");
+        put(g_panel.left[FEEDBACK], "Last submit attempt");
+        if (s->seen && (int32_t)(now - s->last_video) >= 0)
+            put(g_panel.right[FEEDBACK], "%u ms ago", (unsigned)(now - s->last_video));
+        else put(g_panel.right[FEEDBACK], "--");
+        put(g_panel.estimate, "Submission does not confirm display");
     }
     bool frames = s->has_frames;
     bool audio = !s->core && s->has_audio;
@@ -318,8 +342,11 @@ static void update(uint32_t now) {
     trace(2, fresh ? s.jitter_us / 1000.0 : -1, 2, "%.2f ms");
     trace(3, fresh ? (double)s.timeouts : -1, 4, "%.0f");
     trace(4, s.seen && (int32_t)(now - s.last_video) < 2000 ? s.queued : -1, 5, "%.0f");
-    if (fresh) put(g_panel.wait, "Packet wait %u ms" BULLET "%.1f s window", s.budget_ms, s.window_ms / 1000.0);
-    else put(g_panel.wait, s.core ? "Core #54 has no Lab X packet timing data" : "Waiting for packet timing data");
+    if (fresh)
+        put(g_panel.wait, "Wait %u ms" BULLET "%.1f s" BULLET "NDL gaps (10 s)", s.budget_ms, s.window_ms / 1000.0);
+    else
+        put(g_panel.wait,
+            s.core ? "TV submission gaps and skips (10 s)" : "Waiting for timing" BULLET "NDL gaps (10 s)");
     details(&s, now);
 }
 

@@ -124,6 +124,12 @@ static void sim_session_step(void) {
 bool session_start(const config_host_t *host, const stream_settings_t *stream) {
     lock_init();
     if (g_session.active || !host || !stream) return false;
+    const char *refused = getenv("HOTARU_SIM_MEDIA_REFUSED");
+    if (refused && !strcmp(refused, "1")) {
+        session_event_t ev = { .type = SESSION_EV_QUIT, .media_refused = true, .reason = SESSION_MEDIA_REFUSED_WHY };
+        sess_push(&ev);
+        return true;
+    }
     log_msg("session: simulated start with %s (%s) %dx%d@%d", host->nickname, host->addr, stream->width, stream->height,
             stream->fps);
     g_session.active = true;
@@ -138,6 +144,10 @@ bool session_start(const config_host_t *host, const stream_settings_t *stream) {
 }
 
 void session_stop(void) {
+    /* A cancelled attempt must not deliver its queued refusal to the next session. */
+    if (g_lock) SDL_LockMutex(g_lock);
+    g_sess_head = g_sess_tail;
+    if (g_lock) SDL_UnlockMutex(g_lock);
     if (!g_session.active) return;
     log_msg("session: simulated stop with %s", g_session.host.nickname);
     g_session.active = false;

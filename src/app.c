@@ -94,6 +94,7 @@ static struct {
     app_reg_state_t state;
     app_reg_method_t method;
     int account;           /* the PSN account this operation uses */
+    int pin_entry;         /* a completed PIN pairing awaiting a save retry */
     uint8_t account_id[8]; /* ... its id (all zero when it has none) */
     uint8_t linked_id[8];  /* the account the last PSN link added, all zero when none */
     bool ps5;
@@ -221,7 +222,9 @@ static int found_index(const config_host_t *c, bool *by_mac) {
             return i;
         }
     *by_mac = false;
-    if (!c->addr[0]) return -1;
+    /* A different console may have acquired the old address through DHCP.
+     * Only legacy entries without a known MAC can match by address alone. */
+    if (mac_set(c->server_mac) || !c->addr[0]) return -1;
     for (int i = 0; i < g_disc.n; i++)
         if (!strcmp(c->addr, g_disc.list[i].addr) && g_disc.list[i].ps5 == c->is_ps5) return i;
     return -1;
@@ -770,29 +773,21 @@ void app_wake(void) {
 
 /* Destructive: the caller (Home's "Forget this console") confirms in ui/dialog first. Forgetting drops the
  * pairing keys and needs a new registration. */
-void app_forget(void) {
+bool app_forget(void) {
     const app_host_t *h = app_host(g_selected);
-    if (!h) return;
+    if (!h) return false;
     if (g_conn != CONN_IDLE) {
         log_event(LOG_WARN, "HOST", "Disconnect before forgetting %s", h->name);
-        return;
+        return false;
     }
     char name[64];
     snprintf(name, sizeof(name), "%s", h->name);
-    int a = g_routes[g_selected].lan, b = g_routes[g_selected].psn; /* the higher index first */
-    if (a < b) {
-        int t = a;
-        a = b;
-        b = t;
-    }
-    bool ok = a >= 0 && config_host_remove(a);
-    if (b >= 0 && b != a) ok = config_host_remove(b) || ok;
-    if (!ok) return;
-    config_save();
+    if (!config_forget_hosts(g_routes[g_selected].lan, g_routes[g_selected].psn)) return false;
     hosts_sync();
     log_event(LOG_WARN, "HOST", "Forgot %s", name);
     notify(APP_CHANGED_HOSTS);
     notify(APP_CHANGED_HOST);
+    return true;
 }
 
 /* ---------- registration ---------- */
@@ -836,6 +831,34 @@ static void reg_fail(const char *reason) {
     notify(APP_CHANGED_REG);
 }
 
+static void pin_result(const app_host_t *h, bool saved) {
+    g_reg.progress = 100;
+    if (saved) {
+        g_reg.state = APP_REG_SUCCESS;
+        snprintf(g_reg.status, sizeof(g_reg.status), "Paired with %s", h->name);
+        log_event(LOG_OK, "REG", "PIN pairing saved");
+    } else {
+        g_reg.state = APP_REG_TEMPORARY;
+        snprintf(g_reg.status, sizeof(g_reg.status), "Paired, but not saved");
+        log_event(LOG_WARN, "REG", "PIN pairing is available in memory. Choose Retry save to keep it.");
+    }
+}
+
+bool app_reg_retry_save(void) {
+    if (g_reg.state != APP_REG_TEMPORARY || g_reg.method != APP_REG_METHOD_PIN) return false;
+    const app_host_t *h = app_host(g_selected);
+    const config_host_t *entry = config_host(g_reg.pin_entry);
+    if (!h || !entry || g_routes[g_selected].lan != g_reg.pin_entry ||
+        memcmp(entry->psn_account_id, g_reg.account_id, sizeof(g_reg.account_id)) != 0)
+        return false;
+    /* The console has already accepted the PIN. Retry only the current local
+     * file, never the network registration or a stale copy of its credentials. */
+    if (!config_save()) return false;
+    pin_result(h, true);
+    notify(APP_CHANGED_REG);
+    return true;
+}
+
 static void reg_success(const config_host_t *paired) {
     config_host_t partnered = *paired;
     memcpy(partnered.psn_account_id, g_reg.account_id, sizeof(partnered.psn_account_id));
@@ -860,14 +883,12 @@ static void reg_success(const config_host_t *paired) {
         return;
     }
     if (i < 0) i = config_host_count() - 1;
-    config_save();
+    bool saved = config_save();
     hosts_sync();
     g_selected = host_of_entry(i);
     const app_host_t *h = app_host(g_selected);
-    g_reg.state = APP_REG_SUCCESS;
-    g_reg.progress = 100;
-    snprintf(g_reg.status, sizeof(g_reg.status), "Paired with %s", h->name);
-    log_event(LOG_OK, "REG", "Registered %s (%s)", h->name, h->addr);
+    g_reg.pin_entry = i;
+    pin_result(h, saved);
     notify(APP_CHANGED_HOSTS);
     notify(APP_CHANGED_HOST);
     notify(APP_CHANGED_REG);
@@ -1222,6 +1243,17 @@ static void session_ev(const session_event_t *ev) {
             break;
         case SESSION_EV_TRIGGER_POWER: input_triggers_power((trig_power_t)ev->trigger_power); break;
         case SESSION_EV_QUIT:
+            /* A local decoder refusal cannot be fixed by retrying the console or sending
+             * this session over PSN. Stop pending quality restarts as well. */
+            if (ev->media_refused) {
+                if (g_conn == CONN_IDLE) break;
+                g_restart_at = 0;
+                g_restart_tries = 0;
+                conn_fail("TV playback could not start", ev->reason);
+                conn_close();
+                log_event(LOG_ERR, "MEDIA", "%s", ev->reason);
+                break;
+            }
             if (g_conn == CONN_CONNECTING && g_restart_tries > 1) {
                 /* a restart the console refused (usually: the old session is still in use) */
                 session_stop();

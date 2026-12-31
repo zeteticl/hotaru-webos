@@ -75,7 +75,7 @@ static struct {
     /* pairing, signing in */
     lv_obj_t *pair_title, *pair_ring, *pair_pct, *pair_art_box, *link_ring, *link_pct, *link_status;
     /* ready */
-    lv_obj_t *done_title, *done_btn[2], *done_box;
+    lv_obj_t *done_title, *done_text, *done_btn[2], *done_box, *retry_save;
     /* PSN sign-in */
     lv_obj_t *code_ta, *link_btn, *psn_msg;
     /* the consoles found */
@@ -136,7 +136,7 @@ static int progress(int *count, const char **name) {
     }
     *count = len;
     if (at < 0) { /* ready */
-        *name = "Ready";
+        *name = app_reg_state() == APP_REG_TEMPORARY ? "Paired" : "Ready";
         return len;
     }
     return at + 1;
@@ -559,10 +559,11 @@ static void build_linking(void) {
 static void build_done(void) {
     lv_obj_t *m = col(REG_DONE);
     R.done_title = title(m, "");
-    text(m, "It is on Home now, next to your other consoles. Remote Play can start right away.");
+    R.done_text = text(m, "");
     space(m, 10);
     lv_obj_t *row = ctl_row(m, 20);
     R.done_btn[0] = ctl_button(row, 430, BTN_H + 8, LV_SYMBOL_PLAY, "Start Remote Play");
+    R.retry_save = ctl_button(row, 430, BTN_H + 8, LV_SYMBOL_REFRESH, "Retry save");
     R.done_btn[1] = ctl_button(row, 300, BTN_H + 8, NULL, "Back to Home");
     R.done_box = ctl_obj(R.aside[REG_DONE]);
     lv_obj_set_size(R.done_box, ASIDE_W, ASIDE_H);
@@ -571,7 +572,24 @@ static void build_done(void) {
 static void done_show(void) {
     const app_host_t *h = app_host(app_selected());
     bool ps5 = h ? h->ps5 : R.ps5;
-    lv_label_set_text_fmt(R.done_title, "%s is ready", h ? h->name : "Your console");
+    bool unsaved = app_reg_state() == APP_REG_TEMPORARY;
+    bool temporary = config_temporary_storage();
+    lv_obj_add_flag(unsaved ? R.done_btn[0] : R.retry_save, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(unsaved ? R.retry_save : R.done_btn[0], LV_OBJ_FLAG_HIDDEN);
+    if (unsaved) {
+        lv_label_set_text(R.done_title, app_reg_status());
+        lv_label_set_text(R.done_text,
+                          "Choose Retry save to keep this pairing without a new PIN, or Back to Home to play. "
+                          "If you close Hotaru before saving, you may need to pair again.");
+    } else if (temporary) {
+        lv_label_set_text(R.done_title, "Temporary pairing");
+        lv_label_set_text(R.done_text, "This TV is using temporary storage. You can play now, "
+                                       "but you may need to pair again after restarting the TV.");
+    } else {
+        lv_label_set_text_fmt(R.done_title, "%s is ready", h ? h->name : "Your console");
+        lv_label_set_text(R.done_text, "Your pairing is saved on this TV. Choose Start Remote Play to connect now "
+                                       "or Back to Home to play later.");
+    }
     lv_obj_clean(R.done_box);
     /* the tile, its badge over the top-right corner and its name under it: siblings, so the tile
      * keeps to its own box */
@@ -579,10 +597,12 @@ static void done_show(void) {
     lv_obj_t *t = console_tile(R.done_box, ps5, s);
     lv_obj_set_pos(t, x, y);
     lv_obj_t *badge = ctl_rect(R.done_box, BADGE_D, BADGE_D, LV_RADIUS_CIRCLE, 0, LV_OPA_COVER);
-    ctl_grad(badge, 0x4be39a, 0x1f9e5c);
+    if (unsaved || temporary) ctl_grad(badge, COL_WARN, COL_WARN);
+    else ctl_grad(badge, 0x4be39a, 0x1f9e5c);
     lv_obj_set_style_border_width(badge, 5, 0);
     lv_obj_set_style_border_color(badge, C(COL_SHEET), 0);
-    lv_obj_center(ctl_label(badge, FONT_TITLE, COL_TEXT, LV_SYMBOL_OK));
+    lv_obj_center(ctl_label(badge, FONT_TITLE, unsaved || temporary ? COL_ON_FROST : COL_TEXT,
+                            unsaved || temporary ? LV_SYMBOL_WARNING : LV_SYMBOL_OK));
     lv_obj_set_pos(badge, x + s - BADGE_D + 26, y - 26);
     lv_obj_t *name = ctl_label(R.done_box, FONT_TITLE, COL_TEXT, h ? h->name : "");
     lv_obj_set_width(name, ASIDE_W);
@@ -592,6 +612,21 @@ static void done_show(void) {
     motion_from(t, MO_GROW, -40, 0, 600, 100, motion_spring);
     motion_from(badge, MO_GROW, -38, 0, 500, 420, motion_spring);
     motion_from(badge, MO_OPA, 0, 255, 200, 420, NULL);
+}
+
+static void retry_save(void) {
+    if (app_reg_retry_save()) {
+        R.focus = 1; /* a repeated OK must not start a stream */
+        done_show();
+        follow();
+    } else {
+        R.focus = 0;
+        lv_label_set_text(R.done_text,
+                          "This TV still cannot save the pairing. Try again or choose Back to Home to play. "
+                          "If you close Hotaru, you may need to pair again.");
+        ctl_shake(R.retry_save);
+    }
+    paint();
 }
 
 /* ----- PSN sign-in ----- */
@@ -930,7 +965,9 @@ static void paint(void) {
             lv_obj_set_style_opa(R.pin_pair, strlen(R.pin_txt) == PIN_LEN ? LV_OPA_COVER : LV_OPA_50, 0);
             break;
         case REG_DONE:
-            for (int i = 0; i < 2; i++) ctl_button_focus(R.done_btn[i], i == R.focus);
+            ctl_button_focus(lv_obj_has_flag(R.retry_save, LV_OBJ_FLAG_HIDDEN) ? R.done_btn[0] : R.retry_save,
+                             R.focus == 0);
+            ctl_button_focus(R.done_btn[1], R.focus == 1);
             break;
         case REG_PSN:
             ctl_field_focus(R.code_ta, R.focus == 0, R.kb_open);
@@ -1082,6 +1119,10 @@ void ui_register_key(uint32_t k) {
         case REG_DONE:
             if (k == LV_KEY_LEFT || k == LV_KEY_RIGHT) R.focus = k == LV_KEY_RIGHT;
             else if (k == LV_KEY_ENTER) {
+                if (!R.focus && !lv_obj_has_flag(R.retry_save, LV_OBJ_FLAG_HIDDEN)) {
+                    retry_save();
+                    return;
+                }
                 bool play = R.focus == 0;
                 ui_register_close();
                 if (play) app_connect(); /* the new console is the selected one */
@@ -1115,7 +1156,16 @@ void ui_register_key(uint32_t k) {
 }
 
 void ui_register_tap(lv_coord_t x, lv_coord_t y) {
-    /* Registration input remains on the remote or pad. Allow a safe way out. */
+    /* PIN input stays on the remote or pad. A tap can retry the local write,
+     * but a second tap in the same spot must not start a stream. */
+    if (R.step == REG_DONE && ui_tap_hit(R.retry_save, x, y)) {
+        retry_save();
+        return;
+    }
+    if (R.step == REG_DONE && ui_tap_hit(R.done_btn[1], x, y)) {
+        ui_register_close();
+        return;
+    }
     if (R.hints && ui_tap_hit(lv_obj_get_child(R.hints, 1), x, y)) ui_register_back();
 }
 
@@ -1171,7 +1221,7 @@ void ui_register_refresh(void) {
         if (s == APP_REG_RUNNING) {
             ctl_ring_set(R.pair_ring, app_reg_progress());
             lv_label_set_text_fmt(R.pair_pct, "%d%%", app_reg_progress());
-        } else if (s == APP_REG_SUCCESS) {
+        } else if (s == APP_REG_SUCCESS || s == APP_REG_TEMPORARY) {
             R.started = false;
             go(REG_DONE, 1);
         } else if (s == APP_REG_FAILED) {

@@ -231,12 +231,12 @@ static int layout_abs(int code) {
 
 /* the raw code behind a uhid one, for the ranges read at grab: layout_abs() is not its own inverse
  * for the DS3, whose triggers travel on axes of their own */
-static int layout_raw_abs(int code) {
-    if (g_layout == LAYOUT_DS3) {
+static int layout_raw_abs(layout_t layout, int code) {
+    if (layout == LAYOUT_DS3) {
         if (code == ABS_RX) return DS3_L2_AXIS;
         if (code == ABS_RY) return DS3_R2_AXIS;
     }
-    return layout_abs(code);
+    return layout == LAYOUT_STD || layout == LAYOUT_NINTENDO ? std_abs(code) : code;
 }
 
 static const char *btn_name(uint32_t b) {
@@ -544,6 +544,9 @@ bool gamepad_battery_charging(void) {
 #ifndef BUS_BLUETOOTH
 #define BUS_BLUETOOTH 0x05
 #endif
+#ifndef BUS_USB
+#define BUS_USB 0x03
+#endif
 static int g_hidraw_fd = -1;
 static bool g_hidraw_bt;
 static uint8_t g_hidraw_seq;
@@ -588,7 +591,11 @@ static void hidraw_open(int pad_fd, const char *pad_path, const char *pad_name) 
     const char *node = strrchr(pad_path, '/');
     if (!node || !node[1]) return;
     struct input_id id;
-    bool bt = ioctl(pad_fd, EVIOCGID, &id) == 0 && id.bustype == BUS_BLUETOOTH;
+    if (ioctl(pad_fd, EVIOCGID, &id) < 0 || (id.bustype != BUS_BLUETOOTH && id.bustype != BUS_USB)) {
+        log_msg("gamepad: adaptive triggers no (unknown bus)");
+        return;
+    }
+    bool bt = id.bustype == BUS_BLUETOOTH;
     char dir[512], dev[700];
     if (bt) {
         /* Over Bluetooth only on hid-playstation: on webOS 6 the pad sits on hid-generic behind LG's stack, and
@@ -921,11 +928,24 @@ static bool hold_fd(int fd, const char *path) {
     return false;
 }
 
+/* Inspect a candidate without changing the mapping of the controller still in use. */
+static layout_t pad_layout(int fd, const char *name, uint16_t *vendor) {
+    struct input_id id = { 0 };
+    if (ioctl(fd, EVIOCGID, &id) < 0) id.vendor = 0;
+    if (vendor) *vendor = id.vendor;
+    unsigned char keys[(KEY_CNT + 7) / 8] = { 0 };
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0 && GETBIT(keys, BTN_THUMBR)) {
+        if (!GETBIT(keys, BTN_Z) && !GETBIT(keys, BTN_C)) return LAYOUT_STD;
+        if (id.vendor == VENDOR_NINTENDO) return LAYOUT_NINTENDO;
+    }
+    return strstr(name, "PLAYSTATION(R)3") ? LAYOUT_DS3 : LAYOUT_UHID;
+}
+
 /* nothing on the controller is held: no button, the D-pad at rest and both sticks near the middle. A
  * grab while webOS has a press from it keeps the release from webOS, which then repeats that key
  * for good, also in its home screen and in other apps after Hotaru closed (Right, on an OLED48C55LA).
  * So a controller is grabbed only once it is idle, and a later scan grabs it then. */
-static bool pad_idle(int fd, const char *path) {
+static bool pad_idle(int fd, const char *path, layout_t layout) {
     unsigned char down[(KEY_CNT + 7) / 8] = { 0 };
     if (ioctl(fd, EVIOCGKEY(sizeof(down)), down) >= 0)
         for (size_t i = 0; i < sizeof(down); i++)
@@ -933,18 +953,17 @@ static bool pad_idle(int fd, const char *path) {
                 log_msg("gamepad %s: a button is down, grabbed once it is released", path);
                 return false;
             }
-    static const int axes[] = { ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y, ABS_RX, ABS_RY };
+    /* Select stick axes by layout. A minimum value on a stick is a full deflection. */
+    static const int axes[] = { ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y, DS4_RSTICK_X, DS4_RSTICK_Y };
     for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) {
         struct input_absinfo ai;
-        if (ioctl(fd, EVIOCGABS(axes[i]), &ai) != 0 || ai.maximum <= ai.minimum) continue;
-        int mid = (ai.minimum + ai.maximum) / 2, span = ai.maximum - ai.minimum;
-        bool hat = axes[i] == ABS_HAT0X || axes[i] == ABS_HAT0Y;
-        /* a stick past 40% of its half range is a direction to webOS; a trigger on RX/RY (LG uhid) rests
-         * at its minimum, so only a hat and a stick centred in its range count */
-        bool centred_axis = hat || (ai.value - ai.minimum) * 4 > span; /* not a trigger at rest */
-        int off = ai.value > mid ? ai.value - mid : mid - ai.value;
-        if (centred_axis && (hat ? ai.value != 0 : off * 5 > span)) {
-            log_msg("gamepad %s: axis 0x%02x off centre (%d), grabbed once it is back", path, axes[i], ai.value);
+        int code = layout_raw_abs(layout, axes[i]);
+        if (ioctl(fd, EVIOCGABS(code), &ai) != 0 || ai.maximum <= ai.minimum) continue;
+        bool hat = code == ABS_HAT0X || code == ABS_HAT0Y;
+        int64_t span = (int64_t)ai.maximum - ai.minimum;
+        int64_t offset = 2 * (int64_t)ai.value - ai.minimum - ai.maximum;
+        if (hat ? ai.value != 0 : llabs(offset) * 5 > span * 2) { /* 40% of half the stick range */
+            log_msg("gamepad %s: axis off centre, grabbed once it is back", path);
             return false;
         }
     }
@@ -983,7 +1002,7 @@ static void hold_others(void) {
             close(fd);
             continue;
         }
-        if (!pad_idle(fd, path)) {
+        if (!pad_idle(fd, path, pad_layout(fd, name, NULL))) {
             g_hold_busy = true;
             close(fd);
             continue;
@@ -1016,18 +1035,21 @@ static void drain_held(void) {
     }
 }
 
-bool gamepad_try_acquire(void) {
-    int count = 0;
-    char want[512];
-    pick_pad(want, sizeof(want), &count);
+static void gamepad_drop(const char *why, bool hold);
+
+/* A preferred pad can still be busy, vanish, or fail its grab. Keep reading the old pad on every
+ * failed attempt. Only commit the handover once the candidate's own descriptor is ready. */
+static bool acquire_pad(const char *want, int count) {
+    bool takeover = g_pad_fd >= 0, acquired = false;
     const char *in_dir = input_dir();
     DIR *d = opendir(in_dir);
     if (!d) return false;
     struct dirent *e;
-    while (g_pad_fd < 0 && (e = readdir(d))) {
+    while (!acquired && (e = readdir(d))) {
         if (strncmp(e->d_name, "event", 5) != 0) continue;
         char path[512]; /* input_dir() + d_name (up to 255) */
         snprintf(path, sizeof(path), "%s/%s", in_dir, e->d_name);
+        if (takeover && strcmp(path, want) != 0) continue;
         /* a held controller is taken as it is, still grabbed; the other held ones stay held */
         int fd = want[0] && !strcmp(path, want) ? take_held(path) : -1;
         bool adopted = fd >= 0;
@@ -1054,21 +1076,25 @@ bool gamepad_try_acquire(void) {
             close(fd);
             continue;
         }
-        if (!adopted && !pad_idle(fd, path)) { /* the next scan, PAD_RESCAN_MS on, tries again */
-            close(fd);
+        uint16_t vendor;
+        layout_t layout = pad_layout(fd, name, &vendor);
+        bool preferred = !takeover || pad_rank(name, vendor) < pad_rank(g_pad_name, g_pad_vendor);
+        if (!preferred || ((!adopted || takeover) && !pad_idle(fd, path, layout))) {
+            if (takeover && preferred && g_relooks < 1) g_relooks = 1; /* retry when released */
+            if (!adopted || !hold_fd(fd, path)) close(fd);
             continue;
         }
-        unsigned char keys[(KEY_CNT + 7) / 8] = { 0 };
-        bool std = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) >= 0 && GETBIT(keys, BTN_THUMBR) &&
-                   !GETBIT(keys, BTN_Z) && !GETBIT(keys, BTN_C);
-        struct input_id id = { 0 };
-        bool have_id = ioctl(fd, EVIOCGID, &id) >= 0;
-        bool nintendo = have_id && id.vendor == VENDOR_NINTENDO && GETBIT(keys, BTN_THUMBR);
-        g_layout = LAYOUT_UHID;
-        if (std) g_layout = LAYOUT_STD;
-        else if (nintendo) g_layout = LAYOUT_NINTENDO;
-        else if (strstr(name, "PLAYSTATION(R)3")) g_layout = LAYOUT_DS3;
-        g_pad_vendor = have_id ? id.vendor : 0;
+        if (adopted) log_msg("gamepad %s \"%s\" taken from the held ones, still grabbed", path, name);
+        else if (ioctl(fd, EVIOCGRAB, 1) < 0) {
+            log_msg("gamepad %s grab FAILED: %s", path, strerror(errno));
+            if (takeover) {
+                close(fd);
+                continue;
+            }
+        } else log_msg("gamepad %s \"%s\" grabbed", path, name);
+        if (takeover) gamepad_drop("a PlayStation controller took over", true);
+        g_layout = layout;
+        g_pad_vendor = vendor;
         /* One classification for layout, kind, UI title, art and menu chord hint */
         if (strstr(name, "DualSense")) g_pad_kind = PAD_KIND_DUALSENSE;
         else if (strstr(name, "PLAYSTATION(R)3")) g_pad_kind = PAD_KIND_DS3;
@@ -1079,9 +1105,6 @@ bool gamepad_try_acquire(void) {
                 : g_layout == LAYOUT_NINTENDO ? "Switch Pro Controller (vendor 0x057e), mapped by position"
                 : g_layout == LAYOUT_DS3      ? "hid-sony Sixaxis (DualShock 3)"
                                               : "LG uhid");
-        if (adopted) log_msg("gamepad %s \"%s\" taken from the held ones, still grabbed", path, name);
-        else if (ioctl(fd, EVIOCGRAB, 1) < 0) log_msg("gamepad %s grab FAILED: %s", path, strerror(errno));
-        else log_msg("gamepad %s \"%s\" grabbed", path, name);
         struct {
             int code;
             axis_t *axis;
@@ -1089,7 +1112,7 @@ bool gamepad_try_acquire(void) {
                      { DS4_RSTICK_Y, &g_ry }, { ABS_RX, &g_l2 }, { ABS_RY, &g_r2 } };
         for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) {
             struct input_absinfo ai;
-            int code = layout_raw_abs(axes[i].code);
+            int code = layout_raw_abs(g_layout, axes[i].code);
             if (ioctl(fd, EVIOCGABS(code), &ai) == 0 && ai.maximum > ai.minimum) {
                 axes[i].axis->min = ai.minimum;
                 axes[i].axis->max = ai.maximum;
@@ -1158,6 +1181,7 @@ bool gamepad_try_acquire(void) {
         g_ff_id = -1;
         g_rum_l = g_rum_r = 0;
         g_pad_fd = fd;
+        acquired = true;
         g_pad_serial++;
         g_pad_seen = true;
         int pct;
@@ -1168,7 +1192,7 @@ bool gamepad_try_acquire(void) {
         g_last_tick = 0;
     }
     closedir(d);
-    if (g_pad_fd >= 0) {
+    if (acquired) {
         if (count > 1) {
             g_hold_busy = false;
             hold_others();
@@ -1179,7 +1203,15 @@ bool gamepad_try_acquire(void) {
         g_nodes_sig = nodes_sig();
         notify_state();
     }
-    return g_pad_fd >= 0;
+    return acquired;
+}
+
+bool gamepad_try_acquire(void) {
+    if (g_pad_fd >= 0) return true;
+    int count = 0;
+    char want[512];
+    pick_pad(want, sizeof(want), &count);
+    return acquire_pad(want, count);
 }
 
 /* Drop the pad and reset transient input so nothing stays held. With hold=true (a better
@@ -1375,6 +1407,17 @@ static void stick_nav(float x, float y, Uint32 now) {
     }
 }
 
+/* Count evdev overruns separately for the three queues. Only the label and the running count
+ * leave the input layer, at most once per queue every ten seconds. */
+enum { DROP_PAD, DROP_TOUCH, DROP_MOTION, DROP_COUNT };
+static void note_overrun(unsigned queue, Uint32 now) {
+    static unsigned count[DROP_COUNT];
+    static Uint32 last[DROP_COUNT];
+    if (++count[queue] != 1 && now - last[queue] < 10000u) return;
+    last[queue] = now;
+    log_msg("HL evdev node=%u syn_dropped=%u", queue, count[queue]);
+}
+
 /* the touchpad node next to a standard-layout pad: its click is the Touchpad button, slot 0 the touch */
 static void touch_tick(Uint32 now) {
     if (g_touch_fd < 0) {
@@ -1391,6 +1434,7 @@ static void touch_tick(Uint32 now) {
     struct input_event ev;
     ssize_t n;
     while ((n = read(g_touch_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) note_overrun(DROP_TOUCH, now);
         if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
             probe_event(ev.type, ev.code, DS_TOUCHPAD_CODE, ev.value);
             gamepad_button(DS_TOUCHPAD_CODE, ev.value);
@@ -1426,6 +1470,7 @@ static void motion_tick(Uint32 now) {
     struct input_event ev;
     ssize_t n;
     while ((n = read(g_motion_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) note_overrun(DROP_MOTION, now);
         if (ev.type == EV_ABS && ev.code <= ABS_RZ) {
             g_mraw[ev.code] = ev.value;
             g_mdirty = true;
@@ -1494,15 +1539,11 @@ void gamepad_tick(void) {
                       want[0] ? want : "none", rank, pad_rank(g_pad_name, g_pad_vendor));
             if (want[0] && strcmp(want, g_pad_path) != 0 && rank < pad_rank(g_pad_name, g_pad_vendor)) {
                 log_msg("gamepad: %s is preferred over %s", want, g_pad_path);
-                gamepad_drop("a PlayStation controller took over", true);
-                if (gamepad_try_acquire()) {
+                if (acquire_pad(want, count)) {
                     log_event(LOG_OK, "INPUT", "gamepad switched: %s \"%s\"", g_pad_path, g_pad_name);
-                } else {
-                    notify_state(); /* new pad could not be acquired yet: offline until the next scan */
+                    return;
                 }
-                return;
-            }
-            if (count > 1) {
+            } else if (count > 1) {
                 g_hold_busy = false;
                 hold_others();
                 if (g_hold_busy && g_relooks < 1) g_relooks = 1; /* until the busy one is idle */
@@ -1512,6 +1553,7 @@ void gamepad_tick(void) {
     struct input_event ev;
     ssize_t n;
     while ((n = read(g_pad_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) note_overrun(DROP_PAD, now);
         int raw = ev.code;
         /* the DS3's D-pad: four buttons where a hat switch would be (no table knows them) */
         if (ev.type == EV_KEY && g_layout == LAYOUT_DS3 && ds3_dpad_button(raw)) {

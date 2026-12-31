@@ -96,6 +96,7 @@ static struct {
     lv_timer_t *clock_timer, *toast_timer, *notice_wait, *notice_hide;
     ctl_menu_t menu;
     int menu_kind;
+    int forget_target; /* invalidated if the list or selection changes during confirmation */
     art_id_t pad_art;
     conn_state_t conn_shown;
     bool psn_offer_shown, psn_selected;
@@ -978,9 +979,31 @@ static void open_menu(int kind) {
     g.menu_kind = kind;
 }
 
+static void forget_prompt(const app_host_t *h, bool retry);
+
 static void forget_confirmed(void *user) {
     (void)user;
-    app_forget();
+    const app_host_t *h = app_host(g.forget_target);
+    if (!h || g.forget_target != app_selected() || app_conn_state() != CONN_IDLE) {
+        notice_show(true, "Nothing removed", "Check the selected console before choosing Forget again.",
+                    NOTICE_ERROR_MS);
+        return;
+    }
+    if (!app_forget()) forget_prompt(h, true);
+}
+
+static void forget_prompt(const app_host_t *h, bool retry) {
+    char ttl[96], msg[224];
+    snprintf(ttl, sizeof(ttl), "Forget %s?", h->name);
+    const char *effect =
+        h->lan && h->psn ? "remove its PIN pairing and PSN entry from this TV. Add it again to play here."
+        : h->lan         ? "remove its pairing keys from this TV. You will need a new PIN to pair again."
+                         : "remove it from Home. Use Settings > PSN account > Refresh consoles to add it again.";
+    snprintf(msg, sizeof(msg), "%s%s",
+             retry ? "This TV could not save the change. Nothing was removed. Retry to "
+                   : "Forgetting this console will ",
+             effect);
+    ui_confirm(ttl, msg, retry ? "Retry" : "Forget", art_console(h->ps5), forget_confirmed, NULL);
 }
 
 static void menu_choose(void) {
@@ -999,13 +1022,8 @@ static void menu_choose(void) {
         toast(LV_SYMBOL_POWER "   Wake-up sent", COL_TEXT);
         return;
     }
-    char ttl[96];
-    snprintf(ttl, sizeof(ttl), "Forget %s?", h->name);
-    const char *msg = h->lan && h->psn
-                          ? "Its PIN pairing and its PSN entry leave this TV. Add it again to play it here."
-                      : h->lan ? "Its pairing keys leave this TV. Pair it again with its PIN to play it here."
-                               : "It leaves Home. Settings > PSN account > Refresh consoles brings it back.";
-    ui_confirm(ttl, msg, "Forget", art_console(h->ps5), forget_confirmed, NULL);
+    g.forget_target = g.focus[HOME_CONSOLES];
+    forget_prompt(h, false);
 }
 
 /* ---------- navigation ---------- */
@@ -1380,6 +1398,7 @@ static void hosts_changed(void) {
 }
 
 void home_app_changed(app_change_t what) {
+    if (what == APP_CHANGED_HOSTS || what == APP_CHANGED_HOST) g.forget_target = -1;
     switch (what) {
         case APP_CHANGED_HOSTS: hosts_changed(); break;
         case APP_CHANGED_HOST:

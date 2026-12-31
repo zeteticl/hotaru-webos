@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.3
+# Hotaru Lab X2 · 0.5.4
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -10,6 +10,28 @@ Uninstalling or clearing data can erase the pairing and the local backup. An upd
 require pairing again. On first launch with a saved configuration, X2 makes and checks a private
 copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
 Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
+
+## Changes in 0.5.4
+
+On the StanbyME, both saved files were found with mode 0775 after previously being
+private. The startup guard now checks the owner, type, link count and identity of
+both files at the default location before reducing that specific mode to 0600.
+It reads settings from the checked descriptor. It does not replace the backup,
+change directory permissions or repair an unrecognized shared mode.
+
+- A saved hardware ID takes priority over a reused network address during discovery.
+  An unsaved PIN pairing can be saved again from the result screen. A failed Forget
+  keeps the entries available and asks before retrying. A file in temporary storage
+  can disappear on reboot. Temporary writes reject linked files before truncation.
+- Both sticks must be centred at controller takeover. A change of controller clears
+  the previous battery warning. The optional log counts evdev queue overruns without
+  recording button values. It does not reconstruct lost button state.
+- If the TV refuses to open audio or video, Hotaru releases the media resources and
+  shows a connection error. It keeps the requested decoder size. A successful video
+  submission cancels a pending recovery request for earlier rejected submissions.
+- App-managed PSN account replies are limited to 64 KiB. Authenticated requests
+  do not follow redirects. An unsupported profile endpoint may leave an avatar blank.
+  The Core LAN adapter, stored configuration schema and Lab defaults are unchanged.
 
 ## Touch controls
 
@@ -61,6 +83,15 @@ from byte differences × 8 / elapsed seconds / 1,000,000. Console target is an e
 the latest console quality report divided by 1,000,000. A missing or 15-second-old report
 shows --. Low RX alone can reflect a static scene. Compare similar motion. System CPU is
 system load and Zone 0 is a sensor reading if available. Neither establishes thermal throttling.
+
+Turn **Compact view** off to inspect the last completed interval (about 10 s).
+**NDL max gap** is the longest interval between two accepted video submissions to
+the TV. **Gaps 50+ ms** counts intervals of at least 50 ms, about three frame periods
+at 60 fps. Neither measures what reached the panel. A gap counts in the window of
+the second submission. A missing interval or a sample older than 15 seconds shows --.
+On Core, **Audio packets skipped** counts local catch-up skips, not network loss.
+**Last submit attempt** includes rejected attempts. Both engines can log the window
+in HL decoder records. Compare these with RX, target and pacing resets for the same scene.
 
 ## Independent controls
 

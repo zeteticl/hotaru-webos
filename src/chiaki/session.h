@@ -66,9 +66,10 @@ typedef struct {
     uint8_t trigger_left[11], trigger_right[11]; /* SESSION_EV_TRIGGERS: [0] the mode, [1..10] its params */
     int trigger_power;                           /* SESSION_EV_TRIGGER_POWER: a trig_power_t (input.h) */
     char reason[128];
-    bool unreachable; /* QUIT of a local-network session that did not start a session on this network
-                       * (no answer, or the console answered and refused): it may be elsewhere, so
-                       * PSN is worth a try */
+    bool media_refused; /* QUIT: local playback failed. Do not retry, switch routes or start a session. */
+    bool unreachable;   /* QUIT of a local-network session that did not start a session on this network
+                         * (no answer, or the console answered and refused): it may be elsewhere, so
+                         * PSN is worth a try */
 } session_event_t;
 
 /* session_pad_t.buttons bits: the canonical PS button layout, the same values as
@@ -107,7 +108,8 @@ bool session_available(void); /* true when the real libchiaki backend is linked 
 /* The reason line a TV with no media API at all gets: ss4s's two NDL generations (v2 for webOS 5+,
  * v1 for webOS 4) are both tried at runtime, so this reaches only a set that answers to neither
  * (see media/ndl.h). The app pairs it with its own line saying what the condition is. */
-#define SESSION_MEDIA_WHY "Hotaru needs webOS 4 or newer"
+#define SESSION_MEDIA_WHY         "Hotaru needs webOS 4 or newer"
+#define SESSION_MEDIA_REFUSED_WHY "Close other video apps and reconnect. If playback still fails, restart the TV."
 
 /* "" when this TV can play a stream, else SESSION_MEDIA_WHY. The real backend asks the TV's media
  * library; the simulation answers SESSION_MEDIA_WHY while HOTARU_SIM_NO_MEDIA is set, so the host
@@ -119,7 +121,8 @@ const char *session_media_reason(void);
  * HOTARU_SIM_H264_ONLY, so the host tests can walk the setting that follows it. */
 bool session_media_h264_only(void);
 /* start a session: LAN when the host has an address, else over PSN (an async holepunch
- * connect when via_psn; progress/quit arrive through session_poll) */
+ * connect when via_psn; progress/quit arrive through session_poll). A true result can mean
+ * a media_refused quit is queued. The simulator exercises that path with HOTARU_SIM_MEDIA_REFUSED=1. */
 bool session_start(const config_host_t *host, const stream_settings_t *stream);
 void session_stop(void);
 bool session_poll(session_event_t *out);        /* main thread: next queued event, if any */

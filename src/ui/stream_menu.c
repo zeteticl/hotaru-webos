@@ -70,7 +70,7 @@ static const char *card_value(int i) {
             right = ui_smooth_index(c) < SMOOTH_COUNT - 1;
             break;
         case C_PAD:
-            snprintf(v, sizeof(v), "Rumble %s", c->input.rumble ? "on" : "off");
+            snprintf(v, sizeof(v), "Feedback %s", c->input.rumble ? "on" : "off");
             left = c->input.rumble;
             right = !c->input.rumble;
             break;
@@ -247,6 +247,9 @@ static void adjust(int dir) {
             return;
         }
         config_get()->input.rumble = rumble;
+        if (!app_stream_settings_pending())
+            motion_roll_text(g.note,
+                             rumble ? "Use supported rumble and trigger effects" : "Rumble and trigger effects off", 1);
         if (!rumble) {
             input_rumble(0, 0); /* a motor that is running stops now */
             input_triggers_off();

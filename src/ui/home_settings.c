@@ -272,7 +272,7 @@ static void build_stream(void) {
 
 static void build_pad(void) {
     input_settings_t *in = &config_get()->input;
-    row_toggle(add_row(SET_PAD, "Rumble", "Vibrate with in-game feedback"), &in->rumble);
+    row_toggle(add_row(SET_PAD, "Rumble and triggers", "Use vibration and supported PS5 trigger effects"), &in->rumble);
     row_toggle(add_row(SET_PAD, "Touchpad", "Send touches to the console"), &in->touchpad);
     lv_obj_t *c = summary(SET_PAD, "CONTROLLER");
     g.pad_art_box = ctl_obj(c);
@@ -581,8 +581,8 @@ static void refresh_pad(void) {
     /* what this pad can do on this TV (a DualSense on webOS 6: neither rumble nor touches reach the app) */
     bool on = st == PAD_ONLINE;
     lv_label_set_text(g.rows[SET_PAD][0].caption, on && !input_pad_rumbles()
-                                                      ? "This controller cannot rumble on this TV"
-                                                      : "Vibrate with in-game feedback");
+                                                      ? "No rumble here. Trigger effects depend on the pad"
+                                                      : "Use vibration and supported PS5 trigger effects");
     lv_label_set_text(g.rows[SET_PAD][1].caption, on && !input_pad_touches()
                                                       ? "Its touches do not reach the console on this TV"
                                                       : "Send touches to the console");

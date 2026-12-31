@@ -31,9 +31,10 @@ const char *ndl_unavailable_detail(void); /* why not, for the log: the missing s
 /* true on a TV with only the v1 API (webOS 4 and older): H.264 SDR is all it can decode through NDL */
 bool ndl_h264_only(void);
 
-bool ndl_open(const stream_settings_t *stream); /* init + load (v2) or video/audio open (v1): codec, size,
-                                                   PCM 48 kHz stereo */
-void ndl_close(void);                           /* unload + quit */
+/* A failed open releases all acquired media resources before returning false.
+ * The host stub also returns false, so only builds with NDL treat it as a TV refusal. */
+bool ndl_open(const stream_settings_t *stream);
+void ndl_close(void); /* unload + quit, safe after an unsuccessful open */
 
 bool ndl_push_video(const uint8_t *nal, size_t len, int64_t pts_us);
 bool ndl_push_audio(const uint8_t *pcm, size_t len, int64_t pts_us); /* S16LE stereo */

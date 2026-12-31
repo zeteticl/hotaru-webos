@@ -120,9 +120,11 @@ config_t *config_get(void);
 void config_reset_lab(void);
 const char *config_codec_name(video_codec_t codec);
 
-bool config_load(void);        /* defaults, then the file; false if there was no readable file */
-bool config_save(void);        /* atomic write; false (and logged) on any I/O error */
-const char *config_path(void); /* the file config_load()/config_save() use */
+bool config_load(void);              /* defaults, then the file; false if there was no readable file */
+bool config_load_verified(int fd);   /* consumes the verified descriptor, or uses defaults if fd is -1 */
+bool config_save(void);              /* atomic write; false (and logged) on any I/O error */
+const char *config_path(void);       /* the file config_load()/config_save() use */
+bool config_temporary_storage(void); /* the TV's fallback directory is cleared on reboot */
 
 /* registered consoles, in registration order. A host is a duplicate of another
  * when both have a MAC and the MACs match, or (when a MAC is unknown) when they
@@ -133,6 +135,9 @@ int config_host_find(const config_host_t *host); /* index of its duplicate, or -
 bool config_host_add(const config_host_t *host); /* false when full, empty or a duplicate */
 bool config_host_update(int index, const config_host_t *host);
 bool config_host_remove(int index);
+/* Atomically save without the specified routes, then drop them in memory.
+ * -1 means absent. A failed save leaves both entries in place. */
+bool config_forget_hosts(int lan, int psn);
 
 int config_psn_count(void);
 const config_psn_t *config_psn_at(int index);       /* NULL if out of range */
