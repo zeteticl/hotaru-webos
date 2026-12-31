@@ -3,7 +3,15 @@
 #include "chiaki/session.h"
 #include <SDL.h>
 
-enum { HALF_CYCLE_MS = 2500, REST_MS = 500, AXIS = 16384, LIMIT_MS = 30000, REFRESH_MS = 50 };
+enum {
+    MOVE_HALF_MS = 2500,
+    MOVE_REST_MS = 500,
+    MOVE_AXIS = 16384,
+    PAN_AXIS = (INT16_MAX * BENCH_PAN_PERCENT + 50) / 100,
+    PAN_MS = BENCH_PAN_SECONDS * 1000,
+    LIMIT_MS = 2 * PAN_MS,
+    REFRESH_MS = 50
+};
 static struct {
     bool pan, move, active;
     int index;
@@ -69,15 +77,14 @@ void bench_pan_tick(void) {
         motion.last = now - REFRESH_MS;
     }
     Uint32 elapsed = now - motion.start;
-    /* With only Pan enabled outside Quick, spend half the measurement turning
-     * right and half turning left. Keep Quick and character movement unchanged.
-     * Always return to centre at the limit, even when a video report is late. */
-    int16_t x = 0;
+    /* The camera uses one continuous turn per half in every test. The left
+     * stick has its own clock pattern and cannot interrupt or reverse Pan. */
+    session_pad_t pad = { 0 };
     if (elapsed < LIMIT_MS) {
-        if (b->mode != BENCH_MODE_QUICK && motion.pan && !motion.move) x = elapsed < LIMIT_MS / 2 ? AXIS : -AXIS;
-        else if (elapsed % HALF_CYCLE_MS >= REST_MS) x = (elapsed / HALF_CYCLE_MS) % 2 ? AXIS : -AXIS;
+        if (motion.pan) pad.right_x = elapsed < PAN_MS ? PAN_AXIS : -PAN_AXIS;
+        if (motion.move && elapsed % MOVE_HALF_MS >= MOVE_REST_MS)
+            pad.left_x = (elapsed / MOVE_HALF_MS) % 2 ? MOVE_AXIS : -MOVE_AXIS;
     }
-    session_pad_t pad = { .left_x = motion.move ? x : 0, .right_x = motion.pan ? x : 0 };
     if (motion.left == pad.left_x && motion.right == pad.right_x && now - motion.last < REFRESH_MS) return;
     account_until(now);
     motion.left = pad.left_x;

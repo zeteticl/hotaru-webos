@@ -37,8 +37,10 @@
 #define LAB_LITE_FOCUS_MS 40
 #define LAB_FOOT_H        46
 #define LAB_FOOT_GAP      20
-#define LAB_TEST_W        600
-#define LAB_MODE_X        (LAB_TEST_W + LAB_FOOT_GAP)
+#define LAB_OPTIMIZE_W    240
+#define LAB_TEST_X        (LAB_OPTIMIZE_W + LAB_FOOT_GAP)
+#define LAB_TEST_W        340
+#define LAB_MODE_X        (LAB_TEST_X + LAB_TEST_W + LAB_FOOT_GAP)
 #define LAB_MODE_W        446
 #define LAB_MONITOR_X     (LAB_MODE_X + LAB_MODE_W + LAB_FOOT_GAP)
 #define LAB_MONITOR_W     326 /* Leave the Select and Back hints clear at the right edge. */
@@ -46,7 +48,20 @@
 #define LAB_RING_W        3
 #define LAB_RING_PAD      2
 
-/* Keep the original two columns and footer IDs stable. The new column has taller cards. */
+#define OPT_W         1104
+#define OPT_H         640
+#define OPT_PAD       40
+#define OPT_SUMMARY_Y 88
+#define OPT_ROW_Y     180
+#define OPT_ROW_H     112
+#define OPT_ROW_GAP   20
+#define OPT_ROW_W     (OPT_W - 2 * OPT_PAD)
+#define OPT_CAUTION_Y 452
+#define OPT_CANCEL_Y  544
+#define OPT_CANCEL_W  320
+#define OPT_CANCEL_H  60
+
+/* Keep the existing focus IDs. Optimize sits immediately left of Stream benchmark. */
 enum {
     ENGINE,
     PACING,
@@ -70,12 +85,13 @@ enum {
     LAB_SLEEP,
     LAB_SCHEDULE,
     LAB_STATS,
+    LAB_OPTIMIZE,
     LAB_COUNT
 };
 #define LAB_ROWS   (LAB_TEST / 2)
 #define LAB_FOOT_Y (LAB_GRID_Y + LAB_ROWS * (LAB_H + LAB_GAP))
 _Static_assert(ROUTE == LAB_ROWS && LAB_TEST % 2 == 0, "Lab needs two equal columns");
-_Static_assert((LAB_COUNT - LAB_BUFFER) * (LAB_PERF_H + LAB_GAP) <= LAB_FOOT_Y - LAB_GRID_Y,
+_Static_assert((LAB_STATS - LAB_BUFFER + 1) * (LAB_PERF_H + LAB_GAP) <= LAB_FOOT_Y - LAB_GRID_Y,
                "Keep performance controls above the footer");
 _Static_assert(LAB_TOP + LAB_FOOT_Y + LAB_FOOT_H + LAB_RING_W + LAB_RING_PAD <= 1080 - HOME_SAFE_Y,
                "Keep bottom buttons in the safe area");
@@ -135,6 +151,8 @@ static const struct {
                                                     "requested. Works with manual or automatic smoothing." },
     [LAB_STATS] = { "Extended performance stats", "Log CPU, memory, temperature when available, video wait times and "
                                                   "audio drops on this TV. Turn off for a smaller log." },
+    [LAB_OPTIMIZE] = { "Optimize", "Compare Normal and Aggressive before applying five performance settings. "
+                                   "Your stream quality, engine and diagnostics stay the same." },
 };
 
 typedef struct {
@@ -144,23 +162,24 @@ typedef struct {
 
 static struct {
     lab_cell_t cell[LAB_COUNT];
-    lv_obj_t *heading, *detail, *scope, *status, *hint, *schedule_note, *stats_note;
+    lv_obj_t *parent, *heading, *detail, *scope, *status, *hint, *schedule_note, *stats_note;
     int focus;
 } g_lab;
 
 static void lab_help(int i) {
     const bool choice = i == ENGINE || i == ROUTE || i == REORDER || i == LAB_UI_MODE;
-    const char *action = i < 0           ? "Down   Enter Lab"
-                         : i == RESTORE  ? "OK / Cross   Review"
-                         : i == LAB_TEST ? "OK / Cross   Open"
-                         : choice        ? "OK / Cross   Next value"
-                                         : "OK / Cross   Toggle";
+    const char *action = i < 0                                ? "Down   Enter Lab"
+                         : i == RESTORE                       ? "OK / Cross   Review"
+                         : i == LAB_TEST || i == LAB_OPTIMIZE ? "OK / Cross   Open"
+                         : choice                             ? "OK / Cross   Next value"
+                                                              : "OK / Cross   Toggle";
     lv_label_set_text_static(g_lab.hint, action);
     const bool saved = config_get()->lab.core && i >= ROUTE && i < RESTORE;
     lv_label_set_text_static(g_lab.scope, i < 0               ? "QUICK GUIDE"
                                           : saved             ? "SAVED FOR LAB X"
                                           : i == RESTORE      ? "ALL LAB SETTINGS"
                                           : i == LAB_TEST     ? "TEST MODE"
+                                          : i == LAB_OPTIMIZE ? "PERFORMANCE OPTIONS"
                                           : i == LAB_BUFFER   ? "RESTART REQUIRED"
                                           : i == LAB_MENU     ? "IN-GAME MENU"
                                           : i >= LAB_SCHEDULE ? "BOTH ENGINES"
@@ -177,6 +196,15 @@ static void lab_help(int i) {
     if (i == LAB_STATS && !config_get()->lab.logging)
         detail = "Log stream metrics is off. Turn it on in the left column to let this option record video wait "
                  "times and audio drops.";
+    if (i == LAB_OPTIMIZE) {
+        const lab_settings_t *lab = &config_get()->lab;
+        if (lab->adaptive_menu && lab->idle_sleep) {
+            if (lab->ui_mode == UI_LITE && !lab->single_framebuffer && !lab->improved_schedule)
+                detail = "Your settings match Normal. Quit and reopen Hotaru if you changed Single framebuffer.";
+            if (lab->ui_mode == UI_MINIMAL && lab->single_framebuffer && lab->improved_schedule)
+                detail = "Your settings match Aggressive. Quit and reopen Hotaru if you changed Single framebuffer.";
+        }
+    }
     lv_label_set_text_static(g_lab.detail, detail);
 }
 
@@ -199,17 +227,22 @@ static void build_help(lv_obj_t *panel) {
 static void build_cell(lv_obj_t *panel, int i, bool *flag) {
     static const struct {
         lv_coord_t x, w;
-    } footer[] = { { 0, LAB_TEST_W }, { LAB_MODE_X, LAB_MODE_W }, { LAB_MONITOR_X, LAB_MONITOR_W } };
+    } footer[] = { { LAB_TEST_X, LAB_TEST_W }, { LAB_MODE_X, LAB_MODE_W }, { LAB_MONITOR_X, LAB_MONITOR_W } };
     _Static_assert(sizeof(footer) / sizeof(footer[0]) == LAB_BUFFER - LAB_TEST, "One rectangle per bottom button");
     lab_cell_t *cell = &g_lab.cell[i];
     cell->flag = flag;
-    bool perf = i >= LAB_BUFFER, bottom = i >= LAB_TEST && !perf;
+    bool perf = i >= LAB_BUFFER && i <= LAB_STATS, bottom = i >= LAB_TEST && !perf;
     lv_coord_t x, y, w, h;
     if (perf) {
         x = LAB_PERF_X;
         y = LAB_GRID_Y + (i - LAB_BUFFER) * (LAB_PERF_H + LAB_GAP);
         w = LAB_PERF_W;
         h = LAB_PERF_H;
+    } else if (i == LAB_OPTIMIZE) {
+        x = 0;
+        y = LAB_FOOT_Y;
+        w = LAB_OPTIMIZE_W;
+        h = LAB_FOOT_H;
     } else if (bottom) {
         x = footer[i - LAB_TEST].x;
         y = LAB_FOOT_Y;
@@ -221,16 +254,13 @@ static void build_cell(lv_obj_t *panel, int i, bool *flag) {
         w = LAB_W;
         h = LAB_H;
     }
-    lv_obj_t *box = cell->box =
-        ctl_rect(panel, w, h, bottom ? R_MD : LAB_RADIUS, i == LAB_TEST ? COL_PSN_DEEP : COL_FROST,
-                 i == LAB_TEST ? LV_OPA_60 : LAB_IDLE_OPA);
+    bool action = i == LAB_TEST || i == LAB_OPTIMIZE;
+    lv_obj_t *box = cell->box = ctl_rect(panel, w, h, bottom ? R_MD : LAB_RADIUS, action ? COL_PSN_DEEP : COL_FROST,
+                                         action ? LV_OPA_60 : LAB_IDLE_OPA);
     lv_obj_set_pos(box, x, y);
     ctl_outline(box, LAB_RING_W, LAB_RING_PAD);
-    if (i == LAB_TEST) {
-        lv_obj_t *tag = ctl_label(box, FONT_CAPTION, COL_PSN_HI, "TEST MODE");
-        lv_obj_set_style_text_letter_space(tag, 2, 0);
-        lv_obj_align(tag, LV_ALIGN_LEFT_MID, LAB_PAD, 0);
-        lv_obj_center(ctl_label(box, FONT_BODY, COL_TEXT, g_options[i].name));
+    if (action) {
+        lv_obj_align(ctl_label(box, FONT_BODY, COL_TEXT, g_options[i].name), LV_ALIGN_LEFT_MID, LAB_PAD, 0);
         lv_obj_align(ctl_label(box, FONT_BODY, COL_TEXT, LV_SYMBOL_RIGHT), LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
         return;
     }
@@ -264,6 +294,7 @@ static void build_cell(lv_obj_t *panel, int i, bool *flag) {
 
 void home_lab_build(lv_obj_t *panel) {
     lab_settings_t *lab = &config_get()->lab;
+    g_lab.parent = lv_obj_get_parent(panel);
     bool *flags[LAB_COUNT] = { [PACING] = &lab->improved,
                                [ADAPTIVE] = &lab->adaptive,
                                [HEALTH] = &lab->overlay,
@@ -327,7 +358,8 @@ void home_lab_refresh(void) {
 static void cell_focus(int i, bool on, uint32_t ms) {
     if (i < 0 || i >= LAB_COUNT) return;
     lv_obj_t *box = g_lab.cell[i].box;
-    lv_opa_t bg = i == LAB_TEST ? (on ? LV_OPA_COVER : LV_OPA_60) : (on ? LV_OPA_20 : LAB_IDLE_OPA);
+    bool action = i == LAB_TEST || i == LAB_OPTIMIZE;
+    lv_opa_t bg = action ? (on ? LV_OPA_COVER : LV_OPA_60) : (on ? LV_OPA_20 : LAB_IDLE_OPA);
     motion_to(box, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, ms, 0, NULL);
     motion_to(box, MO_BG_OPA, bg, ms, 0, NULL);
 }
@@ -354,6 +386,83 @@ static void lab_save(void) {
     home_settings_lab_changed();
 }
 
+/* Both profiles and their shared effects stay visible, including before a touch selection. */
+enum { OPT_NORMAL, OPT_AGGRESSIVE, OPT_CANCEL, OPT_COUNT };
+static struct {
+    lv_obj_t *root, *card, *row[OPT_COUNT];
+    int selected;
+} g_opt;
+
+static void optimize_focus(int selected) {
+    g_opt.selected = selected;
+    for (int i = 0; i < OPT_COUNT; ++i) {
+        bool on = i == selected;
+        lv_obj_set_style_outline_opa(g_opt.row[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(g_opt.row[i], C(on ? COL_PSN_DEEP : COL_FROST), 0);
+        lv_obj_set_style_bg_opa(g_opt.row[i], on ? LV_OPA_COVER : LV_OPA_10, 0);
+    }
+}
+
+static void optimize_row(int mode, const char *name, const char *ui, const char *detail) {
+    lv_obj_t *row = g_opt.row[mode] = ctl_rect(g_opt.card, OPT_ROW_W, OPT_ROW_H, R_MD, COL_FROST, LV_OPA_10);
+    lv_obj_set_pos(row, OPT_PAD, OPT_ROW_Y + mode * (OPT_ROW_H + OPT_ROW_GAP));
+    ctl_outline(row, LAB_RING_W, LAB_RING_PAD);
+    lv_obj_set_pos(ctl_label(row, FONT_HEADING, COL_TEXT, name), SP_XL, SP_L);
+    lv_obj_align(ctl_label(row, FONT_CAPTION, COL_TEXT, ui), LV_ALIGN_TOP_RIGHT, -SP_XL, SP_XL);
+    lv_obj_align(ctl_label(row, FONT_BODY, COL_TEXT, detail), LV_ALIGN_BOTTOM_LEFT, SP_XL, -SP_XL);
+}
+
+static void optimize_open(void) {
+    ui_tap_cancel();
+    g_opt.root = ctl_rect(g_lab.parent, LV_PCT(100), LV_PCT(100), 0, COL_SHADE, LV_OPA_70);
+    lv_obj_t *card = g_opt.card = ctl_rect(g_opt.root, OPT_W, OPT_H, SP_2XL, COL_SHEET, LV_OPA_COVER);
+    lv_obj_center(card);
+    lv_obj_set_pos(ctl_label(card, FONT_TITLE, COL_TEXT, "Optimize"), OPT_PAD, SP_2XL);
+    lv_obj_align(ctl_label(card, FONT_CAPTION, COL_PSN_HI, "OK / Cross   Select     Back   Cancel"), LV_ALIGN_TOP_RIGHT,
+                 -OPT_PAD, OPT_PAD);
+    lv_obj_t *summary = ctl_label(card, FONT_BODY, COL_SUBTLE,
+                                  "Both modes turn on Adaptive menu refresh and Adaptive idle sleep.\n"
+                                  "Your engine, connection, video quality and diagnostics stay the same.");
+    lv_obj_set_pos(summary, OPT_PAD, OPT_SUMMARY_Y);
+    optimize_row(OPT_NORMAL, "Normal", "Lite UI" BULLET "Shorter transitions",
+                 "Turn off Single framebuffer and Improved frame scheduling.");
+    optimize_row(OPT_AGGRESSIVE, "Aggressive", "Minimal UI" BULLET "Instant transitions",
+                 "Turn on Single framebuffer and Improved frame scheduling.");
+    lv_obj_set_pos(ctl_label(card, FONT_BODY, COL_WARN, "Quit and reopen Hotaru if Single framebuffer changes."),
+                   OPT_PAD, OPT_CAUTION_Y);
+    lv_obj_set_pos(
+        ctl_label(card, FONT_BODY, COL_SUBTLE, "Frame scheduling needs Smooth playback or Adaptive smoothing."),
+        OPT_PAD, OPT_CAUTION_Y + OPT_PAD);
+    lv_obj_t *cancel = g_opt.row[OPT_CANCEL] = ctl_rect(card, OPT_CANCEL_W, OPT_CANCEL_H, R_MD, COL_FROST, LV_OPA_10);
+    lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, OPT_CANCEL_Y);
+    ctl_outline(cancel, LAB_RING_W, LAB_RING_PAD);
+    lv_obj_center(ctl_label(cancel, FONT_BODY, COL_TEXT, "Cancel"));
+    optimize_focus(OPT_NORMAL);
+}
+
+bool home_lab_menu_open(void) { return g_opt.root != NULL; }
+
+void home_lab_menu_close(void) {
+    if (!g_opt.root) return;
+    ui_tap_cancel();
+    lv_obj_del(g_opt.root);
+    g_opt.root = NULL;
+}
+
+static void optimize_choose(int mode) {
+    home_lab_menu_close();
+    if (mode == OPT_CANCEL) return;
+    lab_settings_t *lab = &config_get()->lab;
+    bool aggressive = mode == OPT_AGGRESSIVE;
+    lab->ui_mode = aggressive ? UI_MINIMAL : UI_LITE;
+    lab->adaptive_menu = true;
+    lab->idle_sleep = true;
+    lab->single_framebuffer = aggressive;
+    lab->improved_schedule = aggressive;
+    apply_ui_mode();
+    lab_save();
+}
+
 static void restore_lab(void *user) {
     (void)user;
     config_reset_lab();
@@ -362,6 +471,10 @@ static void restore_lab(void *user) {
 }
 
 static void activate(int i) {
+    if (i == LAB_OPTIMIZE) {
+        optimize_open();
+        return;
+    }
     if (i == LAB_TEST) {
         ui_bench_open();
         return;
@@ -393,10 +506,20 @@ static int nearest_row(int index, int from_h, int to_h) {
 }
 
 bool home_lab_key(int *row, uint32_t key) {
+    if (home_lab_menu_open()) {
+        if (key == LV_KEY_UP && g_opt.selected > OPT_NORMAL) optimize_focus(g_opt.selected - 1);
+        else if (key == LV_KEY_DOWN && g_opt.selected < OPT_CANCEL) optimize_focus(g_opt.selected + 1);
+        else if (key == LV_KEY_ENTER) optimize_choose(g_opt.selected);
+        else if (key == LV_KEY_ESC) home_lab_menu_close();
+        return true;
+    }
     int i = *row;
     if (i < 0 || i >= LAB_COUNT) return false;
     if (key == LV_KEY_ENTER) activate(i);
-    else if (i >= LAB_BUFFER) {
+    else if (i == LAB_OPTIMIZE) {
+        if (key == LV_KEY_UP) *row = LOGGING;
+        else if (key == LV_KEY_RIGHT) *row = LAB_TEST;
+    } else if (i >= LAB_BUFFER) {
         if (key == LV_KEY_UP) {
             if (i == LAB_BUFFER) return false;
             --*row;
@@ -405,7 +528,7 @@ bool home_lab_key(int *row, uint32_t key) {
     } else if (i >= LAB_TEST) {
         if (key == LV_KEY_UP) *row = i == LAB_TEST ? LOGGING : RESTORE;
         else if (key == LV_KEY_RIGHT && i < LAB_UI_MONITOR) ++*row;
-        else if (key == LV_KEY_LEFT && i > LAB_TEST) --*row;
+        else if (key == LV_KEY_LEFT) *row = i == LAB_TEST ? LAB_OPTIMIZE : i - 1;
     } else if (key == LV_KEY_UP) {
         if (i % LAB_ROWS == 0) return false;
         --*row;
@@ -418,6 +541,15 @@ bool home_lab_key(int *row, uint32_t key) {
 }
 
 int home_lab_tap(lv_coord_t x, lv_coord_t y) {
+    if (home_lab_menu_open()) {
+        for (int i = 0; i < OPT_COUNT; ++i) {
+            if (!ui_tap_hit(g_opt.row[i], x, y)) continue;
+            optimize_choose(i);
+            return -2;
+        }
+        if (!ui_tap_hit(g_opt.card, x, y)) home_lab_menu_close();
+        return -2; /* Never pass a tap through to a control beneath the popup. */
+    }
     for (int i = 0; i < LAB_COUNT; ++i) {
         if (!ui_tap_hit(g_lab.cell[i].box, x, y)) continue;
         activate(i); /* Restore still opens its confirmation dialog. */

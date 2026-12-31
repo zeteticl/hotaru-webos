@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 1.0.1
+# Hotaru Lab X2 · 1.0.2
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -26,14 +26,22 @@ scroll. Tap **Use compact text** to fit more lines. With the remote, press Down 
 the Log tile, then OK to switch sizes. The controller uses Cross.
 The [local diagnostics file](docs/lab-x2.md#log-size-and-diagnostics) restarts at 1 MiB.
 
+### Optimize Lab settings
+
+**Settings > Lab > Optimize** previews **Normal** (Lite UI) and **Aggressive**
+(Minimal UI). Both enable adaptive menu refresh and idle sleep. Aggressive also
+enables single buffering and improved frame scheduling. See the
+[trade-offs and restart instructions](docs/lab-x2.md#ui-performance-and-monitoring).
+
 ### Compare playback modes on a local PS5
 
 Open **Settings > Lab > Stream benchmark**. Start with **Preset** for the three presets
 on both engines. **Preset Repeat** runs each combination three times. **Quick** tests
 8 playback combinations and **Full** tests 64 video and playback combinations.
 Each run reconnects to the same PIN-paired PS5. Both movement switches start off.
-Prepare a safe single-player scene before enabling either stick. For 15 seconds right
-then 15 seconds left, use **Right stick (Pan)** alone in Full, Preset or Preset Repeat.
+Prepare a safe single-player scene before enabling either stick. In every test,
+**Right stick (Pan)** holds 80% right for 15 seconds, then 80% left for 15 seconds
+after warm-up. Leave **Left stick (Move)** off to isolate camera movement.
 See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark).
 Complete comparisons offer three recommendations. Saving one requires confirmation.
 Partial results stay in test order. The previews use simulated data.

@@ -77,7 +77,7 @@ static struct {
     bool bench;
     lab_settings_t bench_lab;
     uint32_t bench_accept_until;
-    bool bench_stop_rx, bench_quiet, bench_motion, bench_audio_rejected, bench_no_audio;
+    bool bench_stop_rx, bench_quiet, bench_motion, bench_audio_rejected, bench_no_audio, bench_blip, bench_partial_warm;
 } g_session;
 
 static void lock_init(void) { /* main thread, before any libchiaki thread can exist */
@@ -175,6 +175,8 @@ bool session_start_bench(const config_host_t *host, const stream_settings_t *str
         g_session.bench_motion = fault && !strcmp(fault, "motion");
         g_session.bench_audio_rejected = fault && !strcmp(fault, "audio");
         g_session.bench_no_audio = fault && !strcmp(fault, "noaudio");
+        g_session.bench_blip = fault && !strcmp(fault, "blip");
+        g_session.bench_partial_warm = fault && !strcmp(fault, "partial-warm");
         g_session.bench_accept_until = UINT32_MAX;
         if (g_session.bench_stop_rx) g_session.bench_accept_until = 8000;
         else if (fault && !strcmp(fault, "mid")) g_session.bench_accept_until = SIM_BENCH_MS + 1000;
@@ -199,7 +201,8 @@ static uint32_t sim_bench_last(uint32_t elapsed, unsigned fps) {
 bool session_bench_video_fresh(uint32_t max_age_ms) {
     uint32_t elapsed = sim_bench_elapsed();
     uint32_t last = sim_bench_last(elapsed, g_session.stream.fps >= 60 ? 60 : 30);
-    return last && elapsed - last <= max_age_ms;
+    int gap = g_session.bench_blip && elapsed >= SIM_BENCH_MS + 1600 && elapsed < 2 * SIM_BENCH_MS ? 600 : -1;
+    return last && bench_fresh_sample(elapsed - last, gap, max_age_ms);
 }
 
 bool session_bench_window(bench_window_t *out) {
@@ -217,6 +220,7 @@ bool session_bench_window(bench_window_t *out) {
     unsigned good_ms = last > start ? last - start : 0;
     unsigned rx_ms = g_session.bench_stop_rx ? good_ms : SIM_BENCH_MS;
     unsigned frames = fps * rx_ms / 1000, accepted = fps * good_ms / 1000;
+    if (g_session.bench_partial_warm && id == 1) accepted = 6;
     unsigned audio_attempts = g_session.bench_no_audio ? 0 : rx_ms / 10; /* one 10 ms PCM block per packet */
     uint64_t kbps = g_session.bench_quiet ? 500 : stream->bitrate_kbps;
     if (g_session.bench_motion) kbps = id == 1 ? 2000 : 4000;

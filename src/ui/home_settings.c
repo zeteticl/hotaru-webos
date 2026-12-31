@@ -668,6 +668,7 @@ void home_settings_refresh(void) {
 }
 
 void home_settings_show(int panel) {
+    if (panel != SET_LAB) home_lab_menu_close();
     if (panel != SET_STREAM) preview_rate(0);
     for (int p = 0; p < SET__N; p++)
         if (p != panel) lv_obj_add_flag(g.panel[p], LV_OBJ_FLAG_HIDDEN);
@@ -757,9 +758,10 @@ static void account_menu_open(int row) {
     ctl_menu_open(&g_acc_menu, lv_obj_get_parent(g.panel[SET_ACCOUNT]), &a, up, items, 2, 0);
 }
 
-bool home_settings_menu_open(void) { return g_acc_menu.card != NULL; }
+bool home_settings_menu_open(void) { return g_acc_menu.card != NULL || home_lab_menu_open(); }
 
 void home_settings_menu_close(void) {
+    home_lab_menu_close();
     ctl_menu_close(&g_acc_menu);
     g_acc_menu_row = -1;
 }
@@ -990,6 +992,7 @@ static void tap_stream_value(prow_t *r, int row, lv_coord_t x, lv_coord_t y) {
 
 int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y) {
     preview_rate(0);
+    if (home_lab_menu_open()) return home_lab_tap(x, y);
     if (g_acc_menu.card) {
         for (int i = 0; i < g_acc_menu.n; ++i) {
             if (!ui_tap_hit(g_acc_menu.rows[i], x, y)) continue;

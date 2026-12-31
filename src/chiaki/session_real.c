@@ -1294,7 +1294,9 @@ bool session_bench_window(bench_window_t *out) {
 bool session_bench_video_fresh(uint32_t max_age_ms) {
     if (!g_bench.active || !g_session_active || !g_lock) return false;
     SDL_LockMutex(g_lock);
-    bool fresh = g_stats.connected && g_stats.have_accepted && SDL_GetTicks() - g_stats.last_accepted_ms <= max_age_ms;
+    int gap = g_stats.report_id ? g_stats.accepted_submit_gap_max : -1;
+    bool fresh = g_stats.connected && g_stats.have_accepted &&
+                 bench_fresh_sample(SDL_GetTicks() - g_stats.last_accepted_ms, gap, max_age_ms);
     SDL_UnlockMutex(g_lock);
     return fresh;
 }

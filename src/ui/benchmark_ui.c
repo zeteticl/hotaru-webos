@@ -199,11 +199,16 @@ static void mode_card(int i) {
 }
 
 static void sweep_note(void) {
-    bool long_pan = g.mode != BENCH_MODE_QUICK && !bench_move_enabled();
-    const char *text =
-        long_pan ? "During measurement, Pan alone turns right for 15 s, then left for 15 s. Move uses short sweeps."
-                 : "Enabled sticks make short sweeps left and right during measurement.";
-    lv_label_set_text_fmt(g.w.sweep, "%s Both switch off at the end.", text);
+    const char *text = "Both sticks are off. Enable Pan to test camera movement. Both reset when testing ends.";
+    if (bench_pan_enabled()) {
+        text =
+            bench_move_enabled()
+                ? "Pan holds right for 15 s, then left for 15 s at 80%. Move sweeps separately. Both reset at the end."
+                : "Pan holds right for 15 s, then left for 15 s at 80%. It starts after warm-up and resets at the end.";
+    } else if (bench_move_enabled()) {
+        text = "Move alternates left and right at 50% with brief pauses. The right stick stays centred.";
+    }
+    lv_label_set_text_static(g.w.sweep, text);
 }
 
 static void mode_set(bench_mode_t mode) {
@@ -224,7 +229,7 @@ static void stick_card(int i) {
     lv_obj_t *o = control(i ? A_PAN : A_MOVE, i ? SECOND_X : 0, STICKS_Y, HALF_W, STICK_H, COL_FROST, LV_OPA_10);
     label(o, SP_2XL, 18, FONT_HEADING, COL_TEXT, i ? "Right stick (Pan)" : "Left stick (Move)");
     label(o, SP_2XL, 62, FONT_CAPTION, COL_SUBTLE,
-          i ? "Turn the camera left and right" : "Move the character left and right");
+          i ? "80% right for 15 s, then left for 15 s" : "50% left and right in short sweeps");
     bool on = i ? bench_pan_enabled() : bench_move_enabled();
     ctl_toggle_create(&g.w.stick[i], o, on);
     lv_obj_align(g.w.stick[i].track, LV_ALIGN_RIGHT_MID, -SP_2XL, 0);
@@ -334,8 +339,8 @@ static void progress(void) {
     lv_obj_t *track = ctl_rect(p, STRIP_W, BAR_H, R_PILL, COL_TRACK, LV_OPA_COVER);
     lv_obj_set_pos(track, SP_2XL, 130);
     g.w.fill = ctl_rect(track, 0, BAR_H, R_PILL, COL_PSN_HI, LV_OPA_COVER);
-    button(A_CANCEL, AREA_W - CANCEL_W - SP_2XL, 44, CANCEL_W, "Cancel test");
-    lv_obj_t *back = ctl_label(p, FONT_CAPTION, COL_SUBTLE, "Back also cancels");
+    button(A_CANCEL, AREA_W - CANCEL_W - SP_2XL, 44, CANCEL_W, "Tap to cancel");
+    lv_obj_t *back = ctl_label(p, FONT_CAPTION, COL_SUBTLE, "Back / Circle cancels");
     lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -78, 126);
     g.index = -1;
     ui_bench_tick();
@@ -386,9 +391,14 @@ static void update_progress(const bench_state_t *s) {
     lv_label_set_text(g.w.phase, title);
     lv_obj_set_width(g.w.fill, STRIP_W * (s->index * RUN_SECONDS + elapsed) / (RUN_SECONDS * s->count));
     const char *motion = sticks(g.used_move, g.used_pan);
-    if (s->phase == BENCH_MEASURE && g.used_pan && !g.used_move && s->mode != BENCH_MODE_QUICK)
-        lv_label_set_text_static(g.w.motion, s->seconds < 15 ? "Pan right" : s->seconds < 30 ? "Pan left" : "Idle");
-    else if (new_phase) {
+    if (s->phase == BENCH_MEASURE && g.used_pan) {
+        if (s->seconds >= MEASURE_SECONDS) lv_label_set_text_static(g.w.motion, "Idle");
+        else {
+            unsigned remain = BENCH_PAN_SECONDS - s->seconds % BENCH_PAN_SECONDS;
+            lv_label_set_text_fmt(g.w.motion, "%sPan %s %d%%" BULLET "%u s", g.used_move ? "Move + " : "",
+                                  s->seconds < BENCH_PAN_SECONDS ? "right" : "left", BENCH_PAN_PERCENT, remain);
+        }
+    } else if (new_phase) {
         if ((g.used_move || g.used_pan) && s->phase != BENCH_MEASURE)
             lv_label_set_text_fmt(g.w.motion, "%s   /   Idle", motion);
         else lv_label_set_text(g.w.motion, motion);
@@ -678,9 +688,9 @@ static void detail_row(const bench_row_t *r, int index, int position) {
     if (isfinite(r->warm_mbps) && r->warm_mbps > 0) snprintf(text, sizeof(text), "%.2f", r->warm_mbps);
     else snprintf(text, sizeof(text), "--");
     detail_cell(box, 2, text, COL_TEXT);
-    bool long_pan = g.used_pan && !g.used_move && app_bench_state()->mode != BENCH_MODE_QUICK;
-    traffic(box, 3, r->right_mbps, r->right_ms, long_pan && r->windows >= 1);
-    traffic(box, 4, r->left_mbps, r->left_ms, long_pan && r->windows >= 2);
+    bool measured = g.used_pan && r->result == BENCH_OK && r->windows == BENCH_WINDOWS;
+    traffic(box, 3, r->right_mbps, r->right_ms, measured);
+    traffic(box, 4, r->left_mbps, r->left_ms, measured);
     if (r->result != BENCH_OK) {
         const char *reason = r->reason ? r->reason : "Incomplete measurement";
         bounded(box, detail_x[5], 15, 610, FONT_CAPTION, COL_WARN, reason);
@@ -718,13 +728,15 @@ static void details(int page) {
              sticks(g.used_move, g.used_pan), s->passed, s->count);
     label(p, 806, 46, FONT_BODY, COL_PSN_HI, text);
     label(p, 0, 114, FONT_BODY, COL_TEXT,
-          "Warm shows the first 10 s. Right and Left show estimated Mbps for long pans and stick time in seconds.");
+          "Warm covers the first 10 s. Right and Left show estimated Mbps and time at 80% stick travel.");
     label(p, 0, 154, FONT_CAPTION, COL_SUBTLE,
           "Likely motion means either direction rose by at least 25% and 0.5 Mbps over warm-up. Video traffic cannot "
           "verify a camera turn.");
     label(p, 0, 187, FONT_CAPTION, COL_WARN,
-          "Low variation? Try a detailed scene with Pan only in Full or a preset test. Unknown means no usable "
-          "long-pan comparison.");
+          g.used_move && g.used_pan
+              ? "Move can also change the picture. Try Pan alone to isolate the camera. Unknown means no reliable "
+                "comparison."
+              : "Try Pan alone in a detailed scene. Unknown means Pan was off or the warm-up was incomplete.");
     label(p, 0, 220, FONT_CAPTION, COL_SUBTLE,
           "Low RX counts time in 5 s intervals below 1 Mbps. Min fps is the lowest decoder input rate in a measured 10 "
           "s window.");

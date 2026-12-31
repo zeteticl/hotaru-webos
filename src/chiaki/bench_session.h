@@ -20,6 +20,11 @@ typedef struct {
 } bench_window_t;
 bool session_start_bench(const config_host_t *host, const stream_settings_t *stream, const lab_settings_t *lab);
 bool session_bench_window(bench_window_t *out); /* current session only. Counters are per interval, first id is 1 */
+/* A frame arriving just before a delayed control tick must not hide a long
+ * gap earlier in this measurement window. Completed windows are checked separately. */
+static inline bool bench_fresh_sample(uint32_t age_ms, int gap_ms, uint32_t max_age_ms) {
+    return age_ms <= max_age_ms && (gap_ms < 0 || (uint32_t)gap_ms <= max_age_ms);
+}
 /* Main thread. False outside a connected benchmark or before its first successful NDL submission. */
 bool session_bench_video_fresh(uint32_t max_age_ms);
 bool session_bench_available(void); /* both engines present and H.265-capable. True in simulated tests */

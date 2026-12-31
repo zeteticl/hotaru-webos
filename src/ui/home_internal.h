@@ -27,6 +27,8 @@ void home_lab_refresh(void);
 void home_lab_focus(int row);
 bool home_lab_key(int *row, uint32_t key);
 int home_lab_tap(lv_coord_t x, lv_coord_t y);
+bool home_lab_menu_open(void);
+void home_lab_menu_close(void);
 const char *home_lab_route_name(void);
 
 /* home_settings.c: the panels under the Settings row, one per tile */
@@ -44,7 +46,7 @@ int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y);
 int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv_coord_t y, int *steps, bool finish,
                        bool cancel);
 void home_settings_refresh(void);   /* config, PSN account, pad or connection changed */
-bool home_settings_menu_open(void); /* a settings pop-up (the PSN account menu) has the keys */
+bool home_settings_menu_open(void); /* the PSN account menu or Lab's Optimize choices have the keys */
 void home_settings_menu_close(void);
 void home_settings_panel_rebuilt(int panel); /* rows changed under the focus: Home re-aims it */
 lv_obj_t *home_settings_log(void);           /* the log console (right stick scrolls it) */

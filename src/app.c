@@ -1266,6 +1266,8 @@ enum {
     BENCH_FAILURE_LIMIT = 3,
     BENCH_BUSY_RETRIES = 2
 };
+_Static_assert(BENCH_WINDOWS *BENCH_WINDOW_MS == 2 * BENCH_PAN_SECONDS * 1000,
+               "The two camera turns must cover the measurement exactly");
 typedef enum { BENCH_CONTINUE, BENCH_ABORT, BENCH_BUSY } bench_action_t;
 static bench_state_t g_bench;
 static struct {
@@ -1277,6 +1279,7 @@ static struct {
     unsigned hist[BENCH_HIST_MAX_MS + 1];
     uint64_t turn_bytes[2];
     unsigned turn_time[2];
+    bool reliable_baseline;
 } g_run;
 
 const bench_state_t *app_bench_state(void) { return &g_bench; }
@@ -1489,6 +1492,8 @@ static void bench_event(const session_event_t *ev) {
     switch (ev->type) {
         case SESSION_EV_CONNECTED:
             if (g_bench.phase != BENCH_CONNECT) break;
+            /* Clear the previous session's controller state before warm-up. */
+            session_set_pad(&(session_pad_t){ 0 });
             bench_phase(BENCH_WARM);
             g_run.window_at = g_run.phase_at;
             g_progress = 100;
@@ -1531,8 +1536,6 @@ static unsigned bench_percentile(unsigned pct) {
     return BENCH_HIST_MAX_MS;
 }
 
-static bool long_pan(void) { return g_bench.mode != BENCH_MODE_QUICK && bench_pan_enabled() && !bench_move_enabled(); }
-
 static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
     double fps = 1000.0 * w->accepted / w->ms;
     if (!row->windows || fps < row->min_fps) row->min_fps = fps;
@@ -1553,7 +1556,7 @@ static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
         uint64_t bytes = h ? w->second_bytes : w->first_bytes;
         unsigned ms = h ? w->ms - 5000 : 5000;
         if (video_rate(bytes, ms) < 1.0) row->low_ms += ms;
-        if (long_pan()) {
+        if (bench_pan_enabled()) {
             int dir = row->windows * 2 + h >= 3;
             g_run.turn_bytes[dir] += bytes;
             g_run.turn_time[dir] += ms;
@@ -1630,6 +1633,8 @@ static void bench_tick(void) {
     }
     if (g_bench.phase == BENCH_WARM) {
         row->warm_mbps = video_rate(w.bytes, w.ms);
+        /* A partial first window can give a static scene an artificial rise. */
+        g_run.reliable_baseline = (uint64_t)w.accepted * 1000 >= (uint64_t)w.ms * 50 && w.max_gap_ms <= BENCH_FRESH_MS;
         bench_phase(BENCH_MEASURE);
         return;
     }
@@ -1639,16 +1644,19 @@ static void bench_tick(void) {
         return;
     }
     if (row->windows == BENCH_WINDOWS) {
-        if (long_pan()) {
+        if (bench_pan_enabled()) {
             unsigned right, left;
             bench_pan_elapsed(&right, &left);
-            if (right < 14500 || right > 15500 || left < 14500 || left > 15500 || row->sample_ms > 30500) {
+            const unsigned target = BENCH_PAN_SECONDS * 1000;
+            if (right < target - 500 || right > target + 500 || left < target - 500 || left > target + 500 ||
+                row->sample_ms > 2 * target + 500) {
                 bench_finish(BENCH_FAILED, "Pan timing outside tolerance.", BENCH_CONTINUE);
                 return;
             }
             double peak = fmax(row->right_mbps, row->left_mbps);
-            row->motion =
-                peak >= row->warm_mbps * 1.25 && peak >= row->warm_mbps + 0.5 ? BENCH_MOTION_LIKELY : BENCH_MOTION_LOW;
+            if (g_run.reliable_baseline)
+                row->motion = peak >= row->warm_mbps * 1.25 && peak >= row->warm_mbps + 0.5 ? BENCH_MOTION_LIKELY
+                                                                                            : BENCH_MOTION_LOW;
         }
         bench_finish(BENCH_OK, NULL, BENCH_CONTINUE);
     }

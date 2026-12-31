@@ -352,6 +352,8 @@ static void tap_center(lv_obj_t *obj) {
 }
 
 static lv_obj_t *find_visible_part(lv_obj_t *o, const char *txt);
+static void test_optimize(void);
+
 static void touch_home_tests(void) {
     bool core = config_get()->lab.core;
     contact(SDL_FINGERDOWN, 365, 75, 1);
@@ -477,6 +479,7 @@ static void touch_home_tests(void) {
            "an idle UI is not reported as dropped frames");
     tap(1340, 998);
     expect(!ui_monitor_tick() && !ui_monitor_panel(), "monitor disappears when disabled");
+    test_optimize();
     contact(SDL_FINGERDOWN, 500, 508, 1);
     contact(SDL_MOUSEBUTTONDOWN, 500, 508, 1);
     contact(SDL_FINGERUP, 500, 508, 1);
@@ -867,6 +870,54 @@ static void key(SDL_Keycode k) {
     input_remote_key(k, KMOD_NONE);
     pump(90);
 }
+
+static void test_optimize(void) {
+    config_t saved, expected;
+    memcpy(&saved, config_get(), sizeof(saved));
+    memcpy(&expected, &saved, sizeof(expected));
+    key(SDLK_LEFT);
+    key(SDLK_LEFT);
+    key(SDLK_LEFT);
+    expect(home_item() == 22, "Left from Stream benchmark reaches Optimize");
+    key(SDLK_RETURN);
+    expect(home_settings_menu_open() && find_visible_text(lv_scr_act(), "Aggressive") &&
+               !memcmp(&saved, config_get(), sizeof(saved)),
+           "Optimize previews both modes without changing any setting");
+    home_check("lab-optimize");
+    key(SDLK_ESCAPE);
+    expect(!home_settings_menu_open() && home_item() == 22, "Back closes Optimize and retains focus");
+    tap(216, 998);
+    tap(960, 794);
+    expect(!home_settings_menu_open() && !memcmp(&saved, config_get(), sizeof(saved)), "Cancel preserves settings");
+    tap(216, 998);
+    tap(200, 508);
+    expect(!home_settings_menu_open() && !memcmp(&saved, config_get(), sizeof(saved)),
+           "Dismissing Optimize does not toggle the engine underneath");
+    key(SDLK_RETURN);
+    key(SDLK_DOWN);
+    home_check("lab-optimize-aggressive");
+    key(SDLK_RETURN);
+    expected.lab.ui_mode = UI_MINIMAL;
+    expected.lab.adaptive_menu = expected.lab.idle_sleep = true;
+    expected.lab.single_framebuffer = expected.lab.improved_schedule = true;
+    expect(!home_settings_menu_open() && !memcmp(&expected, config_get(), sizeof(expected)),
+           "Aggressive enables only the four performance switches and Minimal UI");
+    tap(216, 998);
+    tap(960, 456);
+    expected.lab.ui_mode = UI_LITE;
+    expected.lab.single_framebuffer = expected.lab.improved_schedule = false;
+    expect(!home_settings_menu_open() && !memcmp(&expected, config_get(), sizeof(expected)),
+           "Normal leaves only both adaptive performance switches on and selects Lite UI");
+    home_check("lab-optimize-normal");
+    key(SDLK_RIGHT);
+    expect(home_item() == 14, "Right from Optimize returns to Stream benchmark");
+    config_get()->lab = saved.lab;
+    home_ui_mode_changed();
+    home_settings_lab_changed();
+    app_settings_changed();
+    pump(600);
+}
+
 /* Typed keys queue up and LVGL drains one key per indev period (30 ms), which a loaded runner's
  * slow frames stretch: wait for the field to hold what was typed instead of guessing the time */
 static bool wait_text(const char *want) {
@@ -1680,11 +1731,11 @@ static bool bench_cycle(bool move, bool pan) {
         int x;
     } edges[] = { { 499, 0 }, { 1, -16384 }, { 1999, -16384 }, { 1, 0 },
                   { 499, 0 }, { 1, 16384 },  { 1999, 16384 },  { 1, 0 } };
-    bool ok = bench_sticks(0, 0);
+    bool ok = bench_sticks(0, pan ? 26214 : 0);
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) {
         bench_advance(edges[i].step);
         int x = edges[i].x;
-        ok = bench_sticks(move ? x : 0, pan ? x : 0) && ok;
+        ok = bench_sticks(move ? x : 0, pan ? 26214 : 0) && ok;
     }
     return ok;
 }
@@ -1722,23 +1773,25 @@ static void bench_complete(bool full, const config_t *saved) {
         ok = bench_cycle(!full, !full) && ok;
         bench_advance(5000);
         ok = ok && r->windows == 1 && r->sample_ms == 10000 && s->phase == BENCH_MEASURE;
+        Uint32 midpoint = g_now + 5000;
         if (!full && !i) {
             bench_shot("lab-bench-run");
-            expect(find_visible_part(lv_layer_top(), "Measuring") && find_visible_text(lv_layer_top(), "Move + Pan"),
+            expect(find_visible_part(lv_layer_top(), "Measuring") &&
+                       find_visible_part(lv_layer_top(), "Move + Pan right 80%"),
                    "the live strip names the measurement phase and enabled sticks");
         }
-        bench_advance(5000);
+        bench_advance(midpoint - g_now); /* screenshots also advance the simulated clock */
         bench_advance(5000);
         ok = ok && r->windows == 2 && r->sample_ms == 20000 && s->phase == BENCH_MEASURE;
         bench_advance(5000);
         bench_advance(4000);
-        ok = ok && bench_sticks(full ? 0 : 16384, full ? 0 : 16384);
+        ok = ok && bench_sticks(full ? 0 : 16384, full ? 0 : -26214);
         bench_advance(1000);
         ok = ok && s->done == i + 1 && s->passed == s->done && r->result == BENCH_OK && r->windows == 3 &&
              r->sample_ms == 30000 && r->fps == 60 && r->accepted_fps == 60 &&
              r->mbps == r->stream.bitrate_kbps / 1000 && r->delay_ms == (r->adaptive ? 150 : 100) && !r->gaps &&
-             !r->rejects && !r->skips && !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE &&
-             bench_sticks(0, 0);
+             r->right_ms == (full ? 0u : 15000u) && r->left_ms == (full ? 0u : 15000u) && !r->rejects && !r->skips &&
+             !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE && bench_sticks(0, 0);
         if (i + 1 < count) {
             bench_advance(BENCH_PAUSE_MS - 1);
             ok = ok && s->phase == BENCH_PAUSE && !session_active_host() && bench_sticks(0, 0);
@@ -1813,7 +1866,7 @@ static void test_bench_faults(void) {
     ui_bench_tap(280, 970);
     bench_advance(3000);
     bench_advance(10000);
-    bool turning = bench_sticks(0, 16384);
+    bool turning = bench_sticks(0, 26214);
     event.type = SDL_APP_WILLENTERBACKGROUND;
     ui_bench_lifecycle(&event);
     expect(turning && !app_bench_running() && bench_sticks(0, 0) && !bench_pan_enabled(),
@@ -1831,7 +1884,7 @@ static void test_bench_faults(void) {
         bench_advance(10000);
         if (i == 1) {
             bench_advance(1500);
-            ok = ok && bench_sticks(0, 16384);
+            ok = ok && bench_sticks(0, 26214);
             bench_advance(1);
         }
         if (i == 2)
@@ -1845,6 +1898,54 @@ static void test_bench_faults(void) {
         app_bench_cancel();
         expect(!app_bench_apply(BENCH_PERFORMANCE), "partial results cannot be applied");
     }
+    unsetenv("HOTARU_SIM_BENCH_FAULT");
+}
+
+/* Inspect the pad requests across every 50 ms refresh, including the old
+ * short-sweep edges. Independent constants catch an accidental strength edit. */
+static void test_pan_timeline(void) {
+    const bench_state_t *s = app_bench_state();
+    for (int mode = 0; mode < BENCH_MODE_COUNT; ++mode) {
+        for (int with_move = 0; with_move < 2; ++with_move) {
+            session_set_pad(&(session_pad_t){ .right_x = -10000, .left_x = 8000, .buttons = 1 });
+            bench_pan_set(true);
+            bench_move_set(with_move);
+            bool ok = app_bench_start_mode((bench_mode_t)mode);
+            bench_advance(3000);
+            ok = ok && s->phase == BENCH_WARM && bench_sticks(0, 0);
+            bench_advance(10000);
+            for (int ms = 0; ms < 30000; ms += 50) {
+                int move = with_move && ms % 2500 >= 500 ? ((ms / 2500) % 2 ? 16384 : -16384) : 0;
+                ok = ok && s->phase == BENCH_MEASURE && bench_sticks(move, ms < 15000 ? 26214 : -26214);
+                bench_advance(50);
+            }
+            expect(ok && s->phase == BENCH_PAUSE && s->row[0].result == BENCH_OK && s->row[0].right_ms == 15000 &&
+                       s->row[0].left_ms == 15000 && s->row[0].left_mbps > 0 && s->row[0].right_mbps > 0 &&
+                       bench_sticks(0, 0),
+                   with_move ? "Move never interrupts Pan at 80% across both 15-second turns"
+                             : "Pan holds 80% right then left for every 50 ms command in this mode");
+            app_bench_cancel();
+        }
+    }
+    setenv("HOTARU_SIM_BENCH_FAULT", "blip", 1);
+    bench_pan_set(true);
+    bool started = app_bench_start_mode(BENCH_MODE_QUICK);
+    bench_advance(3000);
+    bench_advance(10000);
+    bench_advance(1600);
+    expect(started && s->phase == BENCH_PAUSE && s->row[0].motion == BENCH_MOTION_STALLED && bench_sticks(0, 0),
+           "a recovered 600 ms video gap still releases Pan on the next control tick");
+    app_bench_cancel();
+    setenv("HOTARU_SIM_BENCH_FAULT", "partial-warm", 1);
+    bench_pan_set(true);
+    started = app_bench_start_mode(BENCH_MODE_QUICK);
+    bench_advance(3000);
+    bench_advance(10000);
+    for (int i = 0; i < 6; ++i) bench_advance(5000);
+    expect(started && s->phase == BENCH_PAUSE && s->row[0].result == BENCH_OK &&
+               s->row[0].motion == BENCH_MOTION_UNKNOWN,
+           "a sparse warm-up cannot establish a camera movement baseline");
+    app_bench_cancel();
     unsetenv("HOTARU_SIM_BENCH_FAULT");
 }
 
@@ -1897,10 +1998,10 @@ static void test_preset_report(void) {
         for (int i = 0; i < n && ok; i++) {
             bench_advance(3000);
             bench_advance(10000);
-            ok = bench_sticks(0, 16384);
+            ok = bench_sticks(0, 26214);
             for (int h = 1; h <= 6; h++) {
                 bench_advance(5000);
-                ok = ok && bench_sticks(0, h < 3 ? 16384 : h < 6 ? -16384 : 0);
+                ok = ok && bench_sticks(0, h < 3 ? 26214 : h < 6 ? -26214 : 0);
             }
             const bench_row_t *r = &s->row[i];
             ok = ok && r->right_ms == 15000 && r->left_ms == 15000 && r->min_fps == 60 && r->p95_ms == 17 &&
@@ -2169,6 +2270,9 @@ static void test_benchmark(void) {
     key(SDLK_RIGHT);
     key(SDLK_RETURN);
     expect(bench_pan_enabled() && bench_move_enabled(), "the right stick can run with the left stick");
+    expect(find_visible_part(lv_layer_top(), "right for 15 s, then left for 15 s at 80%"),
+           "Quick explains the independent 80% pan even with both sticks enabled");
+    bench_shot("lab-bench-pan-setup");
     key(SDLK_DOWN);
     key(SDLK_RETURN);
     bench_complete(false, &saved);
@@ -2199,22 +2303,22 @@ static void test_benchmark(void) {
     bench_advance(3000);
     bool sweep = s->count == BENCH_COUNT && s->phase == BENCH_WARM && bench_sticks(0, 0);
     bench_advance(10000);
-    sweep = sweep && s->phase == BENCH_MEASURE && bench_sticks(0, 16384);
+    sweep = sweep && s->phase == BENCH_MEASURE && bench_sticks(0, 26214);
     bench_advance(10000);
     bench_advance(4999);
-    sweep = sweep && bench_sticks(0, 16384);
+    sweep = sweep && bench_sticks(0, 26214);
     bench_advance(1);
-    sweep = sweep && bench_sticks(0, -16384);
+    sweep = sweep && bench_sticks(0, -26214) && find_visible_part(lv_layer_top(), "Pan left 80%");
     bench_advance(5000);
     bench_advance(9999);
-    sweep = sweep && bench_sticks(0, -16384);
+    sweep = sweep && bench_sticks(0, -26214);
     bench_advance(1);
     expect(sweep && s->done == 1 && s->phase == BENCH_PAUSE && bench_sticks(0, 0),
            "Full Pan alone holds right for 15 s, left for 15 s, then centres");
     bench_advance(BENCH_PAUSE_MS);
     bench_advance(3000);
     bench_advance(10000);
-    sweep = s->index == 1 && s->phase == BENCH_MEASURE && bench_sticks(0, 16384);
+    sweep = s->index == 1 && s->phase == BENCH_MEASURE && bench_sticks(0, 26214);
     key(SDLK_ESCAPE);
     expect(sweep && s->phase == BENCH_END && !bench_pan_enabled() && bench_sticks(0, 0) &&
                !memcmp(config_get(), &saved, sizeof(saved)),
@@ -2230,7 +2334,7 @@ static void test_benchmark(void) {
         bench_advance(10000);
         expect(idle && s->phase == BENCH_MEASURE && bench_cycle(!side, side), "only the chosen X axis moves");
         bench_advance(500);
-        bool moved = bench_sticks(side ? 0 : -16384, side ? -16384 : 0);
+        bool moved = bench_sticks(side ? 0 : -16384, side ? 26214 : 0);
         if (side) tap(1660, 945);
         else key(SDLK_ESCAPE);
         expect(moved && s->phase == BENCH_END && !s->done && s->row[0].result == BENCH_CANCELLED &&
@@ -5046,6 +5150,7 @@ int main(int argc, char **argv) {
     app_select(0);
     pump(600);
     test_bench_faults();
+    test_pan_timeline();
     test_audio_health();
     test_preset_report();
     unsetenv("HOTARU_SIM_BENCH_FAULT");

@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 1.0.1
+# Hotaru Lab X2 · 1.0.2
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -23,7 +23,21 @@ release to snap to a panel. The Log panel lays out queued entries when opened.
 
 ## UI performance and monitoring
 
-At the bottom of **Settings > Lab**, **UI performance** starts at **Normal**.
+Select **Settings > Lab > Optimize** to preview two profiles. Press OK or tap a
+profile to save it. Back or Cancel leaves everything unchanged. Both profiles
+enable **Adaptive menu refresh** and **Adaptive idle sleep**.
+
+- **Normal** uses Lite UI and turns off Single framebuffer and Improved frame
+  scheduling. Start here if you want shorter transitions with two draw buffers.
+- **Aggressive** uses Minimal UI and turns both options on. Quit and reopen
+  Hotaru after changing Single framebuffer. If the UI flickers, select Normal
+  and reopen the app. Improved frame scheduling needs smoothing.
+
+These profiles only set the five values above. Your pairing, selected engine,
+stream quality, network settings, monitoring and logging stay unchanged. You can
+still adjust individual switches.
+
+The separate **UI performance** setting starts at **Normal** on a fresh install.
 Try **Lite** to reduce shadows and shorten transitions, or **Minimal** to switch
 panels instantly. All three allow dragging and snapping. This setting affects menus
 independently of the stream preset and engine.
@@ -125,12 +139,14 @@ manual cap of 100 ms. Test profiles are temporary.
 can assign different actions to either stick. Avoid online play, menus and unsafe
 locations. Confirm the camera actually turns before trusting a motion comparison.
 
-- For Full, Preset or Preset Repeat, enable Pan alone for half travel right for
-  15 seconds, then left for 15 seconds. The command then returns to centre.
-- In Quick or with Move enabled, each enabled stick centres for 0.5 s, moves left
+- In all four tests, **Pan** starts after warm-up. The right stick holds 80%
+  right for 15 seconds, then 80% left for 15 seconds and returns to centre.
+  The status strip shows direction and seconds remaining in the current turn.
+- **Move** controls only the left stick. Each cycle centres for 0.5 s, moves left
   for 2 s, centres for 0.5 s and moves right for 2 s at half travel. This repeats
-  six times. The test sends no game buttons or vertical stick movement.
-- Back, **Cancel test** or losing focus cancels the test and releases the sticks.
+  six times without changing Pan. Leave Move off to isolate the camera.
+  The test sends no game buttons or vertical stick movement.
+- Back, Circle, **Tap to cancel** or losing focus cancels the test and releases the sticks.
   Both switches reset when testing ends. If no recent decoder submission succeeds
   within 500 ms, the control loop stops automated input and fails the run. A blocked
   loop can delay that check. Stay nearby when using automatic movement.
@@ -158,7 +174,9 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
 - **RX Mbps** is received video bytes times eight divided by measured seconds and
   one million. **Motion details** estimates traffic during each long turn. **Likely
   motion** requires a rise over warm-up of at least 25% and 0.5 Mbps in either
-  direction. Other activity can change traffic. **Low RX** adds the duration of
+  direction. The warm-up must average at least 50 accepted submissions per second
+  with no submission gap over 500 ms. Otherwise the comparison is unknown.
+  Other activity can change traffic. **Low RX** adds the duration of
   5-second intervals below 1 Mbps. Try a detailed moving scene if variation is low.
 - **Preset Repeat** uses the middle actual run of each profile in Performance order.
   **FPS range** is highest minus lowest accepted fps across the three runs.
@@ -261,8 +279,8 @@ unavailable FEC and IDR counts as n/a in the log. Pacing resets count restarts o
 
 ## One Lab screen
 
-Open **Settings > Lab** and press Down. The 14 controls fit above Stream benchmark, UI performance
-and UI monitor on one screen. Use the arrows to move between rows
+Open **Settings > Lab** and press Down. The bottom row contains Optimize,
+Stream benchmark, UI performance and UI monitor. Use the arrows to move between rows
 and columns. Press OK on the remote or Cross on the controller to cycle a value or toggle a switch.
 The upper card explains the selected setting. Back returns to the Lab tile.
 
