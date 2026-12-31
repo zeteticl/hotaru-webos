@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 0.5.8
+# Hotaru Lab X2 · 1.0.0
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -18,6 +18,13 @@
 PlayStation Remote Play for LG webOS TVs. A native app built on [chiaki-ng](https://github.com/streetpea/chiaki-ng)'s
 libchiaki that streams a PS5 or PS4 to the TV with hardware decoding, played with a DualShock 4 and driven by the
 TV remote or the controller.
+
+### Read the latest events
+
+**Settings > Log** keeps the latest 240 events. Drag the list or use the right stick to
+scroll. Tap **Use compact text** to fit more lines. With the remote, press Down from
+the Log tile, then OK to switch sizes. The controller uses Cross.
+The [local diagnostics file](docs/lab-x2.md#log-size-and-diagnostics) restarts at 1 MiB.
 
 ### Compare playback modes on a local PS5
 
@@ -107,7 +114,7 @@ The name is Japanese: hotaru (蛍) is a firefly, a small light glowing in anothe
   sticks, D-pad and analog triggers the same way (Select + Start for the menu); it has no touchpad and, on a TV
   whose kernel leaves hid-sony's force feedback out, no rumble. A DualSense on webOS 11 also sends its touches and
   its motion sensors (gyro aiming and motion controls)
-- **Lab** groups engine selection, playback, connection, recovery, Stream Health and local stream measurements. Extra diagnostics adds event categories and frame timing when logging is enabled.
+- **Lab** groups engine selection, playback, connection, recovery, Stream Health and local stream measurements. Extra diagnostics adds grouped input counts and frame timing when logging is enabled.
 
 ## Supported Hardware
 

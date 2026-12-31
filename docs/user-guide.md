@@ -151,9 +151,12 @@ Settings. The TV remote's arrows, OK and Back do the same.
 - **PSN account**: one row per linked account, with how many consoles each has. Cross on one opens **Refresh
   consoles** (lists that account's consoles again, adding the new ones to Home, and fetches its avatar again) and
   **Sign out**; **Add a PSN account** signs in another one next to it.
-- **Log**: what just happened (the right stick scrolls it).
-- **About** shows the version, the network and **Extra diagnostics**. The latter adds input categories and frame
-  timing when **Log stream metrics** is enabled.
+- **Log** keeps up to 240 recent events. Times show minutes and seconds since launch.
+  Drag, move the right stick, or use Up and Down to scroll. Tap **Use compact text** to see more lines
+  or **Use larger text** to read from further away. With the Log panel focused, OK or Cross changes
+  the size. The app opens with larger text on each launch.
+- **About** shows the version, the network and **Extra diagnostics**. When **Log stream metrics** is
+  enabled, this adds [input counts and frame timing](lab-x2.md#log-size-and-diagnostics) on the TV.
 - **Lab** puts engine selection, playback options, Stream Health and Lab X networking on one screen.
   Use arrows to move through the grid, then press OK or Cross to change the highlighted value.
   Try [UI performance and monitoring](lab-x2.md#ui-performance-and-monitoring) for menu lag and

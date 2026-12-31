@@ -524,6 +524,7 @@ static void touch_home_tests(void) {
     tap(898, 250);
     tap(500, 934);
     expect(config_get()->lab.logging && log_probe_on(), "restoring logging resumes requested diagnostics");
+    shot("lab-log-logging");
     tap(35, 250);
     tap(1100, 922);
     expect(!config_get()->debug.probe && !log_probe_on(), "tap to stop Extra diagnostics");
@@ -2595,6 +2596,20 @@ int main(int argc, char **argv) {
     if (log) {
         lv_obj_scroll_to_y(log, LV_COORD_MAX, LV_ANIM_OFF);
         pump(50);
+        lv_obj_t *text = lv_obj_get_child(log, 0);
+        int big = lv_font_get_line_height(lv_obj_get_style_text_font(text, 0));
+        shot("lab-log-large");
+        tap(1680, 498);
+        pump(200);
+        int small = lv_font_get_line_height(lv_obj_get_style_text_font(text, 0));
+        expect(small < big && lv_obj_get_scroll_bottom(log) <= 1 && home_zone() == HOME_PANEL,
+               "tapping the Log size control fits more lines and follows the latest event");
+        shot("lab-log-compact");
+        pad_btn(0x131);
+        pump(200);
+        expect(lv_font_get_line_height(lv_obj_get_style_text_font(text, 0)) == big &&
+                   lv_obj_get_scroll_bottom(log) <= 1,
+               "Cross restores larger Log text without losing the newest event");
         lv_coord_t y0 = lv_obj_get_scroll_y(log);
         pad_ev(EV_ABS, ABS_RZ, 0);
         pump(600);
@@ -2636,10 +2651,41 @@ int main(int argc, char **argv) {
         lv_obj_scroll_to_y(log, 90 * h, LV_ANIM_OFF);
         pump(250);
         int read_y = lv_obj_get_scroll_y(log);
+        tap(1680, 498);
+        pump(200);
+        int compact_h =
+            lv_font_get_line_height(lv_obj_get_style_text_font(label, 0)) + lv_obj_get_style_text_line_space(label, 0);
+        expect(compact_h < h && lv_obj_get_scroll_y(log) == 90 * compact_h,
+               "the compact Log keeps the same entry at the top");
+        key(SDLK_RETURN);
+        pump(200);
+        expect(lv_obj_get_scroll_y(log) == read_y, "OK restores the larger Log at the original entry");
         for (int j = 250; j < 255; ++j) log_event(LOG_INFO, "TEST", "ring entry %03d", j);
         pump(300);
         expect(lv_obj_get_scroll_y(log) == read_y - 5 * h,
                "a full log keeps the same entry in view after five evictions");
+        lv_obj_scroll_to_y(log, LV_COORD_MAX, LV_ANIM_OFF);
+        for (int i = 0; i < 18; ++i)
+            log_event(LOG_INFO, "TEST",
+                      "Sample %02d. Check that a long event remains readable when the text wraps and the "
+                      "log changes size. End %02d.",
+                      i, i);
+        log_event(LOG_WARN, "TEST", "Example warning. Check your network connection and try again.");
+        log_event(LOG_OK, "TEST", "Sample complete.");
+        pump(350);
+        expect(strstr(lv_label_get_text(label), "End 17.") && lv_obj_get_scroll_bottom(log) <= 1,
+               "long Log messages retain their ending and follow the latest entry");
+        shot("lab-log-example");
+        lv_obj_scroll_to_y(log, lv_obj_get_scroll_y(log) - 8 * h, LV_ANIM_OFF);
+        pump(220);
+        int wrapped_y = lv_obj_get_scroll_y(log);
+        tap(1680, 498);
+        pump(150);
+        tap(1680, 498);
+        pump(150);
+        expect(abs(lv_obj_get_scroll_y(log) - wrapped_y) <= h && lv_obj_get_scroll_bottom(log) > 0,
+               "resizing wrapped Log text keeps the current entry within one line");
+        if (home_zone() != HOME_ROW) home_back();
         key(SDLK_RIGHT);
         pump(300);
     }
@@ -2647,7 +2693,10 @@ int main(int argc, char **argv) {
     pad_btn(0x131);
     expect(home_index() == 4 && home_item() == 4 && log_probe_on() && config_get()->debug.probe,
            "About: Diagnostics is where the focus enters, Cross turns probe mode on");
+    expect(find_btn(home_root(), "Hotaru Lab X2 " HOTARU_VERSION) != NULL,
+           "About identifies the version from appinfo.json");
     shot("settings-about");
+    shot("lab-log-about");
     key(SDLK_UP);
     bool left = home_zone() != HOME_PANEL; /* only info rows above it: UP leaves the panel */
     key(SDLK_DOWN);

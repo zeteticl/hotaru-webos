@@ -32,9 +32,13 @@ void log_pump(void); /* main thread: hand events from other threads to the sink 
 void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_event(log_level_t level, const char *tag, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
-/* Extra diagnostics records event types and frame timing without input values. */
+/* Extra diagnostics groups input events by category and omits input values. */
 void log_set_probe(bool on);
 bool log_probe_on(void);
 void log_probe(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Fold consecutive quiet five-second samples from the main loop into one summary. */
+void log_frame_sample(unsigned ms, unsigned frames, unsigned long pixels, unsigned area, unsigned loops, double sum_ms,
+                      double max_ms, long rss_mb, int cpu_pct);
 
 #endif

@@ -400,7 +400,7 @@ static void probe_apply(void) {
     if (on == log_probe_on()) return;
     log_set_probe(on);
     log_event(on ? LOG_WARN : LOG_INFO, "PROBE", "Diagnostics %s",
-              on          ? "on. Recording input event types and timing."
+              on          ? "on. Recording event counts and timing."
               : requested ? "paused. Enable Log stream metrics in Lab to resume."
                           : "off");
     if (on) probe_network();

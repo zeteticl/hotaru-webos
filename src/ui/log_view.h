@@ -8,5 +8,8 @@
 lv_obj_t *log_view_create(lv_obj_t *parent);
 /* Flush queued lines on opening the Log panel, before positioning the scroll view. */
 void log_view_refresh(void);
+/* Switch the current viewer between larger and compact text without losing the reader's place. */
+void log_view_set_compact(bool compact);
+int log_view_line_height(void);
 
 #endif

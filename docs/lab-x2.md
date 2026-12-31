@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.8
+# Hotaru Lab X2 · 1.0.0
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -41,6 +41,45 @@ every five seconds on Home and Settings, hides during play and writes no log.
 - **App CPU** uses one core as 100%. **System CPU** covers the device. **RSS** is
   resident memory. **Zone 0** is a thermal sensor where available. Its identity and
   the cause of a slowdown cannot be determined from a single reading.
+
+## Log size and diagnostics
+
+**Settings > Log** shows the most recent 240 events with elapsed minutes and seconds.
+The two sizes fit about 14 or 19 single-line entries at 1080p. Longer messages wrap.
+Select **Use compact text** or **Use larger text**, or press OK or Cross inside the
+panel. The view follows new events when you are at the bottom. Scroll up to pause
+following. Changing size keeps your place as long as that event still fits in the history.
+Larger text returns at launch.
+
+The local file `/tmp/hotaru-labx.log` is separate from this list. It records selected
+diagnostics with local timestamps. It starts fresh on launch and when the next record
+would exceed 1 MiB. Rollover keeps a generation marker and the build identifier.
+Save any needed excerpt before restarting. Review it before sharing.
+**Log stream metrics** in Lab controls measurements. Basic build, route, connection
+and error markers can still appear when it is off.
+
+With **Extra diagnostics** enabled in About, input records group sampled key, axis
+and pointer events into counts, normally over one to two seconds. These are event
+counts after input filtering. A press and release can count as two. No key values
+or coordinates are recorded. Five-second UI samples are combined for about 30 seconds
+when redraws stay at or below two per second, the longest LVGL pass takes at most
+33 ms, reported CPU stays below 10% of a core or is unavailable, and RSS stays
+unchanged. The first sample and busy intervals are separate. The summary retains
+the peak and reports the elapsed span. Closing normally or disabling diagnostics
+flushes pending counts and completed samples.
+
+For analysis, only records marked `sparse=1` omit exact integer zeros for the
+following counters. Readers may restore those counters as zero for the given group.
+Preserve missing readings elsewhere, availability masks, negative values, sample IDs
+and nonzero counters. The overlay and benchmark receive the original measurements.
+
+| Group | Counters that can be omitted when zero |
+|---|---|
+| cc | different, clamped, old_lost_no_wrap, new_lost |
+| sources | zero_fec, multi, wrap |
+| audio | packet_dup, packet_old, packet_gap, missing, pending, recovered, fec, conceal, resync |
+| frames | fec_ok, fec_fail, idr_sent, idr_wait_drop, ref_failed |
+| reorder | old, ahead, skipped, late_returns |
 
 ## Stream benchmark
 

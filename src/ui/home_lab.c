@@ -87,8 +87,8 @@ static const struct {
     [TRANSPARENT] = { "Transparent background", "See the game through Stream Health. Turn this off for a solid "
                                                 "background if the numbers are hard to read." },
     [LOGGING] = { "Log stream metrics",
-                  "Save metrics on this TV in " LOG_PATH ". The first 60 s include pad status every second. "
-                  "Off pauses diagnostics and keeps basic connection logs." },
+                  "Save metrics on this TV in " LOG_PATH ". The file restarts at 1 MiB or on launch. "
+                  "Off keeps basic connection and error logs." },
     [ROUTE] = { "Connection", "Auto can try PSN if LAN fails. Prefer LAN retries, then asks before using PSN. LAN only "
                               "and PSN only keep to one route." },
     [REORDER] = { "Packet reordering", "Auto adapts to late packets. A longer wait gives packets more time to arrive, "

@@ -161,25 +161,8 @@ static void lock_init(void) {
     if (!g_lock) g_lock = SDL_CreateMutex();
 }
 
-/* a chiaki_log_hexdump() line: its header, or "%6zx " offset + hex byte pairs */
-static bool is_hexdump_line(const char *m) {
-    if (!strncmp(m, "offset 0  1  2", 14)) return true;
-    if (strlen(m) < 10 || m[6] != ' ' || m[9] != ' ') return false;
-    for (int i = 0; i < 6; i++)
-        if (m[i] != ' ' && !isxdigit((unsigned char)m[i])) return false;
-    return isxdigit((unsigned char)m[5]) && isxdigit((unsigned char)m[7]) && isxdigit((unsigned char)m[8]);
-}
-
-/* libchiaki logs every ctrl message as an INFO hexdump, the frequent heartbeat included, which
- * buries everything else; those stay out of the log (warning and error dumps are kept) */
-static bool log_is_noise(ChiakiLogLevel level, const char *msg) {
-    if (level != CHIAKI_LOG_INFO) return false;
-    return !strcmp(msg, "CTRL RECEIVED") || !strcmp(msg, "Ctrl received Heartbeat, sending reply") ||
-           is_hexdump_line(msg);
-}
-
-/* libchiaki logs from its own threads; forward it into our single logger. Its debug level only
- * in probe mode. */
+/* Only numeric Lab records and the generic error marker can reach the file.
+ * Filter before formatting a second copy of all libchiaki protocol traffic. */
 static void log_cb(ChiakiLogLevel level, const char *msg, void *user) {
     (void)user;
     if (level == CHIAKI_LOG_INFO && !strncmp(msg, "HL ", 3)) lab_record(msg, SDL_GetTicks());
@@ -193,7 +176,7 @@ static void log_cb(ChiakiLogLevel level, const char *msg, void *user) {
             log_msg("HL display profile=%d width=%u height=%u", index, w, h);
         }
     }
-    if (log_is_noise(level, msg) || (level == CHIAKI_LOG_DEBUG && !log_probe_on())) return;
+    if (level != CHIAKI_LOG_ERROR && (level != CHIAKI_LOG_INFO || strncmp(msg, "HL ", 3))) return;
     log_msg("chiaki: [%c] %s", chiaki_log_level_char(level), msg);
 }
 

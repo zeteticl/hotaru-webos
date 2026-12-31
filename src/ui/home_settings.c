@@ -2,7 +2,8 @@
  *
  * Apart from Lab's two-column grid, each panel is big rows on the left and a summary card on the right. A row's value
  * changes in place: LEFT/RIGHT step a segmented choice, the bitrate bar or a toggle, Cross cycles or flips it, or runs
- * an action row. Every edit goes straight to config_get() and is saved debounced (app_settings_changed()).
+ * an action row. Edits go straight to config_get() and are saved debounced (app_settings_changed()),
+ * except Log text size, which lasts until the app closes.
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -84,7 +85,8 @@ static struct {
     lv_obj_t *sum_pacing, *sum_when;
     lv_obj_t *pad_art_box, *pad_art, *pad_name, *pad_state, *pad_note; /* Controller */
     lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct;                 /* Controller: the battery gauge */
-    lv_obj_t *log_card, *log;                                          /* Log */
+    lv_obj_t *log_card, *log, *log_size;                               /* Log */
+    bool log_compact;
     int preview_mbps; /* Zero outside a bitrate drag. Never store a preview in the configuration. */
     lv_coord_t log_drag_y;
     lv_obj_t *about_ver, *about_net, *about_probe; /* About */
@@ -429,14 +431,31 @@ static void account_rows_build(void) {
 
 static void build_account(void) { account_rows_build(); }
 
+static void log_size_label(void) {
+    lv_label_set_text_static(g.log_size, g.log_compact ? "Use larger text" : "Use compact text");
+}
+
 static void build_log(void) {
     g.log_card = ctl_rect(g.panel[SET_LOG], HOME_PANEL_W, SUM_H, 30, COL_SHADE, LV_OPA_30);
     lv_obj_set_style_border_width(g.log_card, 2, 0);
     lv_obj_set_style_border_color(g.log_card, lv_color_white(), 0);
     lv_obj_set_style_border_opa(g.log_card, LV_OPA_10, 0);
     ctl_outline(g.log_card, 4, 4);
-    lv_obj_set_style_pad_all(g.log_card, SP_M, 0);
+    lv_obj_set_style_pad_ver(g.log_card, SP_S / 2, 0);
+    /* Keep the previous line out of view at the bottom in both text sizes. */
+    lv_obj_set_style_pad_bottom(g.log_card, SP_S / 2 + 6, 0);
     lv_obj_set_flex_flow(g.log_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_t *bar = ctl_obj(g.log_card);
+    lv_obj_set_size(bar, LV_PCT(100), 48);
+    lv_obj_t *hint =
+        ctl_label(bar, FONT_CAPTION, COL_SUBTLE,
+                  "Drag or use Up / Down to scroll" BULLET "Select the log, then press OK or Cross to resize text");
+    lv_obj_align(hint, LV_ALIGN_LEFT_MID, SP_L, 0);
+    lv_obj_t *button = ctl_rect(bar, 256, 44, R_PILL, COL_ACCENT_DEEP, LV_OPA_COVER);
+    lv_obj_align(button, LV_ALIGN_RIGHT_MID, -SP_M, 0);
+    g.log_size = ctl_label(button, FONT_BODY, COL_TEXT, "");
+    log_size_label();
+    lv_obj_center(g.log_size);
     g.log = log_view_create(g.log_card);
     lv_obj_set_style_bg_opa(g.log, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(g.log, 0, 0);
@@ -609,7 +628,7 @@ static void refresh_account(void) {
 /* The switch stores a preference even when logging is paused. Lab never clears it. */
 static void refresh_probe(void) {
     const config_t *cfg = config_get();
-    const char *caption = "Add input event types and frame timing to " LOG_PATH;
+    const char *caption = "Record event counts and frame timing. Key values and coordinates stay private.";
     if (!cfg->lab.logging) {
         caption = cfg->debug.probe || app_probe_forced()
                       ? "Paused. Turn on Log stream metrics in Lab to resume."
@@ -831,12 +850,10 @@ static void edit_row(int panel, int row, uint32_t key) {
     home_values_changed();
 }
 
-static int log_line_height(void) { return lv_font_get_line_height(FONT_BODY) + SP_S; }
-
 static void scroll_log(int lines, lv_anim_enable_t anim) {
     int top = LV_MAX(0, lv_obj_get_scroll_top(g.log));
     int bottom = LV_MAX(0, lv_obj_get_scroll_bottom(g.log));
-    int dy = LV_CLAMP(-bottom, lines * log_line_height(), top);
+    int dy = LV_CLAMP(-bottom, lines * log_view_line_height(), top);
     if (dy) lv_obj_scroll_by(g.log, 0, (lv_coord_t)dy, anim);
 }
 
@@ -855,6 +872,10 @@ bool home_settings_key(int panel, int *row, uint32_t key) {
             scroll_log(3, LV_ANIM_ON);
         } else if (key == LV_KEY_DOWN) {
             scroll_log(-3, LV_ANIM_ON);
+        } else if (key == LV_KEY_ENTER) {
+            g.log_compact = !g.log_compact;
+            log_view_set_compact(g.log_compact);
+            log_size_label();
         }
         return true;
     }
@@ -912,12 +933,12 @@ int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv
             preview_rate(0);
             return -1;
         }
-        if (!ui_tap_hit(g.log_card, x0, y0)) return -1;
+        if (!ui_tap_hit(g.log, x0, y0)) return -1;
         if (gesture == DRAG_START) {
             if (dy <= dx) return -1;
             g.log_drag_y = y0;
         }
-        int height = log_line_height();
+        int height = log_view_line_height();
         int lines = (y - g.log_drag_y) / height;
         if (lines) {
             scroll_log(lines, LV_ANIM_OFF);
@@ -982,9 +1003,13 @@ int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y) {
     if (panel < 0 || panel >= SET__N || panel != g.shown || !ui_tap_hit(g.panel[panel], x, y)) return -1;
     if (panel == SET_LAB) return home_lab_tap(x, y);
     if (panel == SET_LOG) {
-        if (!ui_tap_hit(g.log_card, x, y)) return -1;
+        if (ui_tap_hit(lv_obj_get_parent(g.log_size), x, y)) {
+            home_settings_key(panel, &row, LV_KEY_ENTER);
+            return 0;
+        }
+        if (!ui_tap_hit(g.log, x, y)) return -1;
         lv_area_t a;
-        lv_obj_get_coords(g.log_card, &a);
+        lv_obj_get_coords(g.log, &a);
         home_settings_key(panel, &row, y <= (a.y1 + a.y2) / 2 ? LV_KEY_UP : LV_KEY_DOWN);
         return 0; /* At the top, keep the log focused. */
     }
@@ -1019,7 +1044,7 @@ const char *home_settings_caption(int panel) {
             snprintf(buf, sizeof(buf), "%s + %d", account_name(0), n - 1);
             return buf;
         }
-        case SET_LOG: return "What just happened";
+        case SET_LOG: return "Last 240 events" BULLET "Time since launch";
         case SET_ABOUT: return "Versions, network, diagnostics";
         case SET_LAB:
             if (config_get()->lab.core) return "Core #54" BULLET "LAN only";

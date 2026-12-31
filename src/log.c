@@ -2,6 +2,7 @@
 #include "log.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -17,10 +18,10 @@
 #endif
 
 #define PENDING  64
-#define RECORDS  256
+#define RECORDS  128
 #define LINE_LEN 544
 #ifndef LAB_LOG_LIMIT
-#define LAB_LOG_LIMIT (2u * 1024u * 1024u)
+#define LAB_LOG_LIMIT (1024u * 1024u)
 #endif
 
 typedef struct {
@@ -28,15 +29,27 @@ typedef struct {
     char text[LINE_LEN];
 } record_t;
 
+enum { KEY_EVENT, AXIS_EVENT, POINTER_EVENT, INPUT_KINDS };
+
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     pthread_t thread;
     bool active, urgent, stopping;
     unsigned first, count, dropped;
+    unsigned input[INPUT_KINDS];
+    struct timespec first_input;
+    bool first_frame;
+    long last_rss;
     record_t ring[RECORDS];
 } g_log = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
 static atomic_bool g_probe, g_enabled = true;
+static struct {
+    unsigned ms, frames, loops;
+    double screens, sum, peak, cpu;
+    long rss;
+    bool no_cpu;
+} g_frames; /* protected by g_log.lock */
 static pthread_t g_main;
 static log_sink_t g_sink;
 static pthread_mutex_t g_pending_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -86,12 +99,11 @@ static bool numeric(const char *s) {
 }
 
 /* Producers only enqueue. No disk writes, formatting dates or waiting for space on the receive path. */
-static void enqueue(const char *text, bool urgent) {
-    pthread_mutex_lock(&g_log.lock);
-    if (!g_log.active || g_log.stopping) goto done;
+static void queue_locked(const char *text, bool urgent) {
+    if (!g_log.active || g_log.stopping) return;
     if (g_log.count == RECORDS) {
         g_log.dropped++;
-        if (!urgent) goto done;
+        if (!urgent) return;
         g_log.first = (g_log.first + 1) % RECORDS;
         g_log.count--;
     }
@@ -102,7 +114,94 @@ static void enqueue(const char *text, bool urgent) {
         g_log.urgent = true;
         pthread_cond_signal(&g_log.wake);
     }
-done:
+}
+
+static void enqueue(const char *text, bool urgent) {
+    pthread_mutex_lock(&g_log.lock);
+    queue_locked(text, urgent);
+    pthread_mutex_unlock(&g_log.lock);
+}
+
+/* Only category counts cross the thread boundary. Do not fill the record queue
+ * with one entry per input event or keep the actual key / axis values. */
+static bool input_pending(void) {
+    return g_log.input[KEY_EVENT] || g_log.input[AXIS_EVENT] || g_log.input[POINTER_EVENT];
+}
+
+static void count_input(unsigned kind) {
+    pthread_mutex_lock(&g_log.lock);
+    if (g_log.active && !g_log.stopping && g_probe && g_enabled) {
+        if (!input_pending()) clock_gettime(CLOCK_MONOTONIC, &g_log.first_input);
+        if (g_log.input[kind] < UINT_MAX) g_log.input[kind]++;
+    }
+    pthread_mutex_unlock(&g_log.lock);
+}
+
+static void flush_input_locked(bool force) {
+    if (!input_pending()) return;
+    if (!force) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec < g_log.first_input.tv_sec + 1 ||
+            (now.tv_sec == g_log.first_input.tv_sec + 1 && now.tv_nsec < g_log.first_input.tv_nsec))
+            return;
+    }
+    char text[96];
+    snprintf(text, sizeof(text), "probe: events key=%u axis=%u pointer=%u", g_log.input[KEY_EVENT],
+             g_log.input[AXIS_EVENT], g_log.input[POINTER_EVENT]);
+    queue_locked(text, false);
+    memset(g_log.input, 0, sizeof(g_log.input));
+}
+
+static void flush_frames_locked(void) {
+    if (!g_frames.ms) return;
+    char text[LINE_LEN];
+    double secs = g_frames.ms / 1000.0;
+    int n = snprintf(text, sizeof(text),
+                     "probe: frame: %.1f drawn/s (%.0f%% of the screen each), lvgl %.2f ms avg, %.1f ms max, "
+                     "%.0f loops/s, rss %ld MB, cpu %d%% of a core, span %u ms",
+                     g_frames.frames / secs, g_frames.frames ? g_frames.screens * 100.0 / g_frames.frames : 0.0,
+                     g_frames.sum / g_frames.loops, g_frames.peak, g_frames.loops / secs, g_frames.rss,
+                     g_frames.no_cpu ? -1 : (int)(g_frames.cpu / g_frames.ms + 0.5), g_frames.ms);
+    if (n > 0 && (size_t)n < sizeof(text)) queue_locked(text, false);
+    memset(&g_frames, 0, sizeof(g_frames));
+}
+
+void log_frame_sample(unsigned ms, unsigned frames, unsigned long pixels, unsigned area, unsigned loops, double sum_ms,
+                      double max_ms, long rss_mb, int cpu_pct) {
+    if (!ms || !area || !loops) return;
+    pthread_mutex_lock(&g_log.lock);
+    if (g_log.active && !g_log.stopping && g_enabled && g_probe) {
+        /* Keep busy or slow intervals separate. Never dilute a spike with preceding idle time. */
+        bool quiet = !g_log.first_frame && ms <= 6000 && frames * 1000.0 <= 2.0 * ms && max_ms <= 33 && cpu_pct < 10 &&
+                     rss_mb == g_log.last_rss;
+        if (!quiet) flush_frames_locked();
+        g_log.first_frame = false;
+        g_log.last_rss = rss_mb;
+        g_frames.ms += ms;
+        g_frames.frames += frames;
+        g_frames.loops += loops;
+        g_frames.screens += pixels / (double)area;
+        g_frames.sum += sum_ms;
+        if (max_ms > g_frames.peak) g_frames.peak = max_ms;
+        g_frames.rss = rss_mb;
+        if (cpu_pct < 0) g_frames.no_cpu = true;
+        else g_frames.cpu += (double)cpu_pct * ms;
+        if (!quiet || g_frames.ms >= 30000) flush_frames_locked();
+    }
+    pthread_mutex_unlock(&g_log.lock);
+}
+
+static void set_flag(atomic_bool *flag, bool on, const char *marker) {
+    pthread_mutex_lock(&g_log.lock);
+    if (atomic_exchange(flag, on) != on) {
+        if (!on) {
+            flush_input_locked(true);
+            flush_frames_locked();
+        }
+        g_log.first_frame = true;
+        if (flag == &g_enabled || g_enabled) queue_locked(marker, true);
+    }
     pthread_mutex_unlock(&g_log.lock);
 }
 
@@ -124,6 +223,52 @@ static FILE *open_log(const char *path) {
     if (!file) close(fd);
     return file;
 #endif
+}
+
+/* Only the file copy can be sparse. Keep the original data for the overlay,
+ * benchmark, and numeric privacy check. Explicit zeros in other fields (e.g.
+ * masks), negative sentinels, and unfamiliar groups are always preserved. */
+static void compact_counters(char *text) {
+    static const struct {
+        const char *group, *keys;
+    } rules[] = {
+        { "HL cc ", " different clamped old_lost_no_wrap new_lost " },
+        { "HL sources ", " zero_fec multi wrap " },
+        { "HL audio ", " packet_dup packet_old packet_gap missing pending recovered fec conceal resync " },
+        { "HL frames ", " fec_ok fec_fail idr_sent idr_wait_drop ref_failed " },
+        { "HL reorder ", " old ahead skipped late_returns " },
+    };
+    for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); i++) {
+        if (!starts(text, rules[i].group)) continue;
+        char *dst = text + strlen(rules[i].group) - 1;
+        if (strstr(dst, " sparse=")) return;
+        const char *src = dst;
+        char compact[LINE_LEN];
+        size_t len = 0;
+        while (*src) {
+            const char *next = strchr(src + 1, ' ');
+            size_t n = next ? (size_t)(next - src) : strlen(src);
+            if (n >= 4 && n < 40 && !memcmp(src + n - 2, "=0", 2)) {
+                char name[40];
+                memcpy(name, src, n - 2);
+                name[n - 2] = ' ';
+                name[n - 1] = '\0';
+                if (strstr(rules[i].keys, name)) {
+                    src += n;
+                    continue;
+                }
+            }
+            memcpy(compact + len, src, n);
+            len += n;
+            src += n;
+        }
+        static const char marker[] = " sparse=1";
+        if (len && len + sizeof(marker) - 1 < strlen(dst)) {
+            memcpy(dst, compact, len);
+            memcpy(dst + len, marker, sizeof(marker));
+        }
+        return;
+    }
 }
 
 /* A fresh first timestamp and generation marker signal rollover without retaining extra files. */
@@ -172,6 +317,7 @@ static void *writer(void *arg) {
         pthread_mutex_lock(&g_log.lock);
         while (!g_log.stopping && !g_log.urgent)
             if (pthread_cond_timedwait(&g_log.wake, &g_log.lock, &deadline) != 0) break;
+        flush_input_locked(false);
         const bool stopping = g_log.stopping;
         const unsigned dropped = g_log.dropped;
         unsigned left = g_log.count;
@@ -182,7 +328,10 @@ static void *writer(void *arg) {
             g_log.first = (g_log.first + 1) % RECORDS;
             g_log.count--;
             pthread_mutex_unlock(&g_log.lock);
-            if (ok) ok = write_line(file, &r, &used, &generation, build);
+            if (ok) {
+                compact_counters(r.text);
+                ok = write_line(file, &r, &used, &generation, build);
+            }
             pthread_mutex_lock(&g_log.lock);
         }
         pthread_mutex_unlock(&g_log.lock);
@@ -206,6 +355,8 @@ void log_close(void) {
     pthread_mutex_unlock(&g_pending_lock);
     pthread_mutex_lock(&g_log.lock);
     bool active = g_log.active;
+    flush_input_locked(true);
+    flush_frames_locked();
     g_log.stopping = true;
     pthread_cond_signal(&g_log.wake);
     pthread_mutex_unlock(&g_log.lock);
@@ -226,6 +377,7 @@ void log_init(const char *path) {
     if (!file) return;
     pthread_mutex_lock(&g_log.lock);
     g_log.first = g_log.count = g_log.dropped = 0;
+    g_log.first_frame = true;
     g_log.urgent = g_log.stopping = false;
     g_log.active = pthread_create(&g_log.thread, NULL, writer, file) == 0;
     if (!g_log.active) fclose(file);
@@ -233,8 +385,7 @@ void log_init(const char *path) {
 }
 
 void log_lab_metrics(bool enabled) {
-    if (atomic_exchange(&g_enabled, enabled) != enabled)
-        enqueue(enabled ? "HL logger enabled=1" : "HL logger enabled=0", true);
+    set_flag(&g_enabled, enabled, enabled ? "HL logger enabled=1" : "HL logger enabled=0");
 }
 
 void log_set_sink(log_sink_t sink) {
@@ -348,23 +499,13 @@ void log_pump(void) {
     }
 }
 
-void log_set_probe(bool on) {
-    if (atomic_exchange(&g_probe, on) != on && g_enabled) enqueue(on ? "probe: mode on" : "probe: mode off", false);
-}
+void log_set_probe(bool on) { set_flag(&g_probe, on, on ? "probe: mode on" : "probe: mode off"); }
 
 bool log_probe_on(void) { return g_probe; }
 
 void log_probe(const char *fmt, ...) {
     if (!g_probe || !g_enabled) return;
-    if (starts(fmt, "sdl: key ") || starts(fmt, "pad: key ")) enqueue("probe: key event", false);
-    else if (starts(fmt, "pad: abs ")) enqueue("probe: axis event", false);
-    else if (starts(fmt, "sdl: pointer ")) enqueue("probe: pointer event", false);
-    else if (starts(fmt, "frame: ") && !strstr(fmt, "%s")) {
-        char line[LINE_LEN] = "probe: ";
-        va_list ap;
-        va_start(ap, fmt);
-        int n = vsnprintf(line + 7, sizeof(line) - 7, fmt, ap);
-        va_end(ap);
-        if (n > 0 && (size_t)n < sizeof(line) - 7 && !strpbrk(line, "\r\n")) enqueue(line, false);
-    }
+    if (starts(fmt, "sdl: key ") || starts(fmt, "pad: key ")) count_input(KEY_EVENT);
+    else if (starts(fmt, "pad: abs ")) count_input(AXIS_EVENT);
+    else if (starts(fmt, "sdl: pointer ")) count_input(POINTER_EVENT);
 }

@@ -126,11 +126,8 @@ static void probe_frame(double handler_ms, bool restart) {
         double secs = (now - s.since) / 1000.0;
         long rss = proc_rss_kb();
         int load = cpu >= 0 && s.cpu >= 0 ? (int)((cpu - s.cpu) * 100.0 / sysconf(_SC_CLK_TCK) / secs) : -1;
-        log_probe("frame: %.1f drawn/s (%.0f%% of the screen each), lvgl %.2f ms avg, %.1f ms max, %.0f loops/s, "
-                  "rss %ld MB, cpu %d%% of a core",
-                  frames / secs,
-                  frames ? 100.0 * px / frames / (lv_disp_get_hor_res(NULL) * lv_disp_get_ver_res(NULL)) : 0.0,
-                  s.sum / s.loops, s.max, s.loops / secs, rss < 0 ? -1 : rss / 1024, load);
+        log_frame_sample(now - s.since, frames, px, lv_disp_get_hor_res(NULL) * lv_disp_get_ver_res(NULL), s.loops,
+                         s.sum, s.max, rss < 0 ? -1 : rss / 1024, load);
     }
     s.since = now ? now : 1;
     s.loops = 0;
