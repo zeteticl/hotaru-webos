@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.6
+# Hotaru Lab X2 · 0.5.7
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -11,7 +11,17 @@ require pairing again. On first launch with a saved configuration, X2 makes and 
 copy named `hotaru.conf.before-x2` beside it. The copy includes pairing and account secrets.
 Keep both files on the TV. The copy is never uploaded, refreshed or automatically restored. It can still contain old credentials after a console is forgotten or an account is signed out.
 
-## Stream benchmark in 0.5.6
+## Stream presets and navigation
+
+In **Settings > Stream**, try **Balanced** for 1080p60 at 10 Mbps, **High quality**
+for 1080p60 at 20 Mbps or **720p60** for H.264 at 10 Mbps. These are targets.
+A still scene may use much less bandwidth and cannot establish how well a preset handles motion.
+Existing settings stay in place. See the [user guide](user-guide.md) for Custom and pacing options.
+
+Changing Settings panels now applies the tint immediately. Drag the icons to scroll and
+release to snap to a panel. The Log panel lays out queued entries when opened.
+
+## Stream benchmark in 0.5.7
 
 Select a local, PIN-paired PS5 on Home. Turn it on, sign in and prepare a safe
 single-player scene. Open **Settings > Lab > Stream benchmark** below Log stream
@@ -32,7 +42,12 @@ overwrites your chosen engine, saved stream profile or preferred connection rout
 **Optional movement**. Left stick (Move) and Right stick (Pan) are independent and
 start off. Games can assign different actions to these sticks. Avoid online play,
 menus and unsafe locations. For camera testing, try the right stick alone first.
-During each measured 30 seconds an enabled stick centres for 0.5 s, moves left at half
+In **Full test**, enable **Right stick (Pan)** and leave **Left stick (Move)** off.
+During each 30-second measurement the right stick holds half travel to the right for
+15 seconds, then to the left for 15 seconds before returning to centre. Confirm that
+the view actually changes in your game. A stick command alone cannot verify camera movement.
+
+In Quick or with Move enabled, each enabled stick centres for 0.5 s, moves left at half
 travel for 2 s, centres for 0.5 s and moves right for 2 s. The cycle repeats six times.
 The app sends no game buttons or vertical stick movement. Back or **Cancel test** ends
 the run and releases the sticks. App focus loss also cancels the test. Both switches

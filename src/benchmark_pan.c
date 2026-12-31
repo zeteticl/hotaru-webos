@@ -49,10 +49,14 @@ void bench_pan_tick(void) {
         motion.last = now - REFRESH_MS;
     }
     Uint32 elapsed = now - motion.start;
-    /* Six cycles in 30 s, with a half second at centre before each change.
-     * Use a neutral state after 30 s even if the final report is delayed. */
+    /* With only Pan enabled in Full, spend half the measurement turning
+     * right and half turning left. Keep Quick and character movement unchanged.
+     * Always return to centre at the limit, even when a video report is late. */
     int16_t x = 0;
-    if (elapsed < LIMIT_MS && elapsed % HALF_CYCLE_MS >= REST_MS) x = (elapsed / HALF_CYCLE_MS) % 2 ? AXIS : -AXIS;
+    if (elapsed < LIMIT_MS) {
+        if (b->count == BENCH_COUNT && motion.pan && !motion.move) x = elapsed < LIMIT_MS / 2 ? AXIS : -AXIS;
+        else if (elapsed % HALF_CYCLE_MS >= REST_MS) x = (elapsed / HALF_CYCLE_MS) % 2 ? AXIS : -AXIS;
+    }
     session_pad_t pad = { .left_x = motion.move ? x : 0, .right_x = motion.pan ? x : 0 };
     if (motion.left == pad.left_x && motion.right == pad.right_x && now - motion.last < REFRESH_MS) return;
     motion.left = pad.left_x;

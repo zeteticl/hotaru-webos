@@ -118,6 +118,11 @@ typedef struct {
 
 config_t *config_get(void);
 void config_reset_lab(void);
+/* Stream presets affect the video request and pacing, never the engine or route.
+ * Custom exposes the current values without replacing them. */
+enum { PRESET_720P, PRESET_BALANCED, PRESET_HIGH, PRESET_CUSTOM, PRESET_COUNT };
+int config_stream_preset(bool h264_only);
+void config_select_stream_preset(int preset, bool h264_only);
 const char *config_codec_name(video_codec_t codec);
 
 bool config_load(void);              /* defaults, then the file; false if there was no readable file */

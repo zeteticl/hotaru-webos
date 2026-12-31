@@ -30,8 +30,10 @@
 #define SUM_H      (5 * HOME_PROW_H + 4 * HOME_PROW_GAP)
 #define SUM_PAD    36
 #define SUM_CW     (SUM_W - 2 * SUM_PAD - 4) /* the summary card's content width (inside its border) */
-#define HOLD_MS    400                       /* presses closer than this are a held key: a meter speeds up */
-#define BUZZ_MS    250                       /* turning rumble on: a short buzz shows it works */
+#define PACING_Y   150
+#define APPLY_Y    370
+#define HOLD_MS    400 /* presses closer than this are a held key: a meter speeds up */
+#define BUZZ_MS    250 /* turning rumble on: a short buzz shows it works */
 #define BUZZ_LEVEL 160
 #define PAD_BATT_W 132 /* the controller summary's battery gauge, and the level it shows as a share of it */
 #define PAD_BATT_H 14
@@ -55,24 +57,18 @@ static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055
 static const char *const g_codec_opts[] = { "H.264", "H.265", "HDR" };
 static const char *const g_smooth_opts[SMOOTH_COUNT] = { "Off", "100 ms", "150 ms", "200 ms", "Auto" };
 
-/* The curated choices, as the official Remote Play clients have: one row picks the picture and
- * the bandwidth together. Balanced is the app's default and the official app's default rate.
- * Custom is a fourth segment but a state, not a choice: it is shown when the values match no
- * preset, and it is what reveals the fine rows (Quality and Bitrate). Codec and smoothing are
- * not part of a preset, so they stay where they are. */
-typedef struct {
-    const char *name;
-    int width, height, fps, bitrate_kbps;
-} stream_preset_t;
-
-static const stream_preset_t g_presets[] = {
-    { "Data saver", 1280, 720, 60, 8000 },
-    { "Balanced", 1920, 1080, 60, 15000 },
-    { "High quality", 1920, 1080, 60, 30000 },
+static const char *const g_preset_opts[PRESET_COUNT] = {
+    [PRESET_720P] = "720p60",
+    [PRESET_BALANCED] = "Balanced",
+    [PRESET_HIGH] = "High quality",
+    [PRESET_CUSTOM] = "Custom",
 };
-#define PRESET_N      ((int)(sizeof(g_presets) / sizeof(g_presets[0])))
-#define PRESET_CUSTOM PRESET_N
-static const char *const g_preset_opts[] = { "Data saver", "Balanced", "High quality", "Custom" };
+static const char *const g_preset_notes[PRESET_COUNT] = {
+    [PRESET_720P] = "Use H.264 at 720p. The bitrate target matches Balanced.",
+    [PRESET_BALANCED] = "Keep 1080p60 with a 10 Mbps target. High quality doubles that target.",
+    [PRESET_HIGH] = "Try 20 Mbps for fast camera turns. If playback stutters, try Balanced.",
+    [PRESET_CUSTOM] = "Adjust Quality and Bitrate separately. A preset replaces your video and pacing settings.",
+};
 static const char *const g_quality_opts[] = { "720p30", "720p60", "1080p30", "1080p60" };
 
 /* the stream panel's rows, in the order they are built */
@@ -82,7 +78,8 @@ static struct {
     lv_obj_t *panel[SET__N];
     prow_t rows[SET__N][MAX_ROWS];
     int nrows[SET__N];
-    lv_obj_t *sum_big, *sum_txt, *sum_fill, *sum_note;                 /* Stream */
+    lv_obj_t *sum_big, *sum_txt, *sum_fill, *sum_note; /* Stream */
+    lv_obj_t *sum_pacing, *sum_when;
     lv_obj_t *pad_art_box, *pad_art, *pad_name, *pad_state, *pad_note; /* Controller */
     lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct;                 /* Controller: the battery gauge */
     lv_obj_t *log_card, *log;                                          /* Log */
@@ -90,8 +87,8 @@ static struct {
     lv_coord_t log_drag_y;
     lv_obj_t *about_ver, *about_net, *about_probe; /* About */
     art_id_t pad_art_id;
-    int shown;
-} g = { .shown = -1 };
+    int shown, focus_panel, focus_row;
+} g = { .shown = -1, .focus_panel = -1, .focus_row = -1 };
 
 const char *home_settings_name(int panel) { return panel >= 0 && panel < SET__N ? g_names[panel] : ""; }
 uint32_t home_settings_tint(int panel) { return panel >= 0 && panel < SET__N ? g_tints[panel] : COL_TINT_NEUTRAL; }
@@ -114,32 +111,18 @@ static void quality_values(int i, int *w, int *h, int *fps) {
     *fps = i % 2 ? 60 : 30;
 }
 
-static int preset_index(const stream_settings_t *s) {
-    if (s->custom) return PRESET_CUSTOM;
-    for (int i = 0; i < PRESET_N; i++)
-        if (s->width == g_presets[i].width && s->height == g_presets[i].height && s->fps == g_presets[i].fps &&
-            s->bitrate_kbps == g_presets[i].bitrate_kbps)
-            return i;
-    return PRESET_CUSTOM;
-}
-
-static bool stream_custom(const stream_settings_t *s) { return preset_index(s) == PRESET_CUSTOM; }
+static int preset_index(void) { return config_stream_preset(app_stream_h264_only()); }
 
 int home_settings_codec_options(void) { return g.rows[SET_STREAM][ST_CODEC].seg.n; }
-
-/* "Custom" when the values are not a preset (a state, so the caption can say it too) */
-static const char *preset_name(const stream_settings_t *s) {
-    int i = preset_index(s);
-    return i < PRESET_N ? g_presets[i].name : "Custom";
-}
 
 /* the panel follows the values: every control's selection, and whether the fine rows (Quality and
  * Bitrate) are shown at all, which is what Custom means here */
 static void stream_controls_refresh(void) {
     const stream_settings_t *s = &config_get()->stream;
     prow_t *r = g.rows[SET_STREAM];
-    bool custom = stream_custom(s);
-    ctl_seg_select(&r[ST_PRESET].seg, preset_index(s));
+    int preset = preset_index();
+    bool custom = preset == PRESET_CUSTOM;
+    ctl_seg_select(&r[ST_PRESET].seg, preset);
     ctl_seg_select(&r[ST_QUALITY].seg, quality_index(s));
     ctl_seg_select(&r[ST_CODEC].seg, app_stream_h264_only() ? 0 : codec_index(s));
     if (!g.preview_mbps) ctl_meter_set(&r[ST_BITRATE].meter, s->bitrate_kbps / 1000);
@@ -158,15 +141,7 @@ static void stream_controls_refresh(void) {
 static void stream_apply(int row, int v) {
     stream_settings_t *s = &config_get()->stream;
     switch (row) {
-        case ST_PRESET:
-            s->custom = v >= PRESET_N;
-            if (v < PRESET_N) {
-                s->width = g_presets[v].width;
-                s->height = g_presets[v].height;
-                s->fps = g_presets[v].fps;
-                s->bitrate_kbps = g_presets[v].bitrate_kbps;
-            }
-            break;
+        case ST_PRESET: config_select_stream_preset(v, app_stream_h264_only()); break;
         case ST_QUALITY:
             s->custom = true;
             quality_values(v, &s->width, &s->height, &s->fps);
@@ -235,15 +210,14 @@ static lv_obj_t *summary(int p, const char *over) {
 
 static void build_stream(void) {
     const stream_settings_t *s = &config_get()->stream;
-    row_seg(add_row(SET_STREAM, "Preset", "Picture and bandwidth in one choice"), g_preset_opts, 4, preset_index(s),
-            160);
+    row_seg(add_row(SET_STREAM, "Preset", "Presets use SDR, 100 ms and pacing #49"), g_preset_opts, PRESET_COUNT,
+            preset_index(), 168);
     row_seg(add_row(SET_STREAM, "Quality", "Resolution and frame rate together"), g_quality_opts, 4, quality_index(s),
             140);
     /* a webOS 4 TV's media API has no H.265 and no HDR: one option, and the caption says why */
     bool h264 = app_stream_h264_only();
     row_seg(add_row(SET_STREAM, "Codec",
-                    h264 ? "H.264 only: this TV's media API has no H.265 or HDR"
-                         : "Decoded in hardware; HDR needs an HDR picture mode"),
+                    h264 ? "H.264 only with this TV's media API" : "Choose HDR with an HDR picture mode on your TV"),
             g_codec_opts, h264 ? 1 : 3, h264 ? 0 : codec_index(s), 150);
     prow_t *r = add_row(SET_STREAM, "Bitrate", "Drag left to lower the rate if video stutters");
     r->kind = ROW_METER;
@@ -253,21 +227,27 @@ static void build_stream(void) {
             ui_smooth_index(config_get()), 116);
     stream_controls_refresh();
 
-    lv_obj_t *c = summary(SET_STREAM, "WHAT THE CONSOLE SENDS");
+    lv_obj_t *c = summary(SET_STREAM, "REQUESTED VIDEO");
     g.sum_big = ctl_label(c, FONT_HERO, COL_TEXT, "");
     lv_obj_set_pos(g.sum_big, 0, 40);
     g.sum_txt = ctl_label(c, FONT_BODY, COL_MUTED, "");
     lv_obj_set_pos(g.sum_txt, 0, 110);
-    lv_obj_t *bw = ctl_label(c, FONT_SMALL, COL_ACCENT_HI, "BANDWIDTH");
+    g.sum_pacing = ctl_label(c, FONT_CAPTION, COL_PSN_HI, "");
+    lv_obj_set_pos(g.sum_pacing, 0, PACING_Y);
+    lv_obj_t *bw = ctl_label(c, FONT_SMALL, COL_ACCENT_HI, "TARGET BITRATE");
     lv_obj_set_style_text_letter_space(bw, 3, 0);
     lv_obj_set_pos(bw, 0, 200);
     lv_obj_t *track = ctl_rect(c, SUM_CW, 16, LV_RADIUS_CIRCLE, COL_FROST, LV_OPA_10);
     lv_obj_set_pos(track, 0, 234);
     g.sum_fill = ctl_rect(track, 16, 16, LV_RADIUS_CIRCLE, COL_ACCENT_HI, LV_OPA_COVER);
-    g.sum_note = ctl_label(c, FONT_CAPTION, COL_MUTED, "");
+    g.sum_note = ctl_label(c, FONT_CAPTION, COL_SUBTLE, "");
     lv_obj_set_width(g.sum_note, SUM_CW);
     lv_label_set_long_mode(g.sum_note, LV_LABEL_LONG_WRAP);
     lv_obj_set_pos(g.sum_note, 0, 280);
+    g.sum_when = ctl_label(c, FONT_CAPTION, COL_MUTED, "");
+    lv_obj_set_width(g.sum_when, SUM_CW);
+    lv_label_set_long_mode(g.sum_when, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(g.sum_when, 0, APPLY_Y);
 }
 
 static void build_pad(void) {
@@ -544,9 +524,13 @@ static void refresh_stream(void) {
     if (g.shown == SET_LAB) home_lab_refresh();
     lv_label_set_text_fmt(g.sum_big, "%dp%d", s->height, s->fps);
     stream_rate_summary(g.preview_mbps ? g.preview_mbps * 1000 : s->bitrate_kbps, !g.preview_mbps);
-    lv_label_set_text(g.sum_note, app_conn_state() == CONN_IDLE
-                                      ? "Video settings apply the next time you connect."
-                                      : "Changes restart the stream when you close the menu.");
+    const lab_settings_t *lab = &config_get()->lab;
+    lv_label_set_text_fmt(g.sum_pacing, "%s" BULLET "Frame pacing #49 %s", lab->core ? "Core #54" : "Lab X",
+                          lab->improved ? "on" : "off");
+    lv_label_set_text_static(g.sum_note, g_preset_notes[preset_index()]);
+    lv_label_set_text_static(g.sum_when, app_conn_state() == CONN_IDLE   ? "Applies on your next connection."
+                                         : app_stream_settings_pending() ? "Closing the menu restarts the stream."
+                                                                         : "Smoothing applies right away.");
 }
 
 static void refresh_pad(void) {
@@ -645,17 +629,19 @@ void home_settings_refresh(void) {
     else lv_label_set_text(g.about_net, "No network");
 }
 
-void home_settings_show(int panel, bool anim) {
+void home_settings_show(int panel) {
     if (panel != SET_STREAM) preview_rate(0);
     for (int p = 0; p < SET__N; p++)
         if (p != panel) lv_obj_add_flag(g.panel[p], LV_OBJ_FLAG_HIDDEN);
     g.shown = panel;
     if (panel < 0 || panel >= SET__N) return;
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
-    if (anim) motion_enter(g.panel[panel], 40, 28);
     if (panel == SET_LAB) home_lab_refresh();
     if (panel == SET_ABOUT) refresh_probe();
-    if (panel == SET_LOG) lv_obj_scroll_to_y(g.log, LV_COORD_MAX, LV_ANIM_OFF);
+    if (panel == SET_LOG) {
+        log_view_refresh();
+        lv_obj_scroll_to_y(g.log, LV_COORD_MAX, LV_ANIM_OFF);
+    }
 }
 
 /* the first row the focus can take: info rows are only read */
@@ -668,23 +654,26 @@ int home_settings_first_row(int panel) {
 
 bool home_settings_enterable(int panel) { return home_settings_first_row(panel) >= 0; }
 
+/* Resolve indices again after an account panel rebuild. Never cache row objects. */
+static void focus_row(int panel, int row, bool on) {
+    if (row < 0 || panel < 0 || panel >= SET__N || row >= g.nrows[panel]) return;
+    if (panel == SET_LOG) {
+        motion_to(g.log_card, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0, 0, NULL);
+        return;
+    }
+    prow_t *r = &g.rows[panel][row];
+    motion_to(r->row, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0, 0, NULL);
+    motion_to(r->row, MO_BG_OPA, on ? LV_OPA_20 : 12, 0, 0, NULL);
+    if (r->kind == ROW_SEG) ctl_seg_focus(&r->seg, on);
+    if (r->kind == ROW_METER) ctl_meter_focus(&r->meter, on);
+}
+
 void home_settings_focus(int panel, int row) {
     home_lab_focus(panel == SET_LAB ? row : -1);
-    for (int p = 0; p < SET__N; p++) {
-        if (p == SET_LOG) {
-            bool on = p == panel && row >= 0;
-            motion_to(g.log_card, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, 160, 0, NULL);
-            continue;
-        }
-        for (int i = 0; i < g.nrows[p]; i++) {
-            prow_t *r = &g.rows[p][i];
-            bool on = p == panel && i == row;
-            motion_to(r->row, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, 160, 0, NULL);
-            motion_to(r->row, MO_BG_OPA, on ? LV_OPA_20 : 12, 160, 0, NULL);
-            if (r->kind == ROW_SEG) ctl_seg_focus(&r->seg, on);
-            if (r->kind == ROW_METER) ctl_meter_focus(&r->meter, on);
-        }
-    }
+    if (panel != g.focus_panel || row != g.focus_row) focus_row(g.focus_panel, g.focus_row, false);
+    focus_row(panel, row, true);
+    g.focus_panel = panel;
+    g.focus_row = row;
     if (panel == SET_ACCOUNT) {
         A.focus = row;
         account_summary_refresh();
@@ -819,7 +808,7 @@ static void edit_row(int panel, int row, uint32_t key) {
             return;
         case ROW_INFO: return;
     }
-    refresh_stream();
+    if (panel == SET_STREAM) refresh_stream();
     home_values_changed();
 }
 
@@ -860,7 +849,6 @@ bool home_settings_key(int panel, int *row, uint32_t key) {
     } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_ENTER) {
         edit_row(panel, *row, key);
     }
-    home_settings_focus(panel, *row);
     return true;
 }
 
@@ -914,7 +902,7 @@ int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv
     ctl_meter_t *meter = &g.rows[SET_STREAM][ST_BITRATE].meter;
     lv_area_t track;
     if (gesture == DRAG_LOG || (gesture == DRAG_RATE && !g.preview_mbps) || (gesture == DRAG_START && dx <= dy) ||
-        !stream_custom(&config_get()->stream) || !ui_tap_hit(meter->box, x0, y0) ||
+        preset_index() != PRESET_CUSTOM || !ui_tap_hit(meter->box, x0, y0) ||
         !tap_column(meter->track, x0, y0, &track)) {
         if (gesture == DRAG_RATE) preview_rate(0);
         return -1;
@@ -986,10 +974,15 @@ const char *home_settings_caption(int panel) {
     static char buf[64];
     const stream_settings_t *s = &config_get()->stream;
     switch (panel) {
-        case SET_STREAM:
-            snprintf(buf, sizeof(buf), "%s" BULLET "%dp" BULLET "%d fps" BULLET "%d Mbps", preset_name(s), s->height,
-                     s->fps, g.preview_mbps ? g.preview_mbps : s->bitrate_kbps / 1000);
+        case SET_STREAM: {
+            int preset = preset_index();
+            if (preset == PRESET_720P)
+                snprintf(buf, sizeof(buf), "720p60" BULLET "H.264" BULLET "%d Mbps", s->bitrate_kbps / 1000);
+            else
+                snprintf(buf, sizeof(buf), "%s" BULLET "%dp%d" BULLET "%d Mbps", g_preset_opts[preset], s->height,
+                         s->fps, g.preview_mbps ? g.preview_mbps : s->bitrate_kbps / 1000);
             return buf;
+        }
         case SET_PAD: return input_pad_state() == PAD_ONLINE ? input_pad_name() : "No controller";
         case SET_ACCOUNT: {
             int n = app_psn_account_count();

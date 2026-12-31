@@ -19,9 +19,20 @@
 #define DUID_PREFIX  "0000000700410080" /* chiaki-ng lib/include/chiaki/remote/holepunch.h */
 #define LINE_MAX_LEN 1024               /* longest valid line: an escaped 255-char token + key */
 
+/* StanbyME Full Test runs 4, 52 and 60. The matching Lab X runs were 3, 51 and 59.
+ * Omitted fields are false (SDR, not Custom). */
+#define SDR60(c, w, h, rate)                                                                                           \
+    { .codec = (c), .width = (w), .height = (h), .fps = 60, .bitrate_kbps = (rate), .smooth_ms = 100 }
+#define BALANCED_STREAM SDR60(CODEC_H265, 1920, 1080, 10000)
+static const stream_settings_t g_presets[PRESET_CUSTOM] = {
+    [PRESET_720P] = SDR60(CODEC_H264, 1280, 720, 10000),
+    [PRESET_BALANCED] = BALANCED_STREAM,
+    [PRESET_HIGH] = SDR60(CODEC_H265, 1920, 1080, 20000),
+};
+
 #define DEFAULT_CONFIG                                                                                                 \
-    .stream = { .codec = CODEC_H265, .width = 1920, .height = 1080, .fps = 60, .bitrate_kbps = 15000, .hdr = false },  \
-    .input = { .rumble = true, .touchpad = true }, .session = { .sleep_on_disconnect = false },                        \
+    .stream = BALANCED_STREAM, .input = { .rumble = true, .touchpad = true },                                          \
+    .session = { .sleep_on_disconnect = false },                                                                       \
     .lab = { .route = LAB_AUTO,                                                                                        \
              .reorder_ms = 0,                                                                                          \
              .feedback = true,                                                                                         \
@@ -47,6 +58,31 @@ static char g_dir[512], g_path[600];
 
 config_t *config_get(void) { return &g_config; }
 void config_reset_lab(void) { g_config.lab = g_defaults.lab; }
+
+int config_stream_preset(bool h264_only) {
+    const stream_settings_t *s = &g_config.stream;
+    if (s->custom || s->hdr || s->codec == CODEC_H265_HDR || !g_config.lab.improved || g_config.lab.adaptive)
+        return PRESET_CUSTOM;
+    for (int i = 0; i < PRESET_CUSTOM; ++i) {
+        const stream_settings_t *p = &g_presets[i];
+        if (s->width == p->width && s->height == p->height && s->fps == p->fps && s->bitrate_kbps == p->bitrate_kbps &&
+            s->smooth_ms == p->smooth_ms && (h264_only || s->codec == p->codec))
+            return i;
+    }
+    return PRESET_CUSTOM;
+}
+
+void config_select_stream_preset(int preset, bool h264_only) {
+    if (preset < 0 || preset >= PRESET_COUNT) return;
+    if (preset == PRESET_CUSTOM) {
+        g_config.stream.custom = true;
+        return;
+    }
+    g_config.stream = g_presets[preset];
+    if (h264_only) g_config.stream.codec = CODEC_H264;
+    g_config.lab.improved = true;
+    g_config.lab.adaptive = false;
+}
 
 const char *config_codec_name(video_codec_t codec) {
     switch (codec) {
@@ -415,6 +451,10 @@ static bool load_file(FILE *f) {
         log_msg("config: no file at %s, using defaults", g_path);
         return false;
     }
+    /* Keep legacy defaults for fields omitted from an existing file. Only a fresh
+     * install or an explicit preset selection opts into the new playback settings. */
+    g_config.stream.bitrate_kbps = 15000;
+    g_config.stream.smooth_ms = 0;
     static config_host_t hosts[CONFIG_MAX_HOSTS];
     bool seen[CONFIG_MAX_HOSTS] = { false };
     memset(hosts, 0, sizeof(hosts));

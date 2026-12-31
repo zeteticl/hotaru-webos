@@ -17,31 +17,32 @@
 #include "splash.h"
 #include "tap.h"
 
-#define TILE_S      176                     /* resting tile */
-#define TILE_F      256                     /* focused tile */
-#define ICON_D      (104 * TILE_F / TILE_S) /* a settings tile's circle, at the focused size: 104 px at rest */
-#define LOGO_D      (112 * TILE_F / TILE_S)
-#define TILE_GAP    28
-#define PEEK_OPA    LV_OPA_50 /* the tile before the focus, cut by the screen edge: there is more that way */
-#define ROW_Y       168
-#define NAME_W      430 /* the focused tile's name, beside it */
-#define HERO_Y      488
-#define ART_CX      1520 /* key art: centre line and the floor it stands on */
-#define ART_CY      650
-#define FLOOR_Y     884
-#define ART_W       580
-#define ART_H       470
-#define QCARD_W     360
-#define QCARD_H     132
-#define QCARD_SUB_Y 96 /* under a quick card's value: the controller's battery */
-#define MOVE_MS     280
-#define DRAG_FIRST  80  /* pixels to select the next tile */
-#define DRAG_STEP   140 /* additional pixels per tile */
-#define DRAG_EDGE   48  /* maximum overscroll at either end */
-#define MAX_TILES   (CONFIG_MAX_HOSTS + 1)
-#define TOAST_MS    4500
-#define GLOW_LIFT   0x202020 /* the glow is the backdrop tint, lighter */
-#define CONN_GLOW   0x3a6fd0
+#define TILE_S           176                     /* resting tile */
+#define TILE_F           256                     /* focused tile */
+#define ICON_D           (104 * TILE_F / TILE_S) /* a settings tile's circle, at the focused size: 104 px at rest */
+#define LOGO_D           (112 * TILE_F / TILE_S)
+#define TILE_GAP         28
+#define PEEK_OPA         LV_OPA_50 /* the tile before the focus, cut by the screen edge: there is more that way */
+#define ROW_Y            168
+#define NAME_W           430 /* the focused tile's name, beside it */
+#define HERO_Y           488
+#define ART_CX           1520 /* key art: centre line and the floor it stands on */
+#define ART_CY           650
+#define FLOOR_Y          884
+#define ART_W            580
+#define ART_H            470
+#define QCARD_W          360
+#define QCARD_H          132
+#define QCARD_SUB_Y      96 /* under a quick card's value: the controller's battery */
+#define MOVE_MS          280
+#define SETTINGS_MOVE_MS 150
+#define DRAG_FIRST       80  /* pixels to select the next tile */
+#define DRAG_STEP        140 /* additional pixels per tile */
+#define DRAG_EDGE        48  /* maximum overscroll at either end */
+#define MAX_TILES        (CONFIG_MAX_HOSTS + 1)
+#define TOAST_MS         4500
+#define GLOW_LIFT        0x202020 /* the glow is the backdrop tint, lighter */
+#define CONN_GLOW        0x3a6fd0
 /* tile gradients: console tiles by kind, the Add tile, settings tiles (tint lifted by SET_LIFT) */
 #define TILE_PS5     0x2d528f
 #define TILE_PS4     0x3b4fa0
@@ -421,6 +422,8 @@ static void build_settings_tiles(void) {
         }
     }
 }
+
+static uint32_t row_move_ms(int sec) { return sec == HOME_SETTINGS ? SETTINGS_MOVE_MS : MOVE_MS; }
 
 static void layout_row(int sec, uint32_t ms) {
     int f = g.focus[sec];
@@ -886,7 +889,7 @@ static void paint(void) {
         motion_to(g.tabs[s], MO_BG_OPA, foc ? LV_OPA_COVER : LV_OPA_TRANSP, 180, 0, NULL);
         motion_color(g.tabs[s], LV_STYLE_TEXT_COLOR, foc ? COL_ON_FROST : act ? COL_TEXT : COL_DIM, 180);
     }
-    layout_row(g.sec, MOVE_MS);
+    layout_row(g.sec, row_move_ms(g.sec));
     bool cons = g.sec == HOME_CONSOLES;
     for (int a = 0; a < ACT__N; a++) button_focus(g.btn[a], cons && g.zone == HOME_ACTIONS && g.item == a);
     for (int i = 0; i < CARD__N; i++) {
@@ -915,10 +918,19 @@ static void ttl_set(bool anim, int dir) {
         lv_label_set_text(g.ttl_name, home_settings_name(f));
         lv_label_set_text(g.ttl_sub, home_settings_caption(f));
     }
-    if (anim) {
+    if (anim && g.sec == HOME_SETTINGS) {
+        motion_to(g.ttl, MO_TX, 0, SETTINGS_MOVE_MS, 0, NULL);
+        motion_from(g.ttl, MO_OPA, 0, LV_OPA_COVER, 90, 60, NULL);
+    } else if (anim) {
         motion_from(g.ttl, MO_TX, dir * 48, 0, 320, 150, NULL);
         motion_from(g.ttl, MO_OPA, 0, 255, 260, 150, NULL);
     }
+}
+
+/* Tint once. Animating the background invalidates every pixel on every frame. */
+static void show_settings(int index) {
+    home_settings_show(index);
+    motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(index), 0);
 }
 
 static void section_set(int sec, bool anim) {
@@ -935,7 +947,7 @@ static void section_set(int sec, bool anim) {
         if (cons) lv_obj_clear_flag(cons_objs[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(cons_objs[i], LV_OBJ_FLAG_HIDDEN);
     }
-    if (anim) { /* the new row deals in from the right, one tile after the other */
+    if (anim && cons) { /* the console row deals in from the right, one tile after the other */
         for (int i = 0; i < g.n[sec]; i++)
             motion_from(g.tiles[sec][i].tile, MO_TX, 260 + i * 40, 0, 460, (uint32_t)i * 40, NULL);
         motion_from(g.row[sec], MO_OPA, 0, 255, 300, 0, NULL);
@@ -943,10 +955,9 @@ static void section_set(int sec, bool anim) {
     ttl_set(anim, 1);
     if (cons) {
         hero_set(anim);
-        home_settings_show(-1, false);
+        home_settings_show(-1);
     } else {
-        home_settings_show(g.focus[HOME_SETTINGS], anim);
-        motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(g.focus[HOME_SETTINGS]), anim ? 420 : 0);
+        show_settings(g.focus[HOME_SETTINGS]);
     }
 }
 
@@ -1064,10 +1075,7 @@ static void focus_tile(int index) {
     else g.focus[g.sec] = index;
     ttl_set(true, index > old ? 1 : -1);
     if (g.sec == HOME_CONSOLES) hero_set(true);
-    else {
-        home_settings_show(index, true);
-        motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(index), 420);
-    }
+    else show_settings(index);
 }
 
 static void key_consoles(uint32_t k) {
@@ -1162,16 +1170,23 @@ void home_key(uint32_t k) {
     } else if (g.sec == HOME_CONSOLES) {
         key_consoles(k);
     } else {
+        bool in_panel = g.zone == HOME_PANEL;
         key_settings(k);
+        if (in_panel && g.zone == HOME_PANEL) {
+            home_settings_focus(g.focus[HOME_SETTINGS], g.item);
+            return;
+        }
     }
     paint();
 }
 
 static void focus_settings_row(int row) {
     if (row < 0) return;
+    bool in_panel = g.zone == HOME_PANEL;
     g.zone = HOME_PANEL;
     g.item = row;
-    paint();
+    if (in_panel) home_settings_focus(g.focus[HOME_SETTINGS], row);
+    else paint();
 }
 
 static void tap_settings(lv_coord_t x, lv_coord_t y) {
@@ -1209,13 +1224,14 @@ static void drag_row_move(int dx) {
 }
 
 static void drag_row_end(int sec, int dx, bool cancel) {
-    for (int i = 0; i < g.n[sec]; ++i) motion_to(g.tiles[sec][i].tile, MO_TX, 0, MOVE_MS, 0, NULL);
+    uint32_t ms = row_move_ms(sec);
+    for (int i = 0; i < g.n[sec]; ++i) motion_to(g.tiles[sec][i].tile, MO_TX, 0, ms, 0, NULL);
     if (g.sec == sec) {
-        motion_to(g.ttl, MO_TX, 0, MOVE_MS, 0, NULL);
-        motion_to(g.ttl, MO_OPA, LV_OPA_COVER, MOVE_MS, 0, NULL);
+        motion_to(g.ttl, MO_TX, 0, ms, 0, NULL);
+        motion_to(g.ttl, MO_OPA, LV_OPA_COVER, ms, 0, NULL);
     }
     if (cancel || g.sec != sec || LV_ABS(dx) < DRAG_FIRST) {
-        layout_row(sec, MOVE_MS);
+        layout_row(sec, ms);
         return;
     }
     int count = 1 + (LV_ABS(dx) - DRAG_FIRST) / DRAG_STEP;
@@ -1368,7 +1384,6 @@ void home_settings_panel_rebuilt(int panel) {
         g.zone = HOME_ROW;
         g.item = 0;
     }
-    home_settings_focus(panel, g.item);
     paint();
 }
 

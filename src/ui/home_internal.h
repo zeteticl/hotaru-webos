@@ -30,10 +30,10 @@ const char *home_lab_route_name(void);
 
 /* home_settings.c: the panels under the Settings row, one per tile */
 void home_settings_build(lv_obj_t *parent);
-void home_settings_show(int panel, bool anim); /* -1 hides them all */
-bool home_settings_enterable(int panel);       /* has rows to focus */
-int home_settings_first_row(int panel);        /* the row the focus enters on, -1 if none */
-void home_settings_focus(int panel, int row);  /* row -1 = no row focused */
+void home_settings_show(int panel);           /* -1 hides them all */
+bool home_settings_enterable(int panel);      /* has rows to focus */
+int home_settings_first_row(int panel);       /* the row the focus enters on, -1 if none */
+void home_settings_focus(int panel, int row); /* row -1 = no row focused */
 /* a key while a row of `panel` has the focus; *row moves. false = the focus leaves the panel (up) */
 bool home_settings_key(int panel, int *row, uint32_t key);
 /* row is -1 if outside the panel. Return the row to focus, -1 for a miss or -2 to keep focus. */

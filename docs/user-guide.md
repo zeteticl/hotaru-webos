@@ -114,13 +114,19 @@ Settings. The TV remote's arrows, OK and Back do the same.
 
 ## Settings
 
-- **Stream**: a **Preset** picks the picture and the bandwidth together: **Data saver** (720p60, 8 Mbps),
-  **Balanced** (1080p60, 15 Mbps, the default) or **High quality** (1080p60, 30 Mbps). **Custom** adds the fine
-  settings, Quality (resolution and frame rate) and Bitrate. The **Codec** row is always there: H.264, H.265, or
-  **HDR** on a PS5 (an HDR TV switches to HDR10; a PS4 always sends H.264 without HDR). A webOS 4 TV has no H.265 and
-  no HDR, so there the row offers H.264 alone. **Smooth playback** adds a
-  short delay that hides Wi-Fi hiccups. If the picture stutters, try a lower preset, 100 or 150 ms of Smooth
-  playback, or Custom with a lower bitrate.
+- **Stream** offers three SDR presets based on the StanbyME Full Test. Each selects 60 fps, **Smooth playback**
+  at 100 ms, **Improved frame pacing #49** on and **Adaptive smoothing #52** off. Your streaming engine and
+  connection route stay as selected in Lab. The bitrate is a target. Actual traffic varies with the scene.
+  - **720p60** uses H.264 at 10 Mbps. It replaces Data saver and has the same target as Balanced.
+  - **Balanced** uses H.265 at 1080p60 and 10 Mbps. This is the default on a new installation.
+  - **High quality** keeps 1080p60 and H.265, raising the target to 20 Mbps for fast motion.
+    If playback stutters, try Balanced.
+  - **Custom** shows Quality and Bitrate so you can edit the current values. Selecting a preset replaces the
+    video and pacing settings, including HDR. Older 8, 15 and 30 Mbps configurations keep their values and
+    appear as Custom until you choose a preset. To keep a target below 10 Mbps, set it in Custom.
+  - **Codec** also offers HDR on a compatible PS5 and TV. A PS4 always sends H.264 SDR. On a TV with only the
+    older media API, all three presets use H.264 SDR. You can adjust Smooth playback separately or choose
+    Auto to adapt the buffering up to 200 ms.
 - **Controller**: rumble (turning it on gives a short buzz), whether the touchpad's touches reach the console, and the
   controller in use. A DualSense works for every stick and trigger and every button but Mute. On webOS 6 it cannot
   rumble and only its touchpad click reaches the console; on webOS 11 it rumbles, and its touches, its click and its

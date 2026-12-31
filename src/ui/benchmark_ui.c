@@ -169,7 +169,7 @@ static void mode_card(int i) {
           i ? "720p60 or 1080p60" BULLET "H.264 or H.265" BULLET "10 or 20 Mbps"
             : "1080p60" BULLET "H.265" BULLET "20 Mbps");
     label(o, SP_2XL, 132, FONT_CAPTION, COL_SUBTLE,
-          i ? "Compare all eight playback modes at each video setting."
+          i ? "Pan alone turns right for 15 s, then left for 15 s."
             : "Compare eight playback modes at one video setting.");
 }
 

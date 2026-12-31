@@ -12,7 +12,7 @@
 #define LOG_LINE_LEN 160
 #define REFRESH_MS   120 /* a burst of events (probe mode) lays the label out once */
 static char g_lines[LOG_LINES][LOG_LINE_LEN];
-static int g_count;
+static int g_first, g_count;
 static bool g_dirty;
 static lv_obj_t *g_view, *g_label;
 
@@ -28,27 +28,36 @@ static uint32_t tag_color(log_level_t level, const char *tag) {
 }
 
 static void store(const char *when, const char *tag, uint32_t tag_col, const char *msg) {
-    if (g_count == LOG_LINES) {
-        memmove(g_lines[0], g_lines[1], sizeof(g_lines[0]) * (LOG_LINES - 1));
-        g_count--;
-    }
-    snprintf(g_lines[g_count++], LOG_LINE_LEN, "#%06x %s#   #%06x [%s]#   %s", (unsigned)COL_DIM, when,
-             (unsigned)tag_col, tag, msg);
+    int slot = (g_first + g_count) % LOG_LINES;
+    if (g_count == LOG_LINES) g_first = (g_first + 1) % LOG_LINES;
+    else g_count++;
+    snprintf(g_lines[slot], LOG_LINE_LEN, "#%06x %s#   #%06x [%s]#   %s", (unsigned)COL_DIM, when, (unsigned)tag_col,
+             tag, msg);
 }
 
-static void refresh(lv_timer_t *t) {
-    (void)t;
+void log_view_refresh(void) {
     if (!g_dirty) return;
     g_dirty = false;
     static char buf[LOG_LINES * (LOG_LINE_LEN + 1)];
     size_t n = 0;
-    for (int i = 0; i < g_count; i++)
-        n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s%s", i ? "\n" : "", g_lines[i]);
+    for (int i = 0; i < g_count; i++) {
+        const char *line = g_lines[(g_first + i) % LOG_LINES];
+        size_t len = strlen(line);
+        if (i) buf[n++] = '\n';
+        memcpy(buf + n, line, len);
+        n += len;
+    }
+    buf[n] = '\0';
     /* Keep the user's place when they have scrolled back to read older events. */
     bool follow = lv_obj_get_scroll_bottom(g_view) <= 1;
     lv_label_set_text(g_label, buf);
     lv_obj_update_layout(g_view);
     if (follow) lv_obj_scroll_to_y(g_view, LV_COORD_MAX, LV_ANIM_OFF);
+}
+
+static void refresh(lv_timer_t *t) {
+    (void)t;
+    if (g_dirty && lv_obj_is_visible(g_view)) log_view_refresh();
 }
 
 static void sink(log_level_t level, const char *tag, const char *msg) {

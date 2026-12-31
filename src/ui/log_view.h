@@ -6,5 +6,7 @@
 
 /* creates the console in parent and registers it as the log sink */
 lv_obj_t *log_view_create(lv_obj_t *parent);
+/* Flush queued lines on opening the Log panel, before positioning the scroll view. */
+void log_view_refresh(void);
 
 #endif

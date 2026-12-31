@@ -26,7 +26,7 @@
 #define LAB_INSET    5
 #define LAB_CHOICE_W 206
 #define LAB_IDLE_OPA 18
-#define LAB_FOCUS_MS 130
+#define LAB_FOCUS_MS 70
 #define LAB_TEST_H   46
 
 /* Column-major order. The last button resets both columns. */

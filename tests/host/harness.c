@@ -196,8 +196,10 @@ static void rm_rf(const char *path) {
 static void poison(lv_color_t *px, size_t n) {
     for (size_t i = 0; i < n; i++) px[i].full = POISON;
 }
+static unsigned long long flushed_pixels;
 static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *px) {
     int w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
+    flushed_pixels += (unsigned long long)w * h;
     for (int y = a->y1; y <= a->y2; y++) memcpy(&fb[y * W + a->x1], &px[(y - a->y1) * w], (size_t)w * 4);
     poison(px, (size_t)w * (size_t)h); /* the next refresh must paint every pixel it flushes */
     lv_disp_flush_ready(drv);
@@ -221,6 +223,45 @@ static void pump(int ms) {
         g_now += 5;
     }
 }
+static void expect(bool ok, const char *what) {
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_fail++;
+}
+
+/* Count display work under a deterministic clock, independent of host CPU speed. */
+static void settings_redraw_tests(void) {
+    pump(800);
+    for (int rapid = 0; rapid < 2; rapid++) {
+        bool reached = true;
+        flushed_pixels = 0;
+        for (int i = 0; i < 10; i++) {
+            home_key(i < 5 ? LV_KEY_RIGHT : LV_KEY_LEFT);
+            pump(rapid ? 75 : 600);
+            reached = reached && home_index() == (i < 5 ? i + 1 : 9 - i);
+        }
+        pump(700);
+        printf("Settings icons at %d ms: %llu pixels\n", rapid ? 75 : 600, flushed_pixels);
+        expect(reached && flushed_pixels > 0 && flushed_pixels < 25ULL * W * H && unpainted() == 0,
+               rapid ? "rapid Settings steps land on every icon within the redraw budget"
+                     : "ten Settings steps avoid repeated full-screen redraws");
+    }
+    home_key(LV_KEY_DOWN);
+    pump(700);
+    bool reached = true;
+    flushed_pixels = 0;
+    for (int i = 0; i < 10; i++) {
+        home_key(i % 2 ? LV_KEY_UP : LV_KEY_DOWN);
+        pump(300);
+        reached = reached && home_zone() == HOME_PANEL && (i % 2 ? home_item() == 0 : home_item() > 0);
+    }
+    pump(500);
+    printf("Settings rows: %llu pixels\n", flushed_pixels);
+    expect(reached && flushed_pixels > 0 && flushed_pixels < 3ULL * W * H && unpainted() == 0,
+           "ten Stream focus steps repaint just the affected rows");
+    home_key(LV_KEY_UP);
+    pump(500);
+}
+
 /* the frame with its alpha, for scripts/make-screenshots.sh to lay over a game frame */
 static void shot_rgba(const char *name) {
     char path[640];
@@ -267,11 +308,6 @@ static void shot_ex(const char *name, bool over_video) {
     if (over_video && !getenv("LAB_SELECTED")) shot_rgba(name);
 }
 static void shot(const char *name) { shot_ex(name, false); }
-
-static void expect(bool ok, const char *what) {
-    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
-    if (!ok) g_fail++;
-}
 
 /* Exercise SDL input at the same boundary as main.c, including TVs that synthesize a mouse. */
 static void contact(Uint32 type, int x, int y, int id) {
@@ -334,6 +370,7 @@ static void touch_home_tests(void) {
     expect(home_section() == HOME_CONSOLES, "holding a finger does not activate a tile");
     tap(365, 75);
     expect(home_section() == HOME_SETTINGS && home_index() == 0, "tapping Settings opens Stream");
+    settings_redraw_tests();
     shot("lab-touch-settings");
     lv_obj_t *icons = home_row(HOME_SETTINGS);
     lv_area_t before, during;
@@ -375,11 +412,12 @@ static void touch_home_tests(void) {
     expect(config_get()->stream.bitrate_kbps == 2000, "dragging past the left endpoint selects 2 Mbps");
     tap(1000, 817);
     expect(config_get()->stream.bitrate_kbps > 2000 && config_get()->stream.bitrate_kbps < 50000 &&
-               config_get()->stream.bitrate_kbps != 15000,
+               config_get()->stream.bitrate_kbps != 10000,
            "tap on the bitrate track selects a new value");
     tap(834, 514);
-    expect(!config_get()->stream.custom && config_get()->stream.bitrate_kbps == 15000,
-           "tap on Balanced restores the normal preset");
+    expect(!config_get()->stream.custom && config_get()->stream.bitrate_kbps == 10000 &&
+               config_stream_preset(false) == PRESET_BALANCED,
+           "tap on Balanced restores the 1080p60 preset");
     slide(1010, 250, 350, 250);
     expect(home_index() == 5 && home_zone() == HOME_ROW, "one long horizontal drag reaches Lab");
     slide(220, 250, 880, 250);
@@ -394,6 +432,19 @@ static void touch_home_tests(void) {
     expect(home_zone() == HOME_PANEL && home_item() == 0 && config_get()->lab.core != core,
            "finger with overlapping synthetic mouse changes engine exactly once");
     shot("lab-touch-engine");
+    slide(220, 250, 880, 250);
+    tap(996, 514);
+    expect(config_stream_preset(false) == PRESET_HIGH && config_get()->lab.core != core,
+           "touching High quality keeps the selected engine");
+    shot("lab-preset-engine");
+    tap(1180, 718);
+    expect(config_get()->lab.adaptive && config_stream_preset(false) == PRESET_CUSTOM && home_stream_row_visible(3),
+           "tapping Auto shows Custom with the bitrate control");
+    tap(834, 514);
+    expect(!config_get()->lab.adaptive && config_stream_preset(false) == PRESET_BALANCED &&
+               !home_stream_row_visible(3) && config_get()->lab.core != core,
+           "tapping Balanced restores 100 ms smoothing without changing engines");
+    tap(1714, 250);
     contact(SDL_MOUSEBUTTONDOWN, 500, 508, 0);
     contact(SDL_MOUSEBUTTONUP, 500, 508, 0);
     contact(SDL_FINGERDOWN, 500, 508, 1);
@@ -806,10 +857,61 @@ static bool block_save(char *tmp, size_t cap) {
     return len > 0 && (size_t)len < cap && mkdir(tmp, 0700) == 0;
 }
 
+static void test_stream_presets(void) {
+    config_t *c = config_get();
+    config_t saved = *c;
+    const int runs[] = { 4, 52, 60 };
+    bool matches = true;
+    for (int core = 0; core <= 1; ++core) {
+        for (int i = 0; i < PRESET_CUSTOM; ++i) {
+            bench_row_t row;
+            bench_profile(runs[i] - 1 - !core, true, &row);
+            c->lab.core = core;
+            c->lab.route = core ? LAB_LAN_ONLY : LAB_PSN_ONLY;
+            c->lab.improved = false;
+            c->lab.adaptive = true;
+            c->stream.hdr = true;
+            c->stream.codec = CODEC_H265_HDR;
+            c->stream.smooth_ms = 200;
+            config_select_stream_preset(i, false);
+            const stream_settings_t *s = &c->stream;
+            matches = matches && config_stream_preset(false) == i && s->codec == row.stream.codec &&
+                      s->width == row.stream.width && s->height == row.stream.height && s->fps == row.stream.fps &&
+                      s->bitrate_kbps == row.stream.bitrate_kbps && s->smooth_ms == row.stream.smooth_ms && !s->hdr &&
+                      !s->custom && c->lab.improved == row.improved && c->lab.adaptive == row.adaptive &&
+                      c->lab.core == row.core && c->lab.route == (core ? LAB_LAN_ONLY : LAB_PSN_ONLY);
+        }
+    }
+    expect(matches, "presets match Full Test runs 4/52/60 or 3/51/59 without changing engine or route");
+    c->stream.smooth_ms = 125;
+    bool custom = config_stream_preset(false) == PRESET_CUSTOM;
+    c->stream.smooth_ms = 100;
+    c->lab.adaptive = true;
+    custom = custom && config_stream_preset(false) == PRESET_CUSTOM;
+    c->lab.adaptive = false;
+    c->lab.improved = false;
+    custom = custom && config_stream_preset(false) == PRESET_CUSTOM;
+    c->lab.improved = true;
+    c->stream.hdr = true;
+    custom = custom && config_stream_preset(false) == PRESET_CUSTOM;
+    c->stream.hdr = false;
+    c->stream.codec = CODEC_H264;
+    custom = custom && config_stream_preset(false) == PRESET_CUSTOM;
+    c->stream.codec = CODEC_H265;
+    config_select_stream_preset(PRESET_CUSTOM, false);
+    expect(custom && config_stream_preset(false) == PRESET_CUSTOM && c->stream.bitrate_kbps == 20000 &&
+               c->stream.smooth_ms == 100,
+           "manual timing, Auto, pacing off, HDR, codec overrides and explicit Custom stay distinct");
+    *c = saved;
+}
+
 /* settings, consoles, the PSN account and the device UID survive config_save() + config_load() */
 static void test_persistence(void) {
     expect(!config_load() && config_host_count() == 0 && config_psn_count() == 0,
            "no config file: defaults, no consoles, no PSN account");
+    expect(config_stream_preset(false) == PRESET_BALANCED && !config_get()->lab.core,
+           "first launch uses Balanced without restricting PSN connections");
+    test_stream_presets();
     size_t clen = strlen(g_config_dir);
     expect(strncmp(config_path(), g_config_dir, clen) == 0 && config_path()[clen] == '/',
            "the config file is in HOTARU_CONFIG_DIR");
@@ -877,7 +979,6 @@ static void test_persistence(void) {
     expect(loaded && c->lab.core && c->lab.adaptive && !c->lab.improved && !c->lab.udp_exact && !c->lab.compact &&
                !c->lab.transparent,
            "X2 preferences persist beside the original pairing");
-    config_reset_lab();
     const config_host_t *r = config_host(0);
     const config_psn_t *p = config_psn_at(0);
     expect(loaded && c->stream.codec == CODEC_H264 && c->stream.height == 720 && c->stream.bitrate_kbps == 23000 &&
@@ -890,11 +991,33 @@ static void test_persistence(void) {
                !strcmp(config_device_uid(), duid),
            "settings, consoles, PSN account and device UID survive save + load");
 
+    stream_settings_t previous = c->stream;
+    config_select_stream_preset(PRESET_HIGH, false);
+    expect(config_save() && config_load() && config_stream_preset(false) == PRESET_HIGH && c->lab.core &&
+               !c->lab.udp_exact && !c->lab.compact && !c->lab.transparent && !c->input.rumble &&
+               config_host_count() == 1 && config_psn_count() == 1 && !memcmp(config_host(0)->rp_key, h.rp_key, 16) &&
+               !memcmp(config_psn_at(0)->account_id, acc, 8) && !strcmp(config_device_uid(), duid),
+           "saving High quality preserves the engine, controller, monitor, PS5 pairing and PSN account");
+    c->stream = previous;
+    config_reset_lab();
     config_host_t keep = { .addr = "10.0.0.8", .is_ps5 = true };
     expect(config_host_add(&keep) && !config_forget_hosts(0, CONFIG_MAX_HOSTS) && config_host_count() == 2 &&
                config_forget_hosts(0, 0) && config_load() && config_host_count() == 1 && config_host_find(&keep) == 0 &&
                config_psn_count() == 1 && c->stream.bitrate_kbps == 23000 && !strcmp(config_device_uid(), duid),
            "a single entry carrying both routes is forgotten once, preserving the rest of the file");
+
+    const int old_rates[] = { 8000, 15000, 30000 };
+    bool unchanged = true;
+    for (int i = 0; i < 3; ++i) {
+        c->stream = (stream_settings_t){ .codec = CODEC_H265,
+                                         .fps = 60,
+                                         .width = i ? 1920 : 1280,
+                                         .height = i ? 1080 : 720,
+                                         .bitrate_kbps = old_rates[i] };
+        unchanged = unchanged && config_save() && config_load() && config_stream_preset(false) == PRESET_CUSTOM &&
+                    c->stream.bitrate_kbps == old_rates[i] && !c->stream.smooth_ms && !c->stream.custom;
+    }
+    expect(unchanged, "existing 8/15/30 Mbps profiles retain their exact values and display as Custom");
 
     /* bad lines, unknown keys and older builds' keys */
     static const char junk[] = "garbage \x01\x02 no equals sign\nstream.bitrate_kbps=lots\nstream.fps=45\n"
@@ -905,8 +1028,9 @@ static void test_persistence(void) {
     for (int i = 0; i < 3000; i++) fputc('x', f); /* a line longer than any valid one */
     fputs("\ninput.touch=0\n", f);
     fclose(f);
-    expect(config_load() && c->stream.bitrate_kbps == 15000 && c->stream.fps == 60 && config_host_count() == 0 &&
-               !c->input.touchpad && !c->session.sleep_on_disconnect,
+    expect(config_load() && c->stream.bitrate_kbps == 15000 && !c->stream.smooth_ms && c->stream.fps == 60 &&
+               config_stream_preset(false) == PRESET_CUSTOM && config_host_count() == 0 && !c->input.touchpad &&
+               !c->session.sleep_on_disconnect,
            "a corrupt file: bad lines and unknown keys are skipped, good ones kept, the rest defaults");
     unlink(config_path());
     bool dir_created = mkdir(config_path(), 0700) == 0;
@@ -1688,6 +1812,33 @@ static void test_benchmark(void) {
     tap(1695, 970);
 
     const bench_state_t *s = app_bench_state();
+    tap(1370, 275);         /* Full */
+    tap(1370, 660);         /* Pan only */
+    ui_bench_tap(280, 970); /* Avoid the tap helper's 600 ms clock advance. */
+    bench_advance(3000);
+    bool sweep = s->count == BENCH_COUNT && s->phase == BENCH_WARM && bench_sticks(0, 0);
+    bench_advance(10000);
+    sweep = sweep && s->phase == BENCH_MEASURE && bench_sticks(0, 16384);
+    bench_advance(10000);
+    bench_advance(4999);
+    sweep = sweep && bench_sticks(0, 16384);
+    bench_advance(1);
+    sweep = sweep && bench_sticks(0, -16384);
+    bench_advance(5000);
+    bench_advance(9999);
+    sweep = sweep && bench_sticks(0, -16384);
+    bench_advance(1);
+    expect(sweep && s->done == 1 && s->phase == BENCH_PAUSE && bench_sticks(0, 0),
+           "Full Pan alone holds right for 15 s, left for 15 s, then centres");
+    bench_advance(BENCH_PAUSE_MS);
+    bench_advance(3000);
+    bench_advance(10000);
+    sweep = s->index == 1 && s->phase == BENCH_MEASURE && bench_sticks(0, 16384);
+    key(SDLK_ESCAPE);
+    expect(sweep && s->phase == BENCH_END && !bench_pan_enabled() && bench_sticks(0, 0) &&
+               !memcmp(config_get(), &saved, sizeof(saved)),
+           "a new Full round starts right and cancelling immediately releases Pan");
+    tap(1695, 970);
     for (int side = 0; side < 2; ++side) {
         tap(500, 275);
         tap(side ? 1370 : 500, 660);
@@ -1906,14 +2057,17 @@ int main(int argc, char **argv) {
     if (v1_settings) {
         expect(app_stream_h264_only() && home_settings_codec_options() == 1,
                "a v1 media TV's Stream panel offers H.264 alone");
-        expect(find_btn(lv_scr_act(), "H.264 only: this TV's media API has no H.265 or HDR") != NULL,
-               "... and its caption says why");
-        expect(find_btn(lv_scr_act(), "H.264" BULLET "SDR" BULLET "15 Mbps") != NULL,
+        expect(find_btn(lv_scr_act(), "H.264 only with this TV's media API") != NULL, "... and its caption says why");
+        expect(find_btn(lv_scr_act(), "H.264" BULLET "SDR" BULLET "10 Mbps") != NULL,
                "... and the summary says H.264 SDR at the saved bitrate");
         stream_settings_t *st = &config_get()->stream;
         int row = 2; /* Codec */
         expect(home_settings_key(SET_STREAM, &row, LV_KEY_ENTER) && st->codec == CODEC_H265 && !st->hdr,
                "... and Cross on the one-choice row changes nothing, the saved H.265 stays");
+        row = 0;
+        expect(home_settings_key(SET_STREAM, &row, LV_KEY_RIGHT) && st->codec == CODEC_H264 && !st->hdr &&
+                   st->bitrate_kbps == 20000 && config_stream_preset(true) == PRESET_HIGH,
+               "High quality uses SDR H.264 on an H.264-only TV");
         printf("== %d failure(s)\n", g_fail);
         return g_fail ? 1 : 0;
     }
@@ -2059,8 +2213,12 @@ int main(int argc, char **argv) {
     expect(home_section() == HOME_SETTINGS && home_index() == 0 && home_zone() == HOME_PANEL && home_item() == 4,
            "the Smooth playback card jumps to its row in Stream settings");
     stream_settings_t *st = &config_get()->stream;
+    expect(st->smooth_ms == 100 && config_stream_preset(false) == PRESET_BALANCED,
+           "Balanced starts with 100 ms smoothing and improved pacing");
     key(SDLK_RIGHT);
-    expect(st->smooth_ms == 100, "RIGHT on Smooth playback raises it");
+    expect(st->smooth_ms == 150 && config_stream_preset(false) == PRESET_CUSTOM && home_stream_row_visible(3),
+           "RIGHT on Smooth playback raises the limit and exposes manual controls");
+    key(SDLK_LEFT);
     key(SDLK_UP); /* Codec: the fine rows Quality and Bitrate are Custom-only */
     expect(home_item() == 2 && !home_stream_row_visible(1) && !home_stream_row_visible(3),
            "the default preset (Balanced) shows Preset, Codec and Smooth playback only");
@@ -2078,8 +2236,11 @@ int main(int argc, char **argv) {
     key(SDLK_UP);
     expect(home_item() == 0, "UP from Codec reaches the Preset row, the hidden Quality row is skipped");
     key(SDLK_RIGHT); /* Balanced -> High quality */
-    expect(st->height == 1080 && st->fps == 60 && st->bitrate_kbps == 30000 && !st->custom,
-           "RIGHT on Preset picks High quality: 1080p60 at 30 Mbps");
+    expect(st->height == 1080 && st->fps == 60 && st->bitrate_kbps == 20000 && !st->custom,
+           "RIGHT on Preset picks High quality at 1080p60 and 20 Mbps");
+    home_check("lab-preset-high");
+    expect(find_btn(lv_scr_act(), "High quality" BULLET "1080p60" BULLET "20 Mbps") != NULL,
+           "High quality shows the complete resolution and bitrate on the Stream tile");
     key(SDLK_RIGHT); /* -> Custom */
     expect(st->custom && home_stream_row_visible(1) && home_stream_row_visible(3),
            "RIGHT again reaches Custom, which shows Quality and Bitrate");
@@ -2090,11 +2251,11 @@ int main(int argc, char **argv) {
     key(SDLK_DOWN);
     key(SDLK_DOWN);
     key(SDLK_LEFT);
-    for (int i = 0; i < 25 && st->bitrate_kbps != 29000; i++) pump(20); /* a loaded runner drains the key late */
-    expect(st->codec == CODEC_H265 && st->bitrate_kbps == 29000, "LEFT on the bitrate bar lowers it by 1 Mbps");
+    for (int i = 0; i < 25 && st->bitrate_kbps != 19000; i++) pump(20); /* a loaded runner drains the key late */
+    expect(st->codec == CODEC_H265 && st->bitrate_kbps == 19000, "LEFT on the bitrate bar lowers it by 1 Mbps");
     key(SDLK_RIGHT);
     pump(500);
-    for (int i = 0; i < 12; i++) key(SDLK_RIGHT); /* held: the remote repeats faster than 400 ms */
+    for (int i = 0; i < 14; i++) key(SDLK_RIGHT); /* held: the remote repeats faster than 400 ms */
     for (int i = 0; i < 25 && st->bitrate_kbps != 50000; i++) pump(20);
     int held_up = st->bitrate_kbps;
     pump(500);
@@ -2103,27 +2264,31 @@ int main(int argc, char **argv) {
     expect(held_up == 50000 && st->bitrate_kbps == 25000,
            "a held key speeds the bitrate up (1, then 2, then 5 Mbps a step), both ways");
     shot("settings-custom");
+    home_check("lab-preset-custom");
     key(SDLK_UP);
     key(SDLK_UP);
     key(SDLK_UP);
     key(SDLK_LEFT); /* Custom -> High quality: the fine rows go away again */
-    expect(st->height == 1080 && st->fps == 60 && st->bitrate_kbps == 30000 && !st->custom &&
+    expect(st->height == 1080 && st->fps == 60 && st->bitrate_kbps == 20000 && !st->custom &&
                !home_stream_row_visible(1) && !home_stream_row_visible(3),
            "a preset picked again hides Quality and Bitrate");
     pad_btn(0x131); /* Cross on Preset cycles to Custom ... */
     bool custom_again = st->custom && home_stream_row_visible(3);
-    pad_btn(0x131); /* ... and on to Data saver */
-    expect(custom_again && st->width == 1280 && st->height == 720 && st->fps == 60 && st->bitrate_kbps == 8000 &&
-               !home_stream_row_visible(1),
-           "Cross cycles the presets: Custom, then Data saver at 720p60 / 8 Mbps");
+    pad_btn(0x131); /* ... and on to 720p60 */
+    expect(custom_again && st->width == 1280 && st->height == 720 && st->fps == 60 && st->bitrate_kbps == 10000 &&
+               st->codec == CODEC_H264 && !home_stream_row_visible(1),
+           "Cross cycles from Custom to 720p60 H.264 at 10 Mbps");
+    home_check("lab-preset-720");
     key(SDLK_RIGHT);
-    expect(!st->custom && st->width == 1920 && st->height == 1080 && st->bitrate_kbps == 15000,
-           "RIGHT from Data saver lands on Balanced again");
+    expect(!st->custom && st->width == 1920 && st->height == 1080 && st->bitrate_kbps == 10000 &&
+               st->codec == CODEC_H265,
+           "RIGHT from 720p60 lands on Balanced again");
+    home_check("lab-preset-balanced");
     shot("settings-edited");
     pump(1000); /* the debounced save */
     config_load();
     expect(config_get()->stream.smooth_ms == 100 && config_get()->stream.codec == CODEC_H265 &&
-               !config_get()->stream.custom && config_get()->stream.bitrate_kbps == 15000,
+               !config_get()->stream.custom && config_get()->stream.bitrate_kbps == 10000,
            "settings edited on Home are saved");
     pad_btn(0x132);
     key(SDLK_RIGHT);
@@ -2173,6 +2338,20 @@ int main(int argc, char **argv) {
     /* About: the Diagnostics switch (the focus skips the info rows) turns probe mode on and off */
     key(SDLK_RIGHT);
     pump(300);
+    if (log) {
+        lv_obj_t *label = lv_obj_get_child(log, 0);
+        for (int i = 0; i < 250; i++) log_event(LOG_INFO, "TEST", "ring entry %03d", i);
+        pump(300);
+        expect(!strstr(lv_label_get_text(label), "ring entry"), "hidden Log defers label layout");
+        key(SDLK_LEFT);
+        pump(300);
+        const char *lines = lv_label_get_text(label);
+        const char *first = strstr(lines, "ring entry 010"), *last = strstr(lines, "ring entry 249");
+        expect(first && last && first < last && !strstr(lines, "ring entry 009"),
+               "opening Log shows the latest 240 queued lines in order");
+        key(SDLK_RIGHT);
+        pump(300);
+    }
     key(SDLK_DOWN);
     pad_btn(0x131);
     expect(home_index() == 4 && home_item() == 4 && log_probe_on() && config_get()->debug.probe,
