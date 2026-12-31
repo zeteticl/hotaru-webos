@@ -21,6 +21,7 @@ enum { SET_STREAM, SET_PAD, SET_ACCOUNT, SET_LOG, SET_ABOUT, SET_LAB, SET__N };
 
 /* home_lab.c: the two-column Lab grid shares Home's focus and key sink. */
 void home_settings_lab_changed(void); /* update the related Stream and Home controls */
+void home_ui_mode_changed(void);
 void home_lab_build(lv_obj_t *panel);
 void home_lab_refresh(void);
 void home_lab_focus(int row);

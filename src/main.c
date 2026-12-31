@@ -43,6 +43,7 @@
 #include "ui/theme.h"
 #include "ui/tap.h"
 #include "ui/ui.h"
+#include "ui/ui_monitor.h"
 
 #define PROBE_FLAG     "/tmp/hotaru-labx-probe"
 #define PROBE_FRAME_MS 5000
@@ -137,16 +138,14 @@ static void probe_frame(double handler_ms, bool restart) {
     s.cpu = cpu;
 }
 
-static void poll_sdl(void) {
+static void poll_sdl(bool measure) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (measure && (e.type == SDL_KEYDOWN || e.type == SDL_FINGERUP || e.type == SDL_MOUSEBUTTONUP))
+            ui_monitor_input();
         probe_sdl_event(&e);
         ui_tap_event(&e);
-        if (app_bench_running() && (e.type == SDL_APP_WILLENTERBACKGROUND ||
-                                    (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
-                                                                   e.window.event == SDL_WINDOWEVENT_HIDDEN)))) {
-            app_bench_cancel();
-        }
+        ui_bench_lifecycle(&e);
         if (e.type == SDL_QUIT) {
             log_msg("sdl QUIT");
             /* over a running stream, Back/Home opens the menu instead of quitting */
@@ -249,9 +248,13 @@ int main(int argc, char **argv) {
 
     bool was_probing = false;
     while (app_running()) {
-        poll_sdl();
+        bool measure = ui_monitor_tick();
+        Uint64 loop_start = measure ? SDL_GetPerformanceCounter() : 0;
+        poll_sdl(measure);
         input_tick();
+        Uint64 app_start = measure ? SDL_GetPerformanceCounter() : 0;
         app_tick();
+        Uint64 app_end = measure ? SDL_GetPerformanceCounter() : 0;
         ui_bench_tick();
         /* while streaming the NDL video plane shows through the app surface; the LVGL UI is
          * drawn only for the overlay menu, repainted all the time, and for the low-battery pill, drawn
@@ -262,12 +265,22 @@ int main(int argc, char **argv) {
         batt_notice_tick(streaming); /* a low-battery pill over the stream, a few seconds at a time */
         display_set_repaint(ui_overlay_open());
         display_set_draw(!streaming || monitor || ui_bench_visible() || ui_overlay_open() || batt_notice_visible());
+        /* Input or a session update may have covered Home since this pass started. */
+        if (measure) measure = ui_monitor_tick();
+        if (measure) display_timing_begin(ui_monitor_panel());
         bool probing = log_probe_on();
-        Uint64 t0 = probing ? SDL_GetPerformanceCounter() : 0;
+        Uint64 t0 = probing || measure ? SDL_GetPerformanceCounter() : 0;
         lv_timer_handler();
-        if (probing)
-            probe_frame((double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency(),
-                        !was_probing);
+        Uint64 end = probing || measure ? SDL_GetPerformanceCounter() : 0;
+        if (measure) {
+            double present_ms;
+            Uint64 at = display_timing_end(&present_ms);
+            if (at) {
+                double ms = 1000.0 / (double)SDL_GetPerformanceFrequency();
+                ui_monitor_redraw((end - loop_start) * ms, (app_end - app_start) * ms, (end - t0) * ms, present_ms, at);
+            }
+        }
+        if (probing) probe_frame((double)(end - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency(), !was_probing);
         was_probing = probing;
         SDL_Delay(5);
     }

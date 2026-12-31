@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 enum { BENCH_COUNT = 64, BENCH_WINDOWS = 3, BENCH_PAUSE_MS = 12000 };
+typedef enum { BENCH_MODE_QUICK, BENCH_MODE_FULL, BENCH_MODE_PRESET, BENCH_MODE_REPEAT, BENCH_MODE_COUNT } bench_mode_t;
+typedef enum { BENCH_PERFORMANCE, BENCH_BALANCED, BENCH_QUALITY, BENCH_GOAL_COUNT } bench_goal_t;
+typedef enum { BENCH_MOTION_UNKNOWN, BENCH_MOTION_LIKELY, BENCH_MOTION_LOW, BENCH_MOTION_STALLED } bench_motion_t;
 typedef enum { BENCH_IDLE, BENCH_CONNECT, BENCH_WARM, BENCH_MEASURE, BENCH_PAUSE, BENCH_END } bench_phase_t;
 typedef enum { BENCH_EMPTY, BENCH_OK, BENCH_FAILED, BENCH_CANCELLED } bench_result_t;
 typedef struct {
@@ -15,9 +18,14 @@ typedef struct {
     unsigned windows, sample_ms, gaps, rejects, skips, restarts;
     int max_gap_ms, delay_ms; /* -1 if unavailable */
     double fps, mbps, accepted_fps, gaps_min;
+    double warm_mbps, right_mbps, left_mbps, min_fps, stall_ms;
+    unsigned p95_ms, p99_ms; /* submission intervals. 250 is the overflow bin */
+    unsigned right_ms, left_ms, low_ms;
+    bench_motion_t motion;
 } bench_row_t;
 typedef struct {
     bench_phase_t phase;
+    bench_mode_t mode;
     int count, index, done, passed; /* index is zero-based */
     unsigned seconds;               /* elapsed in this phase */
     uint32_t pause_ms;              /* total wait in BENCH_PAUSE, otherwise zero */
@@ -28,6 +36,13 @@ typedef struct {
 const bench_state_t *app_bench_state(void);
 const char *app_bench_unavailable(void); /* NULL if the selected console is eligible */
 bool app_bench_start(bool full);         /* full: 64 modes. quick: 8 at 1080p60 HEVC 20 Mbps */
+int bench_mode_count(bench_mode_t mode);
+void bench_mode_profile(int index, bench_mode_t mode, bench_row_t *out);
+bool app_bench_start_mode(bench_mode_t mode);
+/* Only an explicit confirmation on a complete comparison may change settings. */
+bool app_bench_apply(bench_goal_t goal);
+int bench_recommend(const bench_state_t *s, bench_goal_t goal);
+double bench_spread(const bench_state_t *s, int index);
 void app_bench_cancel(void);
 bool app_bench_running(void);
 void bench_profile(int index, bool full, bench_row_t *out);
@@ -41,3 +56,4 @@ void bench_move_set(bool enabled);
 bool bench_move_enabled(void);
 void bench_pan_tick(void);
 void bench_pan_neutral(void);
+void bench_pan_elapsed(unsigned *right, unsigned *left);

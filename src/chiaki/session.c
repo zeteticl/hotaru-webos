@@ -76,6 +76,8 @@ static struct {
     stream_settings_t stream;
     bool bench;
     lab_settings_t bench_lab;
+    uint32_t bench_accept_until;
+    bool bench_stop_rx, bench_quiet, bench_motion;
 } g_session;
 
 static void lock_init(void) { /* main thread, before any libchiaki thread can exist */
@@ -165,29 +167,78 @@ bool session_start_bench(const config_host_t *host, const stream_settings_t *str
         g_session.bench = true;
         g_session.bench_lab = *lab;
         g_session.bench_lab.route = LAB_LAN_ONLY;
+        /* Time since connection. A stale stream stops arriving, while mid and
+         * tail keep receiving video but reject all subsequent submissions. */
+        const char *fault = getenv("HOTARU_SIM_BENCH_FAULT");
+        g_session.bench_stop_rx = fault && !strcmp(fault, "stale");
+        g_session.bench_quiet = fault && !strcmp(fault, "quiet");
+        g_session.bench_motion = fault && !strcmp(fault, "motion");
+        g_session.bench_accept_until = UINT32_MAX;
+        if (g_session.bench_stop_rx) g_session.bench_accept_until = 8000;
+        else if (fault && !strcmp(fault, "mid")) g_session.bench_accept_until = SIM_BENCH_MS + 1000;
+        else if (fault && !strcmp(fault, "tail")) g_session.bench_accept_until = 3 * SIM_BENCH_MS + 1000;
     }
     return true;
 }
 
+static uint32_t sim_bench_elapsed(void) {
+    if (!g_session.active || !g_session.bench || !g_session.connected_sent || g_session.quit_sent) return 0;
+    uint32_t elapsed = SDL_GetTicks() - g_session.start;
+    return elapsed < SIM_SESSION_MS ? 0 : elapsed - SIM_SESSION_MS;
+}
+
+/* The nth successful submission occurs at ceil(n * 1000 / fps) ms. */
+static uint32_t sim_bench_last(uint32_t elapsed, unsigned fps) {
+    if (elapsed > g_session.bench_accept_until) elapsed = g_session.bench_accept_until;
+    uint64_t accepted = (uint64_t)elapsed * fps / 1000;
+    return (uint32_t)((accepted * 1000 + fps - 1) / fps);
+}
+
+bool session_bench_video_fresh(uint32_t max_age_ms) {
+    uint32_t elapsed = sim_bench_elapsed();
+    uint32_t last = sim_bench_last(elapsed, g_session.stream.fps >= 60 ? 60 : 30);
+    return last && elapsed - last <= max_age_ms;
+}
+
 bool session_bench_window(bench_window_t *out) {
     if (!out) return false;
-    *out = (bench_window_t){ 0 };
-    if (!g_session.active || !g_session.bench || !g_session.connected_sent || g_session.quit_sent) return false;
-    uint32_t elapsed = SDL_GetTicks() - g_session.start;
-    unsigned id = elapsed < SIM_SESSION_MS ? 0 : (elapsed - SIM_SESSION_MS) / SIM_BENCH_MS;
-    if (!id) return false;
+    unsigned id = sim_bench_elapsed() / SIM_BENCH_MS;
+    if (!id) {
+        *out = (bench_window_t){ .tail_ms = UINT_MAX };
+        return false;
+    }
     /* Synthetic steady cadence, identical for either backend. No simulated engine advantage. */
     const stream_settings_t *stream = &g_session.stream;
     unsigned fps = stream->fps >= 60 ? 60 : 30;
-    unsigned frames = fps * SIM_BENCH_MS / 1000;
+    uint32_t end = id * SIM_BENCH_MS, start = end - SIM_BENCH_MS;
+    uint32_t last = sim_bench_last(end, fps);
+    unsigned good_ms = last > start ? last - start : 0;
+    unsigned rx_ms = g_session.bench_stop_rx ? good_ms : SIM_BENCH_MS;
+    unsigned frames = fps * rx_ms / 1000, accepted = fps * good_ms / 1000;
+    uint64_t kbps = g_session.bench_quiet ? 500 : stream->bitrate_kbps;
+    if (g_session.bench_motion) kbps = id == 1 ? 2000 : 4000;
+    uint64_t bytes = kbps * rx_ms / 8;
+    uint64_t first = kbps * (rx_ms < SIM_BENCH_MS / 2 ? rx_ms : SIM_BENCH_MS / 2) / 8;
     *out = (bench_window_t){ .id = id,
                              .ms = SIM_BENCH_MS,
                              .frames = frames,
-                             .accepted = frames,
-                             .bytes = (uint64_t)stream->bitrate_kbps * SIM_BENCH_MS / 8,
-                             .max_gap_ms = (int)((1000 + fps - 1) / fps),
+                             .accepted = accepted,
+                             .rejects = frames - accepted,
+                             .bytes = bytes,
+                             .first_bytes = first,
+                             .second_bytes = bytes - first,
+                             .tail_ms = last ? end - last : UINT_MAX,
+                             .max_gap_ms = accepted ? (int)((1000 + fps - 1) / fps) : -1,
                              .delay_ms = g_session.bench_lab.adaptive ? 150 : stream->smooth_ms,
                              .core = g_session.bench_lab.core };
+    /* Every successful span is a whole number of seconds. At 60 fps the gaps
+     * are 16/17 ms, at 30 fps 33/34 ms. The first submission has no predecessor. */
+    if (accepted) {
+        unsigned short_ms = 1000 / fps;
+        unsigned longer = good_ms - short_ms * accepted;
+        out->hist[short_ms] = accepted - longer;
+        out->hist[short_ms + 1] = longer - (id == 1);
+    }
     return true;
 }
 

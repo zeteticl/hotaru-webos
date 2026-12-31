@@ -121,12 +121,14 @@ Settings. The TV remote's arrows, OK and Back do the same.
   - **Balanced** uses H.265 at 1080p60 and 10 Mbps. This is the default on a new installation.
   - **High quality** keeps 1080p60 and H.265, raising the target to 20 Mbps for fast motion.
     If playback stutters, try Balanced.
-  - **Custom** shows Quality and Bitrate so you can edit the current values. Selecting a preset replaces the
+  - **Custom** adds Quality and Bitrate below Smooth playback. Preset, Codec and Smooth playback stay
+    in place when you edit values. Selecting a preset replaces the
     video and pacing settings, including HDR. Older 8, 15 and 30 Mbps configurations keep their values and
     appear as Custom until you choose a preset. To keep a target below 10 Mbps, set it in Custom.
   - **Codec** also offers HDR on a compatible PS5 and TV. A PS4 always sends H.264 SDR. On a TV with only the
     older media API, all three presets use H.264 SDR. You can adjust Smooth playback separately or choose
-    Auto to adapt the buffering up to 200 ms.
+    Auto to adapt the buffering up to 200 ms. Turning smoothing off disables adaptive smoothing and
+    leaves frame pacing #49 inactive until buffering resumes.
 - **Controller**: rumble (turning it on gives a short buzz), whether the touchpad's touches reach the console, and the
   controller in use. A DualSense works for every stick and trigger and every button but Mute. On webOS 6 it cannot
   rumble and only its touchpad click reaches the console; on webOS 11 it rumbles, and its touches, its click and its
@@ -154,7 +156,9 @@ Settings. The TV remote's arrows, OK and Back do the same.
   timing when **Log stream metrics** is enabled.
 - **Lab** puts engine selection, playback options, Stream Health and Lab X networking on one screen.
   Use arrows to move through the grid, then press OK or Cross to change the highlighted value.
-  See the [Lab X2 guide](lab-x2.md) for defaults and how to compare two runs.
+  Try [UI performance and monitoring](lab-x2.md#ui-performance-and-monitoring) for menu lag and
+  [Stream benchmark](lab-x2.md#stream-benchmark) to compare PS5 profiles on LAN.
+  Test runs are temporary. Only confirm **Save settings** to replace your stream settings.
 
 ## Troubleshooting
 

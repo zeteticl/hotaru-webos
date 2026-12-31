@@ -8,8 +8,27 @@ static struct {
     bool pan, move, active;
     int index;
     Uint32 start, last;
+    Uint32 changed, right_ms, left_ms;
     int16_t left, right;
 } motion;
+
+/* Track the time between actual changes to the requested horizontal axis.
+ * This cannot tell whether the game accepted the command or moved its camera. */
+static void account_until(Uint32 now) {
+    if (motion.right > 0) motion.right_ms += now - motion.changed;
+    if (motion.right < 0) motion.left_ms += now - motion.changed;
+    motion.changed = now;
+}
+
+void bench_pan_elapsed(unsigned *right, unsigned *left) {
+    *right = motion.active ? motion.right_ms : 0;
+    *left = motion.active ? motion.left_ms : 0;
+    if (motion.active) {
+        Uint32 dt = SDL_GetTicks() - motion.changed;
+        if (motion.right > 0) *right += dt;
+        if (motion.right < 0) *left += dt;
+    }
+}
 
 void bench_pan_neutral(void) {
     if (!motion.active) return;
@@ -45,20 +64,22 @@ void bench_pan_tick(void) {
         bench_pan_neutral();
         motion.active = true;
         motion.index = b->index;
-        motion.start = now;
+        motion.start = motion.changed = now;
+        motion.right_ms = motion.left_ms = 0;
         motion.last = now - REFRESH_MS;
     }
     Uint32 elapsed = now - motion.start;
-    /* With only Pan enabled in Full, spend half the measurement turning
+    /* With only Pan enabled outside Quick, spend half the measurement turning
      * right and half turning left. Keep Quick and character movement unchanged.
      * Always return to centre at the limit, even when a video report is late. */
     int16_t x = 0;
     if (elapsed < LIMIT_MS) {
-        if (b->count == BENCH_COUNT && motion.pan && !motion.move) x = elapsed < LIMIT_MS / 2 ? AXIS : -AXIS;
+        if (b->mode != BENCH_MODE_QUICK && motion.pan && !motion.move) x = elapsed < LIMIT_MS / 2 ? AXIS : -AXIS;
         else if (elapsed % HALF_CYCLE_MS >= REST_MS) x = (elapsed / HALF_CYCLE_MS) % 2 ? AXIS : -AXIS;
     }
     session_pad_t pad = { .left_x = motion.move ? x : 0, .right_x = motion.pan ? x : 0 };
     if (motion.left == pad.left_x && motion.right == pad.right_x && now - motion.last < REFRESH_MS) return;
+    account_until(now);
     motion.left = pad.left_x;
     motion.right = pad.right_x;
     motion.last = now;

@@ -71,8 +71,10 @@ static const char *const g_preset_notes[PRESET_COUNT] = {
 };
 static const char *const g_quality_opts[] = { "720p30", "720p60", "1080p30", "1080p60" };
 
-/* the stream panel's rows, in the order they are built */
+/* Stable IDs are used by the Home shortcuts. Keep the first three controls in place
+ * when an edit reveals Custom, so a second tap cannot select a different control. */
 enum { ST_PRESET, ST_QUALITY, ST_CODEC, ST_BITRATE, ST_SMOOTH };
+static const int g_stream_order[] = { ST_PRESET, ST_CODEC, ST_SMOOTH, ST_QUALITY, ST_BITRATE };
 
 static struct {
     lv_obj_t *panel[SET__N];
@@ -127,14 +129,10 @@ static void stream_controls_refresh(void) {
     ctl_seg_select(&r[ST_CODEC].seg, app_stream_h264_only() ? 0 : codec_index(s));
     if (!g.preview_mbps) ctl_meter_set(&r[ST_BITRATE].meter, s->bitrate_kbps / 1000);
     ctl_seg_select(&r[ST_SMOOTH].seg, ui_smooth_index(config_get()));
-    lv_coord_t y = 0;
     for (int i = 0; i < g.nrows[SET_STREAM]; i++) {
-        bool fine = i == ST_QUALITY || i == ST_BITRATE;
-        if (fine && !custom) lv_obj_add_flag(r[i].row, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_clear_flag(r[i].row, LV_OBJ_FLAG_HIDDEN);
-        if (lv_obj_has_flag(r[i].row, LV_OBJ_FLAG_HIDDEN)) continue;
-        lv_obj_set_y(r[i].row, y);
-        y += HOME_PROW_H + HOME_PROW_GAP;
+        if (i != ST_QUALITY && i != ST_BITRATE) continue;
+        if (custom) lv_obj_clear_flag(r[i].row, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(r[i].row, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -225,6 +223,8 @@ static void build_stream(void) {
     lv_obj_align(r->meter.box, LV_ALIGN_RIGHT_MID, -36, 0);
     row_seg(add_row(SET_STREAM, "Smooth playback", "Auto adjusts the delay up to 200 ms"), g_smooth_opts, SMOOTH_COUNT,
             ui_smooth_index(config_get()), 116);
+    for (int i = 0; i < g.nrows[SET_STREAM]; ++i)
+        lv_obj_set_y(g.rows[SET_STREAM][g_stream_order[i]].row, i * (HOME_PROW_H + HOME_PROW_GAP));
     stream_controls_refresh();
 
     lv_obj_t *c = summary(SET_STREAM, "REQUESTED VIDEO");
@@ -525,8 +525,14 @@ static void refresh_stream(void) {
     lv_label_set_text_fmt(g.sum_big, "%dp%d", s->height, s->fps);
     stream_rate_summary(g.preview_mbps ? g.preview_mbps * 1000 : s->bitrate_kbps, !g.preview_mbps);
     const lab_settings_t *lab = &config_get()->lab;
+    bool inactive = lab->improved && !lab->adaptive && !s->smooth_ms;
     lv_label_set_text_fmt(g.sum_pacing, "%s" BULLET "Frame pacing #49 %s", lab->core ? "Core #54" : "Lab X",
-                          lab->improved ? "on" : "off");
+                          inactive        ? "inactive"
+                          : lab->improved ? "on"
+                                          : "off");
+    lv_label_set_text_static(g.rows[SET_STREAM][ST_SMOOTH].caption,
+                             inactive ? "Turn on Smooth playback to use frame pacing #49."
+                                      : "Auto adjusts the delay up to 200 ms");
     lv_label_set_text_static(g.sum_note, g_preset_notes[preset_index()]);
     lv_label_set_text_static(g.sum_when, app_conn_state() == CONN_IDLE   ? "Applies on your next connection."
                                          : app_stream_settings_pending() ? "Closing the menu restarts the stream."
@@ -534,6 +540,11 @@ static void refresh_stream(void) {
 }
 
 static void refresh_pad(void) {
+    /* The in-game Controller card also edits rumble. Sync without triggering a test buzz. */
+    for (int i = 0; i < g.nrows[SET_PAD]; ++i) {
+        prow_t *r = &g.rows[SET_PAD][i];
+        if (r->kind == ROW_TOGGLE && r->tgl.val != *r->flag) ctl_toggle_set(&r->tgl, *r->flag);
+    }
     pad_state_t st = input_pad_state();
     pad_kind_t kind = input_pad_kind();
     art_id_t id = art_pad(kind);
@@ -615,18 +626,26 @@ void home_settings_lab_changed(void) {
     home_values_changed();
 }
 
-void home_settings_refresh(void) {
-    refresh_stream();
-    refresh_pad();
-    refresh_account();
-    refresh_probe();
+static void refresh_version(void) {
     const char *update = app_update_version();
     if (update[0]) lv_label_set_text_fmt(g.about_ver, "Version %s is available at " HOME_SOURCE_URL, update);
     else lv_label_set_text(g.about_ver, "Test build for webOS. Automatic update checks are off.");
     lv_obj_set_style_text_color(g.about_ver, C(update[0] ? COL_ACCENT_HI : COL_MUTED), 0);
+}
+
+static void refresh_about(void) {
+    refresh_probe();
     char ifname[32], ip[64];
     if (app_local_ip(ifname, sizeof(ifname), ip, sizeof(ip))) lv_label_set_text_fmt(g.about_net, "%s  %s", ifname, ip);
     else lv_label_set_text(g.about_net, "No network");
+}
+
+void home_settings_refresh(void) {
+    refresh_stream();
+    refresh_pad();
+    refresh_account();
+    refresh_version();
+    if (g.shown == SET_ABOUT && lv_obj_is_visible(g.panel[SET_ABOUT])) refresh_about();
 }
 
 void home_settings_show(int panel) {
@@ -637,7 +656,7 @@ void home_settings_show(int panel) {
     if (panel < 0 || panel >= SET__N) return;
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
     if (panel == SET_LAB) home_lab_refresh();
-    if (panel == SET_ABOUT) refresh_probe();
+    if (panel == SET_ABOUT) refresh_about();
     if (panel == SET_LOG) {
         log_view_refresh();
         lv_obj_scroll_to_y(g.log, LV_COORD_MAX, LV_ANIM_OFF);
@@ -839,13 +858,22 @@ bool home_settings_key(int panel, int *row, uint32_t key) {
         }
         return true;
     }
-    if (key == LV_KEY_UP || key == LV_KEY_DOWN) { /* the next row that is not an info or a hidden row */
-        int d = key == LV_KEY_UP ? -1 : 1, r = *row + d;
-        while (r >= 0 && r < g.nrows[panel] &&
-               (g.rows[panel][r].kind == ROW_INFO || lv_obj_has_flag(g.rows[panel][r].row, LV_OBJ_FLAG_HIDDEN)))
-            r += d;
-        if (r < 0) return false;
-        if (r < g.nrows[panel]) *row = r;
+    if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
+        int d = key == LV_KEY_UP ? -1 : 1;
+        int pos = *row;
+        if (panel == SET_STREAM) {
+            pos = 0;
+            while (pos < g.nrows[panel] && g_stream_order[pos] != *row) ++pos;
+            if (pos == g.nrows[panel]) return false;
+        }
+        for (pos += d; pos >= 0 && pos < g.nrows[panel]; pos += d) {
+            int r = panel == SET_STREAM ? g_stream_order[pos] : pos;
+            if (g.rows[panel][r].kind == ROW_INFO || lv_obj_has_flag(g.rows[panel][r].row, LV_OBJ_FLAG_HIDDEN))
+                continue;
+            *row = r;
+            return true;
+        }
+        return d > 0; /* Up leaves the top row. Down stays on the last visible row. */
     } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_ENTER) {
         edit_row(panel, *row, key);
     }

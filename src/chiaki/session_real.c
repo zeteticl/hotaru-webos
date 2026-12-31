@@ -312,6 +312,10 @@ static struct {
     uint32_t last_accepted_ms; /* retained across report windows, reset by media_begin */
     int accepted_submit_gap_max;
     unsigned accepted_submit_gap_ge50, audio_skips;
+    /* Only benchmark sessions collect these, under the same lock as the window counters. */
+    bool benchmark;
+    uint64_t first_bytes;
+    unsigned stall_ms, hist[BENCH_HIST_MAX_MS + 1];
     unsigned pace_restarts; /* smoothing: stalls longer than the delay (pacer_t.restarts) */
     /* session_stats(): monotonic totals and the live window over them, for the stream menu */
     uint64_t total_frames, total_bytes;
@@ -361,6 +365,10 @@ static void video_submission_locked(bool accepted, uint32_t now) {
         int gap = delta > INT_MAX ? INT_MAX : (int)delta;
         if (gap > g_stats.accepted_submit_gap_max) g_stats.accepted_submit_gap_max = gap;
         if (gap >= 50) ++g_stats.accepted_submit_gap_ge50;
+        if (g_stats.benchmark) {
+            ++g_stats.hist[delta < BENCH_HIST_MAX_MS ? delta : BENCH_HIST_MAX_MS];
+            if (gap >= 50) g_stats.stall_ms += delta;
+        }
     }
     g_stats.last_accepted_ms = now;
     g_stats.have_accepted = true;
@@ -477,6 +485,7 @@ static bool media_begin(const stream_settings_t *stream) {
     if (!g_video_feed || !g_audio_feed) log_msg("media: feeder thread failed, decoding on the receive thread");
     if (g_lock) SDL_LockMutex(g_lock);
     memset(&g_stats, 0, sizeof(g_stats));
+    g_stats.benchmark = g_bench.active;
     g_stats.accepted_submit_gap_max = -1;
     g_stats.vbuf_max = g_stats.abuf_max_ms = -1;
     if (g_lock) SDL_UnlockMutex(g_lock);
@@ -523,6 +532,10 @@ static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, 
     startup_receive(&g_stats.startup, now, buf_size);
     g_stats.frames++;
     g_stats.bytes += buf_size;
+    /* An arrival can precede the window boundary while waiting for the lock.
+     * Count it at the start of the same window as its bytes, including early warm-up. */
+    if (g_stats.benchmark && (!g_stats.window_started || (int32_t)(now - g_stats.since_ms) < STATS_MS / 2))
+        g_stats.first_bytes += buf_size;
     g_stats.total_frames++;
     g_stats.total_bytes += buf_size;
     if (frames_lost > 0) g_stats.frames_lost += (unsigned)frames_lost;
@@ -1253,10 +1266,20 @@ bool session_start_bench(const config_host_t *host, const stream_settings_t *str
 
 bool session_bench_window(bench_window_t *out) {
     if (!out) return false;
-    *out = (bench_window_t){ 0 };
-    if (!g_bench.active || !g_session_active || !g_bench.window.id) return false;
+    if (!g_bench.active || !g_session_active || !g_bench.window.id) {
+        *out = (bench_window_t){ .tail_ms = UINT_MAX };
+        return false;
+    }
     *out = g_bench.window;
     return true;
+}
+
+bool session_bench_video_fresh(uint32_t max_age_ms) {
+    if (!g_bench.active || !g_session_active || !g_lock) return false;
+    SDL_LockMutex(g_lock);
+    bool fresh = g_stats.connected && g_stats.have_accepted && SDL_GetTicks() - g_stats.last_accepted_ms <= max_age_ms;
+    SDL_UnlockMutex(g_lock);
+    return fresh;
 }
 
 void session_stop(void) {
@@ -1357,6 +1380,8 @@ static void stats_tick(void) {
             now = SDL_GetTicks();
         }
     }
+    /* A feeder may have published a later successful submission since stats_tick began. */
+    if (g_stats.benchmark) now = SDL_GetTicks();
     session_socket_t stream = g_stats.socket_id;
     if (!g_stats.connected || !g_stats.window_started) {
         bool start = g_stats.connected;
@@ -1423,9 +1448,17 @@ static void stats_tick(void) {
                                            .skips = audio_skips,
                                            .restarts = restarts - g_bench.previous_restarts,
                                            .bytes = bytes,
+                                           .first_bytes = g_stats.first_bytes,
+                                           .second_bytes = bytes - g_stats.first_bytes,
+                                           .tail_ms = g_stats.have_accepted ? now - g_stats.last_accepted_ms : UINT_MAX,
+                                           .stall_ms = g_stats.stall_ms,
                                            .max_gap_ms = submit_gap,
                                            .delay_ms = SDL_AtomicGet(&g_av_delay_ms),
                                            .core = g_using_core };
+        memcpy(g_bench.window.hist, g_stats.hist, sizeof(g_stats.hist));
+        memset(g_stats.hist, 0, sizeof(g_stats.hist));
+        g_stats.first_bytes = 0;
+        g_stats.stall_ms = 0;
         g_bench.previous_restarts = restarts;
     }
     g_stats.video_accepted = 0;

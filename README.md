@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 0.5.7
+# Hotaru Lab X2 · 0.5.8
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -21,13 +21,15 @@ TV remote or the controller.
 
 ### Compare playback modes on a local PS5
 
-Open **Settings > Lab > Stream benchmark** to compare 8 playback modes or 64 video and
-playback combinations. Each trial reconnects to the same PIN-paired PS5. Both movement
-switches start off. Select a safe single-player scene before enabling either stick.
-For 15 seconds right and 15 seconds left in each Full run, enable **Right stick (Pan)** only.
-See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark-in-057).
-Hotaru retries the same profile if the PS5 is busy. A complete comparison suggests
-settings without applying them. Partial results stay in test order. The preview uses simulated data.
+Open **Settings > Lab > Stream benchmark**. Start with **Preset** for the three presets
+on both engines. **Preset Repeat** runs each combination three times. **Quick** tests
+8 playback combinations and **Full** tests 64 video and playback combinations.
+Each run reconnects to the same PIN-paired PS5. Both movement switches start off.
+Prepare a safe single-player scene before enabling either stick. For 15 seconds right
+then 15 seconds left, use **Right stick (Pan)** alone in Full, Preset or Preset Repeat.
+See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark).
+Complete comparisons offer three recommendations. Saving one requires confirmation.
+Partial results stay in test order. The previews use simulated data.
 
 Both Stream Health layouts show whether Hotaru has captured the controller.
 [Startup diagnostics](docs/lab-x2.md#controller-and-startup-diagnostics) can help separate
@@ -40,6 +42,8 @@ a slow handover from a gap in video delivery.
 Open **Settings > Lab**. The arrows move between the two columns. **OK** or **Cross** changes
 the selected value. Switch between Lab X and Core #54 for your next connection, adjust smoothing
 and choose the size and opacity of Stream Health. Core uses a local PIN pairing. Select Lab X for PSN.
+If the icons lag, try **UI performance > Lite** or **Minimal**. Compare redraw times
+with [UI monitor](docs/lab-x2.md#ui-performance-and-monitoring).
 
 ![Lab X2 settings showing the engine, playback, Stream Health and saved Lab X network options](screenshots/lab-x2.png)
 

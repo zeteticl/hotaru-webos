@@ -10,26 +10,37 @@
 #include "motion.h"
 #include "tap.h"
 
-#define LAB_TOP      168
-#define LAB_HELP_X   744
-#define LAB_HELP_H   248
-#define LAB_HELP_PAD 32
-#define LAB_HEAD_Y   (HOME_PANEL_Y - LAB_TOP - 30)
-#define LAB_GRID_Y   (HOME_PANEL_Y - LAB_TOP + 10)
-#define LAB_GUTTER   36
-#define LAB_W        ((HOME_PANEL_W - LAB_GUTTER) / 2)
-#define LAB_H        60
-#define LAB_GAP      11
-#define LAB_PAD      24
-#define LAB_TRACK    74
-#define LAB_KNOB     28
-#define LAB_INSET    5
-#define LAB_CHOICE_W 206
-#define LAB_IDLE_OPA 18
-#define LAB_FOCUS_MS 70
-#define LAB_TEST_H   46
+#define LAB_TOP           168
+#define LAB_HELP_X        744
+#define LAB_HELP_H        248
+#define LAB_HELP_PAD      32
+#define LAB_HEAD_Y        (HOME_PANEL_Y - LAB_TOP - 30)
+#define LAB_GRID_Y        (HOME_PANEL_Y - LAB_TOP + 10)
+#define LAB_GUTTER        36
+#define LAB_W             ((HOME_PANEL_W - LAB_GUTTER) / 2)
+#define LAB_H             60
+#define LAB_RADIUS        17
+#define LAB_GAP           11
+#define LAB_PAD           24
+#define LAB_TRACK         74
+#define LAB_KNOB          28
+#define LAB_INSET         5
+#define LAB_CHOICE_W      206
+#define LAB_IDLE_OPA      18
+#define LAB_FOCUS_MS      70
+#define LAB_LITE_FOCUS_MS 40
+#define LAB_FOOT_H        46
+#define LAB_FOOT_GAP      20
+#define LAB_TEST_W        600
+#define LAB_MODE_X        (LAB_TEST_W + LAB_FOOT_GAP)
+#define LAB_MODE_W        446
+#define LAB_MONITOR_X     (LAB_MODE_X + LAB_MODE_W + LAB_FOOT_GAP)
+#define LAB_MONITOR_W     326 /* Leave the Select and Back hints clear at the right edge. */
+#define LAB_MODE_PILL_W   156
+#define LAB_RING_W        3
+#define LAB_RING_PAD      2
 
-/* Column-major order. The last button resets both columns. */
+/* Column-major grid, then the three bottom buttons from left to right. */
 enum {
     ENGINE,
     PACING,
@@ -45,15 +56,20 @@ enum {
     VIDEO,
     UDP,
     RESTORE,
+    LAB_TEST,
+    LAB_UI_MODE,
+    LAB_UI_MONITOR,
     LAB_COUNT
 };
-#define LAB_ROWS   (LAB_COUNT / 2)
-#define LAB_TEST_Y (LAB_GRID_Y + LAB_ROWS * (LAB_H + LAB_GAP))
-enum { LAB_TEST = LAB_COUNT };
-_Static_assert(ROUTE == LAB_ROWS && LAB_COUNT % 2 == 0, "Lab needs two equal columns");
+#define LAB_ROWS   (LAB_TEST / 2)
+#define LAB_FOOT_Y (LAB_GRID_Y + LAB_ROWS * (LAB_H + LAB_GAP))
+_Static_assert(ROUTE == LAB_ROWS && LAB_TEST % 2 == 0, "Lab needs two equal columns");
+_Static_assert(LAB_TOP + LAB_FOOT_Y + LAB_FOOT_H + LAB_RING_W + LAB_RING_PAD <= 1080 - HOME_SAFE_Y,
+               "Keep bottom buttons in the safe area");
 
 static const char *const g_routes[] = { "Auto", "LAN only", "Prefer LAN", "PSN only" };
 static const char *const g_windows[] = { "Auto", "8 ms", "16 ms", "24 ms", "32 ms" };
+static const char *const g_ui_modes[] = { [UI_NORMAL] = "Normal", [UI_LITE] = "Lite", [UI_MINIMAL] = "Minimal" };
 static const struct {
     const char *name;
     const char *help;
@@ -84,8 +100,14 @@ static const struct {
                 "Request a fresh frame after a stall or three decoder rejections to help the picture recover." },
     [UDP] = { "Precise UDP drops #46",
               "Count drops at the Lab X stream socket only. Stream Health shows -- when the TV blocks this reading." },
-    [RESTORE] = { "Restore Lab defaults", "Reset both columns after confirmation. Your consoles, accounts and manual "
-                                          "stream settings stay saved." },
+    [RESTORE] = { "Restore Lab defaults", "Reset all Lab settings after confirmation, including UI performance and "
+                                          "UI monitor. Keep your pairings, accounts and manual stream settings." },
+    [LAB_TEST] = { "Stream benchmark", "Compare both engines on your local network. Choose a quick or full test, "
+                                       "or review your last results. No test starts until you press Start." },
+    [LAB_UI_MODE] = { "UI performance", "Normal keeps all effects. Lite reduces shadows and uses faster transitions. "
+                                        "Minimal switches instantly and keeps drag controls." },
+    [LAB_UI_MONITOR] = { "UI monitor", "Show UI timing, CPU and memory every 5 s on Home and Settings. "
+                                       "The monitor hides during play and writes no log." },
 };
 
 typedef struct {
@@ -95,32 +117,26 @@ typedef struct {
 
 static struct {
     lab_cell_t cell[LAB_COUNT];
-    lv_obj_t *heading, *detail, *scope, *status, *hint, *test;
+    lv_obj_t *heading, *detail, *scope, *status, *hint;
     int focus;
 } g_lab;
 
 static void lab_help(int i) {
-    if (i == LAB_TEST) {
-        lv_label_set_text_static(g_lab.hint, "OK / Cross   Open");
-        lv_label_set_text_static(g_lab.scope, "TEST MODE");
-        lv_label_set_text_static(g_lab.heading, "Stream benchmark");
-        lv_label_set_text_static(g_lab.detail,
-                                 "Compare both engines on your local network. Choose a quick or full "
-                                 "test, or review your last results. No test starts until you press Start.");
-        return;
-    }
-    const bool choice = i == ENGINE || i == ROUTE || i == REORDER;
-    const char *action = i < 0          ? "Down   Enter Lab"
-                         : i == RESTORE ? "OK / Cross   Review"
-                         : choice       ? "OK / Cross   Next value"
-                                        : "OK / Cross   Toggle";
+    const bool choice = i == ENGINE || i == ROUTE || i == REORDER || i == LAB_UI_MODE;
+    const char *action = i < 0           ? "Down   Enter Lab"
+                         : i == RESTORE  ? "OK / Cross   Review"
+                         : i == LAB_TEST ? "OK / Cross   Open"
+                         : choice        ? "OK / Cross   Next value"
+                                         : "OK / Cross   Toggle";
     lv_label_set_text_static(g_lab.hint, action);
     const bool saved = config_get()->lab.core && i >= ROUTE && i < RESTORE;
-    lv_label_set_text_static(g_lab.scope, i < 0          ? "QUICK GUIDE"
-                                          : saved        ? "SAVED FOR LAB X"
-                                          : i == RESTORE ? "BOTH COLUMNS"
-                                          : i >= ROUTE   ? "LAB X ONLY"
-                                                         : "BOTH ENGINES");
+    lv_label_set_text_static(g_lab.scope, i < 0           ? "QUICK GUIDE"
+                                          : saved         ? "SAVED FOR LAB X"
+                                          : i == RESTORE  ? "ALL LAB SETTINGS"
+                                          : i == LAB_TEST ? "TEST MODE"
+                                          : i > LAB_TEST  ? "HOME"
+                                          : i >= ROUTE    ? "LAB X ONLY"
+                                                          : "BOTH ENGINES");
     lv_label_set_text_static(g_lab.heading, i < 0 ? "Choose a setting" : g_options[i].name);
     lv_label_set_text_static(g_lab.detail, i < 0 ? "Tap a setting to change it, or move with the arrows and press OK. "
                                                    "The network settings on the right apply only to Lab X."
@@ -144,11 +160,29 @@ static void build_help(lv_obj_t *panel) {
 }
 
 static void build_cell(lv_obj_t *panel, int i, bool *flag) {
+    static const struct {
+        lv_coord_t x, w;
+    } footer[] = { { 0, LAB_TEST_W }, { LAB_MODE_X, LAB_MODE_W }, { LAB_MONITOR_X, LAB_MONITOR_W } };
+    _Static_assert(sizeof(footer) / sizeof(footer[0]) == LAB_COUNT - LAB_TEST, "One rectangle per bottom button");
     lab_cell_t *cell = &g_lab.cell[i];
     cell->flag = flag;
-    lv_obj_t *box = cell->box = ctl_rect(panel, LAB_W, LAB_H, 17, COL_FROST, LAB_IDLE_OPA);
-    lv_obj_set_pos(box, i / LAB_ROWS * (LAB_W + LAB_GUTTER), LAB_GRID_Y + (i % LAB_ROWS) * (LAB_H + LAB_GAP));
-    ctl_outline(box, 3, 2);
+    bool bottom = i >= LAB_TEST;
+    lv_coord_t x = bottom ? footer[i - LAB_TEST].x : i / LAB_ROWS * (LAB_W + LAB_GUTTER);
+    lv_coord_t y = bottom ? LAB_FOOT_Y : LAB_GRID_Y + (i % LAB_ROWS) * (LAB_H + LAB_GAP);
+    lv_coord_t w = bottom ? footer[i - LAB_TEST].w : LAB_W;
+    lv_obj_t *box = cell->box =
+        ctl_rect(panel, w, bottom ? LAB_FOOT_H : LAB_H, bottom ? R_MD : LAB_RADIUS,
+                 i == LAB_TEST ? COL_PSN_DEEP : COL_FROST, i == LAB_TEST ? LV_OPA_60 : LAB_IDLE_OPA);
+    lv_obj_set_pos(box, x, y);
+    ctl_outline(box, LAB_RING_W, LAB_RING_PAD);
+    if (i == LAB_TEST) {
+        lv_obj_t *tag = ctl_label(box, FONT_CAPTION, COL_PSN_HI, "TEST MODE");
+        lv_obj_set_style_text_letter_space(tag, 2, 0);
+        lv_obj_align(tag, LV_ALIGN_LEFT_MID, LAB_PAD, 0);
+        lv_obj_center(ctl_label(box, FONT_BODY, COL_TEXT, g_options[i].name));
+        lv_obj_align(ctl_label(box, FONT_BODY, COL_TEXT, LV_SYMBOL_RIGHT), LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
+        return;
+    }
     lv_obj_t *name = ctl_label(box, FONT_BODY, i == RESTORE ? COL_WARN : COL_TEXT, g_options[i].name);
     lv_obj_align(name, LV_ALIGN_LEFT_MID, LAB_PAD, 0);
     if (flag) {
@@ -161,7 +195,8 @@ static void build_cell(lv_obj_t *panel, int i, bool *flag) {
     } else if (i == RESTORE) {
         lv_obj_align(ctl_label(box, FONT_BODY, COL_WARN, LV_SYMBOL_REFRESH), LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
     } else {
-        lv_obj_t *pill = ctl_rect(box, LAB_CHOICE_W, 42, LV_RADIUS_CIRCLE, COL_SHADE, LV_OPA_30);
+        lv_obj_t *pill = ctl_rect(box, bottom ? LAB_MODE_PILL_W : LAB_CHOICE_W, bottom ? LAB_KNOB + 2 * LAB_INSET : 42,
+                                  LV_RADIUS_CIRCLE, COL_SHADE, LV_OPA_30);
         lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
         cell->value = ctl_label(pill, FONT_BODY, COL_PSN_HI, "");
         lv_obj_center(cell->value);
@@ -170,13 +205,14 @@ static void build_cell(lv_obj_t *panel, int i, bool *flag) {
 
 void home_lab_build(lv_obj_t *panel) {
     lab_settings_t *lab = &config_get()->lab;
-    bool *flags[LAB_COUNT] = { [PACING] = &lab->improved,         [ADAPTIVE] = &lab->adaptive,
-                               [HEALTH] = &lab->overlay,          [COMPACT] = &lab->compact,
-                               [TRANSPARENT] = &lab->transparent, [LOGGING] = &lab->logging,
-                               [FEEDBACK] = &lab->feedback,       [AUDIO] = &lab->audio_fec,
-                               [VIDEO] = &lab->recovery,          [UDP] = &lab->udp_exact };
+    bool *flags[LAB_COUNT] = { [PACING] = &lab->improved,          [ADAPTIVE] = &lab->adaptive,
+                               [HEALTH] = &lab->overlay,           [COMPACT] = &lab->compact,
+                               [TRANSPARENT] = &lab->transparent,  [LOGGING] = &lab->logging,
+                               [FEEDBACK] = &lab->feedback,        [AUDIO] = &lab->audio_fec,
+                               [VIDEO] = &lab->recovery,           [UDP] = &lab->udp_exact,
+                               [LAB_UI_MONITOR] = &lab->ui_monitor };
     lv_obj_set_y(panel, LAB_TOP);
-    lv_obj_set_height(panel, LAB_TEST_Y + LAB_TEST_H);
+    lv_obj_set_height(panel, LAB_FOOT_Y + LAB_FOOT_H);
     g_lab.focus = -1;
     build_help(panel);
     const char *const headers[] = { "PLAYBACK & MONITORING", "CONNECTION & RECOVERY" };
@@ -188,14 +224,6 @@ void home_lab_build(lv_obj_t *panel) {
     g_lab.status = ctl_label(panel, FONT_CAPTION, COL_SUBTLE, "");
     lv_obj_align(g_lab.status, LV_ALIGN_TOP_RIGHT, -3, LAB_HEAD_Y);
     for (int i = 0; i < LAB_COUNT; i++) build_cell(panel, i, flags[i]);
-    g_lab.test = ctl_rect(panel, LAB_W, LAB_TEST_H, R_MD, COL_PSN_DEEP, LV_OPA_60);
-    lv_obj_set_y(g_lab.test, LAB_TEST_Y);
-    ctl_outline(g_lab.test, 3, 2);
-    lv_obj_t *tag = ctl_label(g_lab.test, FONT_CAPTION, COL_PSN_HI, "TEST MODE");
-    lv_obj_set_style_text_letter_space(tag, 2, 0);
-    lv_obj_align(tag, LV_ALIGN_LEFT_MID, LAB_PAD, 0);
-    lv_obj_center(ctl_label(g_lab.test, FONT_BODY, COL_TEXT, "Stream benchmark"));
-    lv_obj_align(ctl_label(g_lab.test, FONT_BODY, COL_TEXT, LV_SYMBOL_RIGHT), LV_ALIGN_RIGHT_MID, -LAB_PAD, 0);
     home_lab_refresh();
 }
 
@@ -206,32 +234,43 @@ void home_lab_refresh(void) {
     lv_label_set_text_static(g_lab.cell[ENGINE].value, lab->core ? "Core #54" : "Lab X");
     lv_label_set_text_static(g_lab.cell[ROUTE].value, home_lab_route_name());
     lv_label_set_text_static(g_lab.cell[REORDER].value, g_windows[lab->reorder_ms / 8]);
+    lv_label_set_text_static(g_lab.cell[LAB_UI_MODE].value, g_ui_modes[lab->ui_mode]);
     lv_label_set_text_static(g_lab.status, lab->core ? "Saved for Lab X" : "Lab X only");
     for (int i = 0; i < LAB_COUNT; i++) {
         lab_cell_t *cell = &g_lab.cell[i];
         if (!cell->flag) continue;
         bool on = *cell->flag;
         lv_label_set_text_static(cell->value, on ? "On" : "Off");
-        bool saved = lab->core && i >= ROUTE;
+        bool saved = lab->core && i >= ROUTE && i < RESTORE;
         lv_obj_set_style_bg_color(cell->track, C(!on ? COL_DIM : saved ? COL_PSN_DEEP : COL_ACCENT), 0);
         lv_obj_set_x(cell->knob, on ? LAB_TRACK - LAB_INSET - LAB_KNOB : LAB_INSET);
     }
     lab_help(g_lab.focus);
 }
 
+static void cell_focus(int i, bool on, uint32_t ms) {
+    if (i < 0 || i >= LAB_COUNT) return;
+    lv_obj_t *box = g_lab.cell[i].box;
+    lv_opa_t bg = i == LAB_TEST ? (on ? LV_OPA_COVER : LV_OPA_60) : (on ? LV_OPA_20 : LAB_IDLE_OPA);
+    motion_to(box, MO_OUTLINE_OPA, on ? LV_OPA_COVER : LV_OPA_TRANSP, ms, 0, NULL);
+    motion_to(box, MO_BG_OPA, bg, ms, 0, NULL);
+}
+
 void home_lab_focus(int row) {
+    if (row < 0 || row >= LAB_COUNT) row = -1;
     if (g_lab.focus == row) return;
-    if (row == LAB_TEST || g_lab.focus == LAB_TEST) {
-        motion_to(g_lab.test, MO_OUTLINE_OPA, row == LAB_TEST ? LV_OPA_COVER : LV_OPA_TRANSP, LAB_FOCUS_MS, 0, NULL);
-        motion_to(g_lab.test, MO_BG_OPA, row == LAB_TEST ? LV_OPA_COVER : LV_OPA_60, LAB_FOCUS_MS, 0, NULL);
-    }
-    for (int i = 0; i < LAB_COUNT; i++) {
-        if (i != row && i != g_lab.focus) continue;
-        motion_to(g_lab.cell[i].box, MO_OUTLINE_OPA, i == row ? LV_OPA_COVER : LV_OPA_TRANSP, LAB_FOCUS_MS, 0, NULL);
-        motion_to(g_lab.cell[i].box, MO_BG_OPA, i == row ? LV_OPA_20 : LAB_IDLE_OPA, LAB_FOCUS_MS, 0, NULL);
-    }
+    int mode = config_get()->lab.ui_mode;
+    uint32_t ms = mode == UI_MINIMAL ? 0 : mode == UI_LITE ? LAB_LITE_FOCUS_MS : LAB_FOCUS_MS;
+    cell_focus(g_lab.focus, false, ms);
+    cell_focus(row, true, ms);
     g_lab.focus = row;
     lab_help(row);
+}
+
+static void apply_ui_mode(void) {
+    /* A quick OK can change the mode while a previous focus transition is still running. */
+    for (int i = 0; i < LAB_COUNT; ++i) cell_focus(i, i == g_lab.focus, 0);
+    home_ui_mode_changed();
 }
 
 static void lab_save(void) {
@@ -242,53 +281,56 @@ static void lab_save(void) {
 static void restore_lab(void *user) {
     (void)user;
     config_reset_lab();
+    apply_ui_mode();
+    lab_save();
+}
+
+static void activate(int i) {
+    if (i == LAB_TEST) {
+        ui_bench_open();
+        return;
+    }
+    if (i == RESTORE) {
+        ui_confirm_restore("Restore Lab defaults?",
+                           "Reset all Lab settings. This selects Lab X, enables logging, sets UI performance to Normal "
+                           "and turns off UI monitor. Pairings, accounts and manual stream settings stay saved.",
+                           restore_lab);
+        return;
+    }
+    lab_settings_t *lab = &config_get()->lab;
+    if (i == ENGINE) lab->core = !lab->core;
+    else if (i == ROUTE) lab->route = (lab->route + 1) % (int)(sizeof(g_routes) / sizeof(g_routes[0]));
+    else if (i == REORDER)
+        lab->reorder_ms = (lab->reorder_ms + 8) % (8 * (int)(sizeof(g_windows) / sizeof(g_windows[0])));
+    else if (i == LAB_UI_MODE) {
+        lab->ui_mode = lab->ui_mode == UI_MINIMAL ? UI_NORMAL : lab->ui_mode + 1;
+        apply_ui_mode();
+    } else *g_lab.cell[i].flag = !*g_lab.cell[i].flag;
     lab_save();
 }
 
 bool home_lab_key(int *row, uint32_t key) {
     int i = *row;
-    if (i == LAB_TEST) {
-        if (key == LV_KEY_UP) *row = LOGGING;
-        else if (key == LV_KEY_ENTER) ui_bench_open();
-        return true;
-    }
-    if (key == LV_KEY_DOWN && i == LOGGING) {
-        *row = LAB_TEST;
-        return true;
-    }
-    if (key == LV_KEY_UP) {
+    if (i < 0 || i >= LAB_COUNT) return false;
+    if (key == LV_KEY_ENTER) activate(i);
+    else if (i >= LAB_TEST) {
+        if (key == LV_KEY_UP) *row = i == LAB_TEST ? LOGGING : RESTORE;
+        else if (key == LV_KEY_RIGHT && i < LAB_COUNT - 1) ++*row;
+        else if (key == LV_KEY_LEFT && i > LAB_TEST) --*row;
+    } else if (key == LV_KEY_UP) {
         if (i % LAB_ROWS == 0) return false;
         --*row;
-    } else if (key == LV_KEY_DOWN && i % LAB_ROWS < LAB_ROWS - 1) ++*row;
-    else if (key == LV_KEY_LEFT && i >= LAB_ROWS) *row -= LAB_ROWS;
+    } else if (key == LV_KEY_DOWN) {
+        *row = i == LOGGING ? LAB_TEST : i == RESTORE ? LAB_UI_MODE : i + 1;
+    } else if (key == LV_KEY_LEFT && i >= LAB_ROWS) *row -= LAB_ROWS;
     else if (key == LV_KEY_RIGHT && i < LAB_ROWS) *row += LAB_ROWS;
-    else if (key == LV_KEY_ENTER) {
-        lab_settings_t *lab = &config_get()->lab;
-        if (i == RESTORE) {
-            ui_confirm_restore("Restore Lab defaults?",
-                               "Select Lab X, enable logging and reset both columns. Pairings, accounts and manual "
-                               "stream settings stay saved.",
-                               restore_lab);
-            return true;
-        }
-        if (i == ENGINE) lab->core = !lab->core;
-        else if (i == ROUTE) lab->route = (lab->route + 1) % (int)(sizeof(g_routes) / sizeof(g_routes[0]));
-        else if (i == REORDER)
-            lab->reorder_ms = (lab->reorder_ms + 8) % (8 * (int)(sizeof(g_windows) / sizeof(g_windows[0])));
-        else *g_lab.cell[i].flag = !*g_lab.cell[i].flag;
-        lab_save();
-    }
     return true;
 }
 
 int home_lab_tap(lv_coord_t x, lv_coord_t y) {
-    if (ui_tap_hit(g_lab.test, x, y)) {
-        ui_bench_open();
-        return LAB_TEST;
-    }
     for (int i = 0; i < LAB_COUNT; ++i) {
         if (!ui_tap_hit(g_lab.cell[i].box, x, y)) continue;
-        home_lab_key(&i, LV_KEY_ENTER); /* Restore still opens its confirmation dialog. */
+        activate(i); /* Restore still opens its confirmation dialog. */
         return i;
     }
     return -1;

@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 0.5.7
+# Hotaru Lab X2 · 0.5.8
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -21,64 +21,101 @@ Existing settings stay in place. See the [user guide](user-guide.md) for Custom 
 Changing Settings panels now applies the tint immediately. Drag the icons to scroll and
 release to snap to a panel. The Log panel lays out queued entries when opened.
 
-## Stream benchmark in 0.5.7
+## UI performance and monitoring
+
+At the bottom of **Settings > Lab**, **UI performance** starts at **Normal**.
+Try **Lite** to reduce shadows and shorten transitions, or **Minimal** to switch
+panels instantly. All three allow dragging and snapping. This setting affects menus
+independently of the stream preset and engine.
+
+**UI monitor** starts off. Enable it, then repeat the same navigation for at least
+five seconds per mode. Compare similar numbers of redraws. The overlay updates about
+every five seconds on Home and Settings, hides during play and writes no log.
+
+- **UI avg** is the mean time for iterations that redraw. **UI p95** is the 95th
+  percentile and needs at least 20 samples. **Slow >33 ms** counts slow redraws.
+  Missing readings show as **--**. Idle periods can have no redraws.
+- **LVGL incl. present** includes **SDL present**. Count presentation time only once.
+  **App tick** covers the app update. **SDL input to draw** measures the observed
+  input event to redraw in the app. Physical controller and panel latency are outside it.
+- **App CPU** uses one core as 100%. **System CPU** covers the device. **RSS** is
+  resident memory. **Zone 0** is a thermal sensor where available. Its identity and
+  the cause of a slowdown cannot be determined from a single reading.
+
+## Stream benchmark
 
 Select a local, PIN-paired PS5 on Home. Turn it on, sign in and prepare a safe
-single-player scene. Open **Settings > Lab > Stream benchmark** below Log stream
-metrics. Nothing connects until you select **Start quick test** or **Start full test**.
-Each run establishes a separate LAN session with the same PS5. No PSN fallback, wake
-request or rest-mode request is made by the test. Allow extra time for reconnects.
+single-player scene. Open **Settings > Lab > Stream benchmark**, select a mode
+and use its **Start** button. Each run establishes a separate LAN session with the
+same PS5. The test never requests PSN fallback, wake or rest mode.
 
-| Test | Video requests | Runs | Time before connection overhead |
+| Test | Video requests at 60 fps SDR | Runs | Time before connections and retries |
 |---|---|---:|---:|
-| Quick | 1080p60, H.265, 20 Mbps | 8 | about 7 min |
-| Full | 720p60 and 1080p60, H.264 and H.265, 10 and 20 Mbps | 64 | about 55 min |
+| Quick | 1080p H.265 at 20 Mbps | 8 | 6 min 44 s |
+| Full | 720p and 1080p, H.264 and H.265, 10 and 20 Mbps | 64 | 55 min 16 s |
+| Preset | 720p H.264 at 10 Mbps, 1080p H.265 at 10 or 20 Mbps | 6 | 5 min |
+| Preset Repeat | Same six profiles in three passes with rotating order | 18 | 15 min 24 s |
 
-For each video request, the two engines alternate across all combinations of improved
-frame pacing off/on and fixed 100 ms/automatic 150–200 ms smoothing. Other Lab options
-stay as configured where supported. The benchmark uses temporary settings. It never
-overwrites your chosen engine, saved stream profile or preferred connection route.
+Quick and Full alternate both engines across improved frame pacing off/on and
+fixed 100 ms/automatic 150-200 ms smoothing. Both preset tests use each engine
+with pacing #49 on and a fixed 100 ms buffer. Test profiles are temporary.
 
-**Optional movement**. Left stick (Move) and Right stick (Pan) are independent and
-start off. Games can assign different actions to these sticks. Avoid online play,
-menus and unsafe locations. For camera testing, try the right stick alone first.
-In **Full test**, enable **Right stick (Pan)** and leave **Left stick (Move)** off.
-During each 30-second measurement the right stick holds half travel to the right for
-15 seconds, then to the left for 15 seconds before returning to centre. Confirm that
-the view actually changes in your game. A stick command alone cannot verify camera movement.
+**Optional movement**. Left stick (Move) and Right stick (Pan) start off. Games
+can assign different actions to either stick. Avoid online play, menus and unsafe
+locations. Confirm the camera actually turns before trusting a motion comparison.
 
-In Quick or with Move enabled, each enabled stick centres for 0.5 s, moves left at half
-travel for 2 s, centres for 0.5 s and moves right for 2 s. The cycle repeats six times.
-The app sends no game buttons or vertical stick movement. Back or **Cancel test** ends
-the run and releases the sticks. App focus loss also cancels the test. Both switches
-reset when testing ends.
+- For Full, Preset or Preset Repeat, enable Pan alone for half travel right for
+  15 seconds, then left for 15 seconds. The command then returns to centre.
+- In Quick or with Move enabled, each enabled stick centres for 0.5 s, moves left
+  for 2 s, centres for 0.5 s and moves right for 2 s at half travel. This repeats
+  six times. The test sends no game buttons or vertical stick movement.
+- Back, **Cancel test** or losing focus cancels the test and releases the sticks.
+  Both switches reset when testing ends. If no recent decoder submission succeeds
+  within 500 ms, the control loop stops automated input and fails the run. A blocked
+  loop can delay that check. Stay nearby when using automatic movement.
 
-The first complete 10-second interval warms up playback. Three more intervals supply
-the measurements. Hotaru waits 12 seconds after disconnecting before the next run.
-A full set takes 40 seconds per run plus 12 seconds between runs, before connection
-time. If the PS5 reports Remote Play in use, Hotaru waits 12 seconds and tries the
-same profile again. A second busy response extends that wait to 24 seconds. Each
-retry starts with a fresh warm-up. A third busy response counts as one failed profile.
-Three failed profiles in a row or a console passcode request stop the test.
-Back also cancels during a retry countdown.
+A run warms up for 10 seconds and measures three 10-second windows. There is a
+12-second wait between runs. If Remote Play is busy, Hotaru retries the same
+profile after 12 seconds, then 24 seconds, warming up again each time.
+A third busy response fails the profile. Three consecutive failed profiles or a
+console passcode request end the test. Back also cancels a retry countdown.
 
-**Results** appear automatically. Left and Right change pages. Back returns to setup.
-**View last results** keeps the most recent report available until you start a new test
-or quit the app. The recommendation is advisory and never changes settings.
-A recommendation requires all 8 or 64 requested profiles with three valid windows
-each, including a matching run on both engines for every setting. Partial results
-show completed measurements and failure reasons in test order without a ranking.
+### Reading the results
 
-- Gaps/min counts intervals of at least 50 ms between successful submissions to the
-  TV's decoder, multiplied by 60 and divided by measured seconds. Fewer wins.
-- Ties favour more accepted submissions per second, then 1080p and a smaller
-  maximum gap. Exact ties keep test order. Incomplete attempts have no rank.
-- RX Mbps is received video bytes times eight divided by measured seconds and one
-  million. The requested settings and received payload can differ. Accepted fps counts
-  decoder input and may include headers. Neither figure measures displayed frames,
-  input latency or visual detail. Scene changes and varying Wi-Fi conditions can
-  influence a comparison. Verify the recommendation in a normal extended session,
-  especially if blur usually takes several minutes to appear.
+**View last results** keeps the report until you start another test or quit.
+A complete comparison requires all profiles on both engines with valid measurements.
+A gap over 500 ms, a measurement window below 50 accepted fps or over 1% rejections,
+or a long turn missing its 15-second target by over 0.5 seconds invalidates a run.
+Incomplete reports keep test order and failure reasons. They offer no recommendation.
+
+- **Gaps/min** counts gaps of at least 50 ms between successful decoder submissions,
+  times 60 divided by measured seconds. **Gap ms** sums their durations. P95 and P99
+  describe the distribution of submission intervals. **250+** means at least 250 ms.
+- **Accepted fps** counts successful decoder submissions per second and may include
+  headers. **Min fps** is the lowest rate in a measured 10-second window. Displayed
+  frames, input latency and visual detail require separate observation.
+- **RX Mbps** is received video bytes times eight divided by measured seconds and
+  one million. **Motion details** estimates traffic during each long turn. **Likely
+  motion** requires a rise over warm-up of at least 25% and 0.5 Mbps in either
+  direction. Other activity can change traffic. **Low RX** adds the duration of
+  5-second intervals below 1 Mbps. Try a detailed moving scene if variation is low.
+- **Preset Repeat** uses the middle actual run of each profile in Performance order.
+  **FPS range** is highest minus lowest accepted fps across the three runs.
+  Select **All runs** to inspect individual measurements.
+
+All goals favour fewer long gaps, less time in them, fewer rejects, restarts and skips,
+then higher minimum and average accepted fps in fixed 0.3 fps bands capped at 60.
+**Performance** then compares P99, P95 and buffer delay before resolution and maximum
+gap. **Balanced** and **Quality** first break stability ties by preferring 1080p,
+then a 10 Mbps target or the higher target respectively. Exact ties keep test order.
+The table follows Performance order even when the highlighted recommendation changes.
+
+To use a result, select a goal, choose **Apply settings**, review the changes and
+choose **Save settings**. Cancel is preselected. Saving changes the engine, video
+(including SDR), pacing and smoothing for future streams. Pairing and the saved route
+preference stay intact. Core uses LAN only. If saving fails, Hotaru restores the
+previous settings in memory. Check your choice in a normal session long enough
+to reproduce any blurring that usually takes several minutes to appear.
 
 ## Controller and startup diagnostics
 
@@ -153,7 +190,8 @@ unavailable FEC and IDR counts as n/a in the log. Pacing resets count restarts o
 
 ## One Lab screen
 
-Open **Settings > Lab** and press Down. The 14 controls and the Stream benchmark button fit on one screen. Use the arrows to move between rows
+Open **Settings > Lab** and press Down. The 14 controls fit above Stream benchmark, UI performance
+and UI monitor on one screen. Use the arrows to move between rows
 and columns. Press OK on the remote or Cross on the controller to cycle a value or toggle a switch.
 The upper card explains the selected setting. Back returns to the Lab tile.
 
@@ -161,7 +199,8 @@ The upper card explains the selected setting. Back returns to the Lab tile.
 - The right column keeps the six Lab X network and recovery preferences. With Core selected, edits
   here are saved for the next Lab X connection.
 - **Restore Lab defaults** asks for confirmation and affects both columns. It selects Lab X,
-  turns logging on and hides Stream Health. Pairings, accounts and manual stream values are preserved.
+  turns logging on, hides Stream Health, restores Normal and switches off UI monitor.
+  Pairings, accounts and manual stream values are preserved.
 
 ## A/B test
 

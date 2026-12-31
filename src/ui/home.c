@@ -309,6 +309,7 @@ static tile_t *new_tile(int sec, uint32_t top, uint32_t bottom) {
     memset(t, 0, sizeof(*t));
     t->tile = ctl_rect(g.row[sec], TILE_S, TILE_S, 30, top, LV_OPA_COVER);
     ctl_grad(t->tile, top, bottom);
+    if (config_get()->lab.ui_mode != UI_NORMAL) lv_obj_set_style_bg_grad_dir(t->tile, LV_GRAD_DIR_NONE, 0);
     lv_obj_set_style_border_width(t->tile, 2, 0);
     lv_obj_set_style_border_color(t->tile, lv_color_white(), 0);
     lv_obj_set_style_border_opa(t->tile, LV_OPA_10, 0);
@@ -423,7 +424,11 @@ static void build_settings_tiles(void) {
     }
 }
 
-static uint32_t row_move_ms(int sec) { return sec == HOME_SETTINGS ? SETTINGS_MOVE_MS : MOVE_MS; }
+static uint32_t row_move_ms(int sec) {
+    if (config_get()->lab.ui_mode == UI_MINIMAL) return 0;
+    if (config_get()->lab.ui_mode == UI_LITE) return 100;
+    return sec == HOME_SETTINGS ? SETTINGS_MOVE_MS : MOVE_MS;
+}
 
 static void layout_row(int sec, uint32_t ms) {
     int f = g.focus[sec];
@@ -440,7 +445,8 @@ static void layout_row(int sec, uint32_t ms) {
         motion_to(t->tile, MO_OPA, opa, ms * 2 / 3, 0, NULL);
         if (t->zooms) motion_to(t->art, MO_ZOOM, tile_zoom(t, s), ms, 0, NULL);
         bool ring = i == f && g.zone == HOME_ROW && g.sec == sec;
-        motion_to(t->tile, MO_OUTLINE_OPA, ring ? LV_OPA_COVER : LV_OPA_TRANSP, 160, 0, NULL);
+        motion_to(t->tile, MO_OUTLINE_OPA, ring ? LV_OPA_COVER : LV_OPA_TRANSP,
+                  config_get()->lab.ui_mode == UI_NORMAL ? 160 : 0, 0, NULL);
     }
 }
 
@@ -508,6 +514,7 @@ static void hero_state(const app_host_t *h) {
 }
 
 static void hero_set(bool anim) {
+    anim = anim && config_get()->lab.ui_mode == UI_NORMAL;
     const app_host_t *h = on_add_tile() ? NULL : focused_host();
     if (h) {
         if (h->lan && h->psn)
@@ -545,7 +552,7 @@ static void hero_set(bool anim) {
         lv_obj_add_flag(g.cards, LV_OBJ_FLAG_HIDDEN);
     }
     uint32_t ms = anim ? 420 : 0, tint = host_tint(h);
-    motion_color(g.bg, LV_STYLE_BG_COLOR, tint, ms);
+    motion_color(g.bg, LV_STYLE_BG_COLOR, config_get()->lab.ui_mode == UI_NORMAL ? tint : COL_TINT_NEUTRAL, ms);
     motion_color(g.glow, LV_STYLE_IMG_RECOLOR, tint + GLOW_LIFT, ms);
     if (anim) {
         motion_from(g.h_text, MO_TX, 36, 0, 360, 0, NULL);
@@ -918,7 +925,10 @@ static void ttl_set(bool anim, int dir) {
         lv_label_set_text(g.ttl_name, home_settings_name(f));
         lv_label_set_text(g.ttl_sub, home_settings_caption(f));
     }
-    if (anim && g.sec == HOME_SETTINGS) {
+    if (anim && config_get()->lab.ui_mode != UI_NORMAL) {
+        motion_to(g.ttl, MO_TX, 0, row_move_ms(g.sec), 0, NULL);
+        motion_to(g.ttl, MO_OPA, LV_OPA_COVER, 0, 0, NULL);
+    } else if (anim && g.sec == HOME_SETTINGS) {
         motion_to(g.ttl, MO_TX, 0, SETTINGS_MOVE_MS, 0, NULL);
         motion_from(g.ttl, MO_OPA, 0, LV_OPA_COVER, 90, 60, NULL);
     } else if (anim) {
@@ -930,7 +940,28 @@ static void ttl_set(bool anim, int dir) {
 /* Tint once. Animating the background invalidates every pixel on every frame. */
 static void show_settings(int index) {
     home_settings_show(index);
-    motion_color(g.bg, LV_STYLE_BG_COLOR, home_settings_tint(index), 0);
+    motion_color(g.bg, LV_STYLE_BG_COLOR,
+                 config_get()->lab.ui_mode == UI_NORMAL ? home_settings_tint(index) : COL_TINT_NEUTRAL, 0);
+}
+
+void home_ui_mode_changed(void) {
+    int mode = config_get()->lab.ui_mode;
+    bool normal = mode == UI_NORMAL;
+    lv_obj_set_style_bg_grad_dir(g.bg, mode == UI_MINIMAL ? LV_GRAD_DIR_NONE : LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_shadow_width(g.notice, normal ? 50 : 0, 0);
+    lv_obj_set_style_shadow_width(g.pad_dot, normal ? 12 : 0, 0);
+    lv_obj_set_style_shadow_width(g.h_dot, normal ? 14 : 0, 0);
+    for (int sec = 0; sec < SEC__N; sec++) {
+        for (int i = 0; i < g.n[sec]; i++) {
+            lv_obj_t *tile = g.tiles[sec][i].tile;
+            lv_obj_set_style_bg_grad_dir(tile, normal ? LV_GRAD_DIR_VER : LV_GRAD_DIR_NONE, 0);
+            motion_to(tile, MO_TX, 0, 0, 0, NULL);
+        }
+        layout_row(sec, 0);
+    }
+    if (g.sec == HOME_SETTINGS)
+        motion_color(g.bg, LV_STYLE_BG_COLOR, normal ? home_settings_tint(g.focus[HOME_SETTINGS]) : COL_TINT_NEUTRAL,
+                     0);
 }
 
 static void section_set(int sec, bool anim) {
@@ -944,10 +975,11 @@ static void section_set(int sec, bool anim) {
     bool cons = sec == HOME_CONSOLES;
     lv_obj_t *cons_objs[] = { g.hero, g.glow, g.art[KEY_ART_PS4], g.art[KEY_ART_PS5], g.art[KEY_ART_UNKNOWN] };
     for (size_t i = 0; i < sizeof(cons_objs) / sizeof(cons_objs[0]); i++) {
-        if (cons) lv_obj_clear_flag(cons_objs[i], LV_OBJ_FLAG_HIDDEN);
+        if (cons && (cons_objs[i] != g.glow || config_get()->lab.ui_mode == UI_NORMAL))
+            lv_obj_clear_flag(cons_objs[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(cons_objs[i], LV_OBJ_FLAG_HIDDEN);
     }
-    if (anim && cons) { /* the console row deals in from the right, one tile after the other */
+    if (anim && cons && config_get()->lab.ui_mode == UI_NORMAL) { /* deal in console tiles */
         for (int i = 0; i < g.n[sec]; i++)
             motion_from(g.tiles[sec][i].tile, MO_TX, 260 + i * 40, 0, 460, (uint32_t)i * 40, NULL);
         motion_from(g.row[sec], MO_OPA, 0, 255, 300, 0, NULL);
@@ -1434,9 +1466,11 @@ void home_app_changed(app_change_t what) {
             connecting_refresh();
             home_settings_refresh();
             break;
-        case APP_CHANGED_PROGRESS:
-            connecting_refresh();
-            home_settings_refresh();
+        case APP_CHANGED_PROGRESS: connecting_refresh(); break;
+        case APP_CHANGED_SETTINGS:
+            if (app_settings_unsaved())
+                toast("Settings could not be saved. Try again before quitting.", COL_DANGER_TEXT);
+            else home_settings_lab_changed();
             break;
         case APP_CHANGED_REG:
             topbar_refresh();
@@ -1556,8 +1590,10 @@ void home_create(lv_obj_t *parent) {
     section_set(HOME_CONSOLES, false);
     layout_row(HOME_CONSOLES, 0);
     layout_row(HOME_SETTINGS, 0);
+    if (config_get()->lab.ui_mode != UI_NORMAL) home_ui_mode_changed();
     paint();
     /* entrance: the row deals in, the hero rises */
+    if (config_get()->lab.ui_mode != UI_NORMAL) return;
     for (int i = 0; i < g.n[HOME_CONSOLES]; i++)
         motion_from(g.tiles[HOME_CONSOLES][i].tile, MO_TX, 200 + i * 60, 0, 600, (uint32_t)i * 50, NULL);
     motion_enter(g.hero, 180, 40);

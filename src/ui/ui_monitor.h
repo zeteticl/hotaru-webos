@@ -1,0 +1,25 @@
+/* ui/ui_monitor.h - optional Home and Settings performance readout.
+ *
+ * Main thread only. The panel is a passive child of Home. Measurements stay
+ * in memory and are discarded whenever Home is covered or monitoring stops.
+ */
+#ifndef HOTARU_UI_MONITOR_H
+#define HOTARU_UI_MONITOR_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <lvgl.h>
+
+/* Update visibility and the five-second window. True while collecting. */
+bool ui_monitor_tick(void);
+lv_obj_t *ui_monitor_panel(void); /* visible panel or NULL */
+
+/* Record only the time of an observed SDL key press or tap release. */
+void ui_monitor_input(void);
+
+/* One main-loop pass which actually redrew Home. Total excludes the loop
+ * sleep. Present is a subset of LVGL. presented_at is the SDL counter value
+ * when the first SDL_RenderPresent for that redraw returned. */
+void ui_monitor_redraw(double total_ms, double app_ms, double lvgl_ms, double present_ms, uint64_t presented_at);
+
+#endif

@@ -45,7 +45,9 @@ static const stream_settings_t g_presets[PRESET_CUSTOM] = {
              .adaptive = false,                                                                                        \
              .udp_exact = true,                                                                                        \
              .compact = true,                                                                                          \
-             .transparent = true }
+             .transparent = true,                                                                                      \
+             .ui_monitor = false,                                                                                      \
+             .ui_mode = UI_NORMAL }
 
 static const config_t g_defaults = { DEFAULT_CONFIG };
 static config_t g_config = { DEFAULT_CONFIG };
@@ -187,6 +189,8 @@ static void write_all(FILE *f, int omit_a, int omit_b) {
     put_int(f, "lab.udp_exact", c->lab.udp_exact);
     put_int(f, "lab.compact", c->lab.compact);
     put_int(f, "lab.transparent", c->lab.transparent);
+    put_int(f, "lab.ui_monitor", c->lab.ui_monitor);
+    put_int(f, "lab.ui_mode", c->lab.ui_mode);
     for (int i = 0; i < g_psn_count; i++) {
         const config_psn_t *p = &g_psn[i];
         char key[48];
@@ -422,6 +426,8 @@ static void apply(const char *k, const char *v, config_host_t *hosts, bool *seen
     else if (!strcmp(k, "lab.udp_exact")) get_bool(v, &g_config.lab.udp_exact);
     else if (!strcmp(k, "lab.compact")) get_bool(v, &g_config.lab.compact);
     else if (!strcmp(k, "lab.transparent")) get_bool(v, &g_config.lab.transparent);
+    else if (!strcmp(k, "lab.ui_monitor")) get_bool(v, &g_config.lab.ui_monitor);
+    else if (!strcmp(k, "lab.ui_mode")) get_int(v, UI_NORMAL, UI_MINIMAL, &g_config.lab.ui_mode);
     else if (!strncmp(k, "psn.", 4)) apply_psn(k + 4, v);
 }
 

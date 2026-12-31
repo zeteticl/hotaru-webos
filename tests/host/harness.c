@@ -31,6 +31,8 @@
 #include "input/input_internal.h"
 #include "ui/batt_notice.h"
 #include "ui/benchmark_ui.h"
+#include "ui/ui_monitor.h"
+#include "chiaki/bench_session.h"
 #include "log.h"
 #include "media/feeder.h"
 #include "media/pacer.h"
@@ -349,6 +351,7 @@ static void tap_center(lv_obj_t *obj) {
     tap((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2);
 }
 
+static lv_obj_t *find_visible_part(lv_obj_t *o, const char *txt);
 static void touch_home_tests(void) {
     bool core = config_get()->lab.core;
     contact(SDL_FINGERDOWN, 365, 75, 1);
@@ -371,6 +374,15 @@ static void touch_home_tests(void) {
     tap(365, 75);
     expect(home_section() == HOME_SETTINGS && home_index() == 0, "tapping Settings opens Stream");
     settings_redraw_tests();
+    for (int mode = UI_LITE; mode <= UI_MINIMAL; mode++) {
+        config_get()->lab.ui_mode = mode;
+        home_ui_mode_changed();
+        printf("Testing UI mode %s\n", mode == UI_LITE ? "Lite" : "Minimal");
+        settings_redraw_tests();
+    }
+    config_get()->lab.ui_mode = UI_NORMAL;
+    home_ui_mode_changed();
+    pump(600);
     shot("lab-touch-settings");
     lv_obj_t *icons = home_row(HOME_SETTINGS);
     lv_area_t before, during;
@@ -397,20 +409,20 @@ static void touch_home_tests(void) {
     tap(1155, 514);
     expect(config_get()->stream.custom, "a direct tap on Custom reveals stream controls");
     int old_rate = config_get()->stream.bitrate_kbps;
-    contact(SDL_FINGERDOWN, 840, 817, 1);
-    contact(SDL_FINGERMOTION, 980, 817, 1);
+    contact(SDL_FINGERDOWN, 840, 922, 1);
+    contact(SDL_FINGERMOTION, 980, 922, 1);
     pump(800);
     expect(config_get()->stream.bitrate_kbps == old_rate, "bitrate drag only previews until release");
     shot("lab-drag-rate");
     contact(SDL_APP_WILLENTERBACKGROUND, 0, 0, 0);
-    contact(SDL_FINGERUP, 980, 817, 1);
+    contact(SDL_FINGERUP, 980, 922, 1);
     pump(100);
     expect(config_get()->stream.bitrate_kbps == old_rate, "backgrounding cancels a bitrate drag");
-    slide(840, 817, 1360, 817);
+    slide(840, 922, 1360, 922);
     expect(config_get()->stream.bitrate_kbps == 50000, "dragging past the right endpoint selects 50 Mbps");
-    slide(900, 817, 500, 817);
+    slide(900, 922, 500, 922);
     expect(config_get()->stream.bitrate_kbps == 2000, "dragging past the left endpoint selects 2 Mbps");
-    tap(1000, 817);
+    tap(1000, 922);
     expect(config_get()->stream.bitrate_kbps > 2000 && config_get()->stream.bitrate_kbps < 50000 &&
                config_get()->stream.bitrate_kbps != 10000,
            "tap on the bitrate track selects a new value");
@@ -424,6 +436,32 @@ static void touch_home_tests(void) {
     expect(home_index() == 0 && home_zone() == HOME_ROW, "one reverse drag returns from Lab to Stream");
     tap(1714, 250);
     expect(home_index() == 5, "tapping Lab selects the last settings tile");
+    tap(940, 998);
+    expect(config_get()->lab.ui_mode == UI_LITE, "Lab enables Lite with one tap");
+    shot("lab-lite");
+    tap(940, 998);
+    expect(config_get()->lab.ui_mode == UI_MINIMAL, "Lab enables Minimal");
+    slide(220, 250, 880, 250);
+    expect(home_index() == 0, "Minimal still tracks and snaps icon drags");
+    shot("lab-minimal");
+    slide(1010, 250, 350, 250);
+    tap(940, 998);
+    tap(1340, 998);
+    expect(config_get()->lab.ui_mode == UI_NORMAL && ui_monitor_tick() && ui_monitor_panel(),
+           "Normal and UI monitor are independent");
+    for (int i = 0; i < 20; i++) ui_monitor_redraw(i == 19 ? 40 : 10, 1, 8, 2, SDL_GetPerformanceCounter());
+    pump(5010);
+    ui_monitor_tick();
+    expect(find_visible_part(home_root(), "UI avg 11.5 ms") && find_visible_part(home_root(), "UI p95 10.0 ms") &&
+               find_visible_part(home_root(), "Slow >33 ms 1"),
+           "UI monitor summarises 20 redrawn frames");
+    shot("lab-ui-monitor");
+    pump(5010);
+    ui_monitor_tick();
+    expect(find_visible_part(home_root(), "Idle") && find_visible_part(home_root(), "UI p95 --"),
+           "an idle UI is not reported as dropped frames");
+    tap(1340, 998);
+    expect(!ui_monitor_tick() && !ui_monitor_panel(), "monitor disappears when disabled");
     contact(SDL_FINGERDOWN, 500, 508, 1);
     contact(SDL_MOUSEBUTTONDOWN, 500, 508, 1);
     contact(SDL_FINGERUP, 500, 508, 1);
@@ -437,6 +475,23 @@ static void touch_home_tests(void) {
     expect(config_stream_preset(false) == PRESET_HIGH && config_get()->lab.core != core,
            "touching High quality keeps the selected engine");
     shot("lab-preset-engine");
+    bool safe = true;
+    const int delay[] = { 0, 80, 180 };
+    for (unsigned j = 0; j < 3; ++j) {
+        tap(996, 514);
+        contact(SDL_FINGERDOWN, 1180, 718, 1);
+        contact(SDL_FINGERUP, 1180, 718, 1);
+        pump(delay[j]);
+        tap(1180, 718);
+        safe =
+            safe && config_get()->lab.adaptive && !config_get()->stream.hdr && config_get()->stream.codec == CODEC_H265;
+    }
+    expect(safe, "two taps on Auto at 0, 80 and 180 ms keep H.265 SDR");
+    tap(700, 718);
+    expect(!config_get()->lab.adaptive && config_get()->stream.smooth_ms == 0 &&
+               find_visible_part(lv_scr_act(), "Frame pacing #49 inactive"),
+           "manual Off explains why #49 is currently inactive");
+    shot("lab-timing-off");
     tap(1180, 718);
     expect(config_get()->lab.adaptive && config_stream_preset(false) == PRESET_CUSTOM && home_stream_row_visible(3),
            "tapping Auto shows Custom with the bitrate control");
@@ -1702,6 +1757,207 @@ static void test_startup_trace(void) {
            "the startup trace emits 60 seconds once, excluding the end boundary");
 }
 
+static void test_bench_faults(void) {
+    const bench_state_t *s = app_bench_state();
+    ui_bench_open();
+    tap(1180, 275);
+    tap(1370, 660);
+    ui_bench_key(LV_KEY_DOWN);
+    SDL_Event event = { .type = SDL_WINDOWEVENT };
+    event.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    ui_bench_lifecycle(&event);
+    ui_bench_key(LV_KEY_ENTER);
+    ui_bench_tap(280, 970);
+    expect(!app_bench_running() && !bench_pan_enabled(), "focus loss disarms a queued Start and later taps");
+    event.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    ui_bench_lifecycle(&event);
+    tap(1370, 660);
+    ui_bench_tap(280, 970);
+    bench_advance(3000);
+    bench_advance(10000);
+    bool turning = bench_sticks(0, 16384);
+    event.type = SDL_APP_WILLENTERBACKGROUND;
+    ui_bench_lifecycle(&event);
+    expect(turning && !app_bench_running() && bench_sticks(0, 0) && !bench_pan_enabled(),
+           "backgrounding releases a live Pan and ends the test");
+    event.type = SDL_APP_DIDENTERFOREGROUND;
+    ui_bench_lifecycle(&event);
+    ui_bench_back();
+    ui_bench_back();
+    const char *faults[] = { "stale", "mid", "tail" };
+    for (int i = 0; i < 3; i++) {
+        setenv("HOTARU_SIM_BENCH_FAULT", faults[i], 1);
+        bench_pan_set(i != 2);
+        bool ok = app_bench_start_mode(BENCH_MODE_PRESET);
+        bench_advance(3000);
+        bench_advance(10000);
+        if (i == 1) {
+            bench_advance(1500);
+            ok = ok && bench_sticks(0, 16384);
+            bench_advance(1);
+        }
+        if (i == 2)
+            for (int w = 0; w < 3; w++) bench_advance(10000);
+        expect(ok && s->phase == BENCH_PAUSE && s->done == 1 && !s->passed &&
+                   s->row[0].motion == BENCH_MOTION_STALLED && s->row[0].result == BENCH_FAILED && bench_sticks(0, 0) &&
+                   !session_active_host() && !session_bench_video_fresh(500),
+               i == 0   ? "a stale warm-up never starts Pan"
+               : i == 1 ? "Pan releases 501 ms after the last submission"
+                        : "nine seconds of final rejections cannot win even without Pan");
+        app_bench_cancel();
+        expect(!app_bench_apply(BENCH_PERFORMANCE), "partial results cannot be applied");
+    }
+    unsetenv("HOTARU_SIM_BENCH_FAULT");
+}
+
+static void test_preset_report(void) {
+    const bench_state_t *s = app_bench_state();
+    config_t before = *config_get();
+    ui_bench_open();
+    for (int repeat = 0; repeat <= 1; repeat++) {
+        int n = repeat ? 18 : 6;
+        if (!repeat) setenv("HOTARU_SIM_BENCH_FAULT", "quiet", 1);
+        else setenv("HOTARU_SIM_BENCH_FAULT", "motion", 1);
+        tap(repeat ? 1617 : 1180, 275);
+        tap(1370, 660);
+        bench_shot(repeat ? "lab-bench-repeat" : "lab-bench-preset");
+        ui_bench_tap(280, 970);
+        bool ok = s->count == n && app_bench_running();
+        for (int i = 0; i < n && ok; i++) {
+            bench_advance(3000);
+            bench_advance(10000);
+            ok = bench_sticks(0, 16384);
+            for (int h = 1; h <= 6; h++) {
+                bench_advance(5000);
+                ok = ok && bench_sticks(0, h < 3 ? 16384 : h < 6 ? -16384 : 0);
+            }
+            const bench_row_t *r = &s->row[i];
+            ok = ok && r->right_ms == 15000 && r->left_ms == 15000 && r->min_fps == 60 && r->p95_ms == 17 &&
+                 r->p99_ms == 17 && r->motion == (repeat ? BENCH_MOTION_LIKELY : BENCH_MOTION_LOW) &&
+                 r->low_ms == (repeat ? 0u : 30000u) && r->warm_mbps == (repeat ? 2.0 : 0.5) &&
+                 r->right_mbps == (repeat ? 4.0 : 0.5) && r->right_mbps == r->left_mbps && r->improved &&
+                 !r->adaptive && r->stream.smooth_ms == 100;
+            if (i + 1 < n) bench_advance(BENCH_PAUSE_MS);
+        }
+        pump(550);
+        expect(ok && bench_comparison_ready(s) && !memcmp(&before, config_get(), sizeof(before)),
+               repeat ? "18 interleaved runs leave settings unchanged"
+                      : "six preset comparisons count quiet traffic and 15 s per turn");
+        if (!ok || !bench_comparison_ready(s)) {
+            app_bench_cancel();
+            unsetenv("HOTARU_SIM_BENCH_FAULT");
+            return;
+        }
+        int balanced = bench_recommend(s, BENCH_BALANCED), quality = bench_recommend(s, BENCH_QUALITY);
+        expect(balanced >= 0 && quality >= 0 && s->row[balanced].stream.height == 1080 &&
+                   s->row[balanced].stream.bitrate_kbps == 10000 && s->row[quality].stream.bitrate_kbps == 20000 &&
+                   s->row[quality].stream.height == 1080,
+               "goal preferences break performance ties without changing settings");
+        bench_state_t copy = *s;
+        copy.row[0].min_fps = 42;
+        expect(bench_recommend(&copy, BENCH_PERFORMANCE) < 0, "a low minimum invalidates the comparison");
+        copy = *s;
+        copy.row[0].rejects = 540;
+        expect(!bench_comparison_ready(&copy), "excess decoder rejections prevent a recommendation");
+        copy = *s;
+        copy.row[0].accepted_fps = NAN;
+        expect(!bench_comparison_ready(&copy), "non-finite measurements cannot be recommended");
+        if (repeat) {
+            expect(find_visible_text(lv_layer_top(), "FPS range") && bench_spread(s, 0) == 0,
+                   "Repeat shows the three-run spread and median table");
+            bench_shot("lab-bench-medians");
+            tap(1200, 970);
+            expect(find_visible_text(lv_layer_top(), "Page 1 / 3"), "All runs expands to 18 measurements");
+            tap(1200, 970);
+            copy = *s;
+            int repetitions = 0;
+            for (int j = 0; j < 18; j++)
+                if (copy.row[j].stream.bitrate_kbps == 20000 && !copy.row[j].core)
+                    copy.row[j].accepted_fps = 60 - repetitions++;
+            expect(repetitions == 3 && bench_spread(&copy, 4) == 2 && bench_recommend(&copy, BENCH_QUALITY) >= 0 &&
+                       copy.row[bench_recommend(&copy, BENCH_QUALITY)].core,
+                   "the median run prevents one lucky result winning");
+        }
+        tap(980, 970);
+        expect(find_visible_text(lv_layer_top(), "Motion details") &&
+                   find_visible_text(lv_layer_top(), repeat ? "Likely motion" : "Low variation"),
+               "motion details distinguishes a rise in payload from a flat scene");
+        bench_shot(repeat ? "lab-bench-motion-repeat" : "lab-bench-motion");
+        key(SDLK_ESCAPE);
+        tap(1630, 100);
+        bench_shot(repeat ? "lab-bench-quality" : "lab-bench-preset-results");
+        contact(SDL_FINGERDOWN, 1230, 725, 1);
+        ui_bench_tap(1420, 970);
+        contact(SDL_FINGERUP, 1230, 725, 1);
+        pump(300);
+        expect(!memcmp(config_get(), &before, sizeof(before)) && find_visible_text(lv_layer_top(), "Apply settings?"),
+               "a finger already down cannot confirm a new Apply prompt");
+        bench_shot("lab-bench-confirm");
+        key(SDLK_RETURN);
+        expect(!memcmp(config_get(), &before, sizeof(before)) && !find_visible_text(lv_layer_top(), "Apply settings?"),
+               "Cancel is the default on the confirmation page");
+        if (!repeat) {
+            tap(1695, 970);
+            continue;
+        }
+        tap(1420, 970);
+        char tmp[640];
+        bool blocked = block_save(tmp, sizeof(tmp));
+        if (blocked) {
+            tap(1230, 725);
+            expect(!memcmp(config_get(), &before, sizeof(before)) &&
+                       find_visible_part(lv_layer_top(), "Could not save"),
+                   "failed Apply rolls back the entire selection");
+            bench_shot("lab-bench-save-error");
+            expect(rmdir(tmp) == 0, "unblock test settings");
+        } else expect(false, "the isolated settings path can be blocked");
+        key(SDLK_RIGHT);
+        key(SDLK_RETURN);
+        expect(config_get()->stream.bitrate_kbps == 20000 && config_get()->stream.height == 1080 &&
+                   config_get()->lab.core == s->row[quality].core && config_get()->lab.route == before.lab.route &&
+                   config_host(0) && config_host(0)->prefer_psn && find_visible_part(lv_layer_top(), "Quality saved."),
+               "confirmed Quality updates engine, pacing and video only");
+        key(SDLK_ESCAPE);
+        key(SDLK_ESCAPE);
+    }
+}
+
+static void test_save_retry(void) {
+    char tmp[640];
+    config_select_stream_preset(PRESET_BALANCED, false);
+    config_get()->lab.core = false;
+    expect(config_save(), "seed settings before transient write failure");
+    bool blocked = block_save(tmp, sizeof(tmp));
+    if (!blocked) {
+        expect(false, "isolate transient failure");
+        return;
+    }
+    config_select_stream_preset(PRESET_HIGH, false);
+    config_get()->lab.core = true;
+    config_get()->lab.ui_mode = UI_LITE;
+    config_get()->lab.ui_monitor = true;
+    app_settings_changed();
+    pump(1200);
+    expect(rmdir(tmp) == 0, "test storage recovered");
+    pump(4000);
+    expect(config_load() && config_stream_preset(false) == PRESET_HIGH && config_get()->lab.core &&
+               config_get()->lab.ui_mode == UI_LITE && config_get()->lab.ui_monitor && config_host(0) &&
+               config_host(0)->prefer_psn,
+           "retry persists High quality, Core and UI preferences without losing the pairing");
+    if (!block_save(tmp, sizeof(tmp))) {
+        expect(false, "isolate persistent failure");
+        return;
+    }
+    config_select_stream_preset(PRESET_BALANCED, false);
+    app_settings_changed();
+    pump(8500);
+    expect(app_settings_unsaved(), "persistent failure is reported after three bounded retries");
+    expect(rmdir(tmp) == 0, "restore test storage before exit");
+    app_quit();
+    expect(config_load() && config_stream_preset(false) == PRESET_BALANCED && !app_settings_unsaved(),
+           "quitting retries a pending edit even after the timer budget was exhausted");
+}
+
 static void test_benchmark(void) {
     test_startup_trace();
     /* Independent test data. No codec or engine gets a built-in advantage. */
@@ -1710,12 +1966,14 @@ static void test_benchmark(void) {
     for (int i = 1; i < 8; ++i) {
         bench_profile(i, false, &ranked.row[i]);
         ranked.row[i].result = BENCH_OK;
+        ranked.row[i].gaps = 1;
         ranked.row[i].gaps_min = 2;
         ranked.row[i].accepted_fps = 59.5;
         ranked.row[i].max_gap_ms = 72;
     }
     ranked.row[1].result = BENCH_FAILED;
     ranked.row[1].gaps_min = 0;
+    ranked.row[2].gaps = 2;
     ranked.row[2].gaps_min = 4;
     ranked.row[2].accepted_fps = 60;
     ranked.row[3].stream.height = 720;
@@ -1725,12 +1983,32 @@ static void test_benchmark(void) {
     expect(bench_rank_rows(&ranked, order) == 7 && !memcmp(order, expected, sizeof(expected)),
            "the result page sorts by gaps, decoder input, resolution and longest gap, keeping ties stable and failures "
            "last");
+    ranked.row[7].gaps = 0;
     ranked.row[7].gaps_min = 0;
     ranked.row[6].result = BENCH_CANCELLED;
     expect(bench_rank_rows(&ranked, order) == 7 && order[0] == 7 && order[5] == 1 && order[6] == 6,
            "a new lowest gap rate changes the top recommendation, cancelled attempts are excluded");
     expect(BENCH_COUNT == 64 && bench_matrix(true, NULL), "Full covers all 64 distinct video, engine and timing modes");
     expect(bench_matrix(false, NULL), "Quick covers all eight 1080p60 H.265 20 Mbps combinations");
+    bench_state_t near = { .count = 2 };
+    for (int i = 0; i < 2; i++) {
+        bench_row_t *r = &near.row[i];
+        r->result = BENCH_OK;
+        r->stream.height = i ? 1080 : 720;
+        r->sample_ms = i ? 30013 : 30009;
+        r->accepted_fps = 1804000.0 / r->sample_ms;
+        r->min_fps = 59.95;
+        r->max_gap_ms = 20;
+    }
+    expect(bench_rank_rows(&near, order) == 2 && order[0] == 1,
+           "a four ms window difference cannot put 720p above an equally stable 1080p");
+    near.row[0].gaps = near.row[1].gaps = 1;
+    near.row[0].stall_ms = 80;
+    near.row[1].stall_ms = 120;
+    near.row[0].gaps_min = 2.0;
+    near.row[1].gaps_min = 1.99967;
+    expect(bench_rank_rows(&near, order) == 2 && order[0] == 0,
+           "stall duration decides equal gap counts before rounded rates");
     /* Run last, after the empty-list tests, so large clock jumps cannot expire their discovery fixtures. */
     config_psn_t account = { .linked = true, .account_id = { 0xd3, 0x55 }, .access_token = "simulated" };
     config_host_t local = { .nickname = "Test PS5",
@@ -1812,7 +2090,7 @@ static void test_benchmark(void) {
     tap(1695, 970);
 
     const bench_state_t *s = app_bench_state();
-    tap(1370, 275);         /* Full */
+    tap(745, 275);          /* Full */
     tap(1370, 660);         /* Pan only */
     ui_bench_tap(280, 970); /* Avoid the tap helper's 600 ms clock advance. */
     bench_advance(3000);
@@ -2244,11 +2522,10 @@ int main(int argc, char **argv) {
     key(SDLK_RIGHT); /* -> Custom */
     expect(st->custom && home_stream_row_visible(1) && home_stream_row_visible(3),
            "RIGHT again reaches Custom, which shows Quality and Bitrate");
-    key(SDLK_DOWN);
+    for (int j = 0; j < 3; ++j) key(SDLK_DOWN);
     key(SDLK_LEFT);
     expect(home_item() == 1 && st->fps == 30 && st->height == 1080, "LEFT on Quality drops to 1080p30");
     key(SDLK_RIGHT);
-    key(SDLK_DOWN);
     key(SDLK_DOWN);
     key(SDLK_LEFT);
     for (int i = 0; i < 25 && st->bitrate_kbps != 19000; i++) pump(20); /* a loaded runner drains the key late */
@@ -2265,6 +2542,7 @@ int main(int argc, char **argv) {
            "a held key speeds the bitrate up (1, then 2, then 5 Mbps a step), both ways");
     shot("settings-custom");
     home_check("lab-preset-custom");
+    key(SDLK_UP);
     key(SDLK_UP);
     key(SDLK_UP);
     key(SDLK_UP);
@@ -2294,6 +2572,10 @@ int main(int argc, char **argv) {
     key(SDLK_RIGHT);
     key(SDLK_DOWN);
     bool r0 = config_get()->input.rumble;
+    config_get()->input.rumble = !r0; /* the stream menu has changed it */
+    home_settings_refresh();
+    key(r0 ? SDLK_RIGHT : SDLK_LEFT);
+    expect(config_get()->input.rumble == r0, "one key changes Feedback after a stream menu edit");
     pad_btn(0x131);
     bool flipped = config_get()->input.rumble == !r0;
     key(SDLK_LEFT);
@@ -2349,6 +2631,15 @@ int main(int argc, char **argv) {
         const char *first = strstr(lines, "ring entry 010"), *last = strstr(lines, "ring entry 249");
         expect(first && last && first < last && !strstr(lines, "ring entry 009"),
                "opening Log shows the latest 240 queued lines in order");
+        int h =
+            lv_font_get_line_height(lv_obj_get_style_text_font(label, 0)) + lv_obj_get_style_text_line_space(label, 0);
+        lv_obj_scroll_to_y(log, 90 * h, LV_ANIM_OFF);
+        pump(250);
+        int read_y = lv_obj_get_scroll_y(log);
+        for (int j = 250; j < 255; ++j) log_event(LOG_INFO, "TEST", "ring entry %03d", j);
+        pump(300);
+        expect(lv_obj_get_scroll_y(log) == read_y - 5 * h,
+               "a full log keeps the same entry in view after five evictions");
         key(SDLK_RIGHT);
         pump(300);
     }
@@ -2456,7 +2747,11 @@ int main(int argc, char **argv) {
         home_check("lab-logging");
         key(SDLK_RIGHT);
         key(SDLK_DOWN);
-        expect(home_item() == 13 && lab->overlay && !lab->logging, "Last row stops before opening the restore prompt");
+        expect(home_item() == 15 && lab->overlay && !lab->logging, "Down from Restore selects UI performance");
+        key(SDLK_RIGHT);
+        expect(home_item() == 16, "Right selects UI monitor");
+        key(SDLK_UP);
+        expect(home_item() == 13, "Up returns to Restore without changing settings");
         home_check("lab-defaults");
         pad_btn(0x131);
         pump(550);
@@ -4579,6 +4874,12 @@ int main(int argc, char **argv) {
     expect(!app_update_version()[0], "an older release is no update");
 
     test_benchmark();
+    app_select(0);
+    pump(600);
+    test_bench_faults();
+    test_preset_report();
+    unsetenv("HOTARU_SIM_BENCH_FAULT");
+    test_save_retry();
     printf("== %d failure(s)\n", g_fail);
     return g_fail ? 1 : 0;
 }

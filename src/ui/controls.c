@@ -8,6 +8,12 @@
 #include <string.h>
 
 #include "motion.h"
+#include "../config/config.h"
+
+static unsigned control_ms(unsigned normal) {
+    if (config_get()->lab.ui_mode == UI_MINIMAL) return 0;
+    return config_get()->lab.ui_mode == UI_LITE ? 100 : normal;
+}
 
 /* ---------- plain objects ---------- */
 
@@ -235,7 +241,7 @@ void ctl_seg_create(ctl_seg_t *s, lv_obj_t *parent, const char *const *opts, int
 void ctl_seg_select(ctl_seg_t *s, int sel) {
     if (sel < 0 || sel >= s->n || sel == s->sel) return;
     s->sel = sel;
-    motion_to(s->pill, MO_X, SEG_PAD + sel * s->seg_w, 340, 0, motion_spring);
+    motion_to(s->pill, MO_X, SEG_PAD + sel * s->seg_w, control_ms(340), 0, motion_spring);
     seg_paint(s);
 }
 
@@ -278,7 +284,7 @@ void ctl_meter_set(ctl_meter_t *m, int val) {
     if (val == m->val) return;
     m->val = val;
     meter_text(m);
-    motion_to(m->fill, MO_W, (val - m->min) * m->w / (m->max - m->min), 260, 0, NULL);
+    motion_to(m->fill, MO_W, (val - m->min) * m->w / (m->max - m->min), control_ms(260), 0, NULL);
 }
 
 void ctl_meter_focus(ctl_meter_t *m, bool on) {
@@ -304,8 +310,8 @@ void ctl_toggle_create(ctl_toggle_t *t, lv_obj_t *parent, bool val) {
 
 void ctl_toggle_set(ctl_toggle_t *t, bool val) {
     t->val = val;
-    motion_to(t->knob, MO_X, val ? TGL_W - TGL_K - 6 : 6, 360, 0, motion_spring);
-    motion_to(t->on, MO_BG_OPA, val ? LV_OPA_COVER : LV_OPA_TRANSP, 220, 0, NULL);
+    motion_to(t->knob, MO_X, val ? TGL_W - TGL_K - 6 : 6, control_ms(360), 0, motion_spring);
+    motion_to(t->on, MO_BG_OPA, val ? LV_OPA_COVER : LV_OPA_TRANSP, control_ms(220), 0, NULL);
 }
 
 /* ---------- pop-up menu ---------- */
@@ -372,7 +378,7 @@ void ctl_menu_open(ctl_menu_t *m, lv_obj_t *parent, const lv_area_t *anchor, boo
     if (x + MENU_W > LV_HOR_RES - SP_XL) x = LV_HOR_RES - SP_XL - MENU_W;
     lv_obj_set_pos(m->card, x, y);
     motion_from(m->card, MO_OPA, 0, 255, 180, 0, NULL);
-    motion_from(m->card, MO_TY, up ? 18 : -18, 0, 260, 0, NULL);
+    motion_from(m->card, MO_TY, up ? 18 : -18, 0, control_ms(260), 0, NULL);
     menu_paint(m);
 }
 
@@ -509,7 +515,7 @@ bool ctl_numpad_move(ctl_numpad_t *p, uint32_t k) {
 }
 
 char ctl_numpad_press(ctl_numpad_t *p) {
-    motion_from(p->key[p->sel], MO_GROW, -6, 8, 260, 0, motion_spring);
+    motion_from(p->key[p->sel], MO_GROW, -6, 8, control_ms(260), 0, motion_spring);
     return g_np_chars[p->sel];
 }
 

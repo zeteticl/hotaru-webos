@@ -21,4 +21,5 @@ static inline bool ui_tap_hit(lv_obj_t *o, lv_coord_t x, lv_coord_t y) {
 }
 
 void ui_tap_event(const SDL_Event *event);
+void ui_tap_cancel(void); /* invalidate a press when its controls have been replaced */
 #endif

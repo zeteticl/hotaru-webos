@@ -9,6 +9,7 @@
 #define HOTARU_DISPLAY_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <lvgl.h>
 
 /* SDL video + fullscreen window + renderer + LVGL driver; call after lv_init() */
@@ -35,5 +36,11 @@ void display_set_repaint(bool on);
 
 /* frames presented and pixels redrawn since the last call (probe mode's frame line) */
 void display_take_stats(unsigned *frames, unsigned long *pixels);
+
+/* Bracket one lv_timer_handler() on the main thread. Ignore refreshes confined to
+ * the statistics panel. Return the first UI presentation's completion timestamp
+ * in SDL counter ticks, or zero for an idle pass. Does not reset probe totals. */
+void display_timing_begin(lv_obj_t *panel);
+uint64_t display_timing_end(double *present_ms);
 
 #endif

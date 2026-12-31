@@ -1,14 +1,23 @@
 /* chiaki/bench_session.h - explicit LAN-only profile and most recent completed decoder interval. */
 #pragma once
 #include "../config/config.h"
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+enum { BENCH_HIST_MAX_MS = 250 };
 typedef struct {
     unsigned id, ms, frames, accepted, gaps, rejects, skips, restarts;
     uint64_t bytes;
     int max_gap_ms, delay_ms;
     bool core;
+    unsigned tail_ms;                     /* age of the last successful NDL submission, UINT_MAX if none this session */
+    unsigned stall_ms;                    /* sum of completed gaps >= 50 ms, without histogram clipping */
+    unsigned hist[BENCH_HIST_MAX_MS + 1]; /* successful submission intervals in ms, last bin includes longer gaps */
+    uint64_t first_bytes, second_bytes;   /* received video in the first 5 s and the rest of this interval */
 } bench_window_t;
 bool session_start_bench(const config_host_t *host, const stream_settings_t *stream, const lab_settings_t *lab);
 bool session_bench_window(bench_window_t *out); /* current session only. Counters are per interval, first id is 1 */
-bool session_bench_available(void);             /* both engines present and H.265-capable. True in simulated tests */
+/* Main thread. False outside a connected benchmark or before its first successful NDL submission. */
+bool session_bench_video_fresh(uint32_t max_age_ms);
+bool session_bench_available(void); /* both engines present and H.265-capable. True in simulated tests */

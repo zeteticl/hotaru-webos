@@ -29,6 +29,7 @@
 #define TITLE_Y    35
 #define MODES_Y    132
 #define MODE_H     186
+#define MODE_W     ((AREA_W - (BENCH_MODE_COUNT - 1) * SP_XL) / BENCH_MODE_COUNT)
 #define PAIR_Y     346
 #define TIMELINE_Y 452
 #define STICKS_Y   549
@@ -65,10 +66,12 @@
 #define RX_X      1540
 #define FPS_BAR_W 136
 
-typedef enum { CLOSED, SETUP, PROGRESS, REPORT } view_t;
+typedef enum { CLOSED, SETUP, PROGRESS, REPORT, DETAILS, CONFIRM } view_t;
 typedef enum {
     A_QUICK,
     A_FULL,
+    A_PRESET,
+    A_REPEAT,
     A_MOVE,
     A_PAN,
     A_START,
@@ -76,6 +79,14 @@ typedef enum {
     A_EXIT,
     A_PREVIOUS,
     A_NEXT,
+    A_PERFORMANCE,
+    A_BALANCED,
+    A_QUALITY,
+    A_DETAILS,
+    A_SUMMARY,
+    A_APPLY,
+    A_DISMISS,
+    A_SAVE,
     A_CANCEL,
     A_ACTIONS
 } action_t;
@@ -83,18 +94,22 @@ typedef enum {
 static struct {
     view_t view;
     action_t focus;
-    bool full, used_move, used_pan;
+    bench_mode_t mode;
+    bench_goal_t goal;
+    bool used_move, used_pan, summary;
+    int saved, recommendation, median[6];
     bool standby, comparable;
     int page, rows, order[BENCH_COUNT];
     bench_phase_t phase;
     int index;
     unsigned seconds, retry;
     struct {
-        lv_obj_t *root, *panel, *action[A_ACTIONS], *radio[2], *state[2], *start, *message;
+        lv_obj_t *root, *panel, *action[A_ACTIONS], *radio[BENCH_MODE_COUNT], *state[2], *start, *message;
+        lv_obj_t *pacing, *smooth, *sweep;
         lv_obj_t *phase, *profile, *motion, *fill;
         ctl_toggle_t stick[2];
     } w;
-} g;
+} g = { .saved = -1 };
 
 static lv_obj_t *label(lv_obj_t *parent, int x, int y, const lv_font_t *font, uint32_t color, const char *text) {
     lv_obj_t *o = ctl_label(parent, font, color, text);
@@ -109,6 +124,7 @@ static lv_obj_t *eyebrow(lv_obj_t *parent, int x, int y, const char *text) {
 }
 
 static void reset_view(view_t view) {
+    ui_tap_cancel();
     if (g.w.root) lv_obj_del(g.w.root);
     memset(&g.w, 0, sizeof(g.w));
     g.view = view;
@@ -135,7 +151,7 @@ static lv_obj_t *control(action_t id, int x, int y, int w, int h, uint32_t color
 }
 
 static lv_obj_t *button(action_t id, int x, int y, int w, const char *text) {
-    bool primary = id == A_START;
+    bool primary = id == A_START || id == A_APPLY || id == A_SAVE;
     lv_obj_t *box = control(id, x, y, w, BTN_H, primary ? COL_ACCENT : COL_TRACK, LV_OPA_COVER);
     lv_obj_t *title = ctl_label(box, FONT_BODY, id == A_CANCEL ? COL_DANGER_TEXT : COL_TEXT, text);
     lv_obj_center(title);
@@ -150,37 +166,51 @@ static void focus(action_t id) {
     motion_to(g.w.action[id], MO_OUTLINE_OPA, LV_OPA_COVER, FOCUS_MS, 0, NULL);
 }
 
+static const char *const mode_name[BENCH_MODE_COUNT] = { "Quick", "Full", "Preset", "Preset Repeat" };
+static const char *const goal_name[BENCH_GOAL_COUNT] = { "Performance", "Balanced", "Quality" };
+
 static void mode_card(int i) {
-    lv_obj_t *o = control(i ? A_FULL : A_QUICK, i ? SECOND_X : 0, MODES_Y, HALF_W, MODE_H, COL_TRACK, LV_OPA_COVER);
+    static const char *const first[] = { "1080p60 H.265 at 20 Mbps", "720p60 or 1080p60 at 10 / 20 Mbps",
+                                         "720p H.264 at 10 Mbps", "Six profiles, three passes" };
+    static const char *const second[] = { "Eight playback combinations", "H.264 and H.265 on each engine",
+                                          "1080p H.265 at 10 or 20 Mbps", "Median runs and fps ranges" };
+    lv_obj_t *o =
+        control((action_t)(A_QUICK + i), i * (MODE_W + SP_XL), MODES_Y, MODE_W, MODE_H, COL_TRACK, LV_OPA_COVER);
     lv_obj_t *ring = ctl_rect(o, 28, 28, R_PILL, COL_SUBTLE, LV_OPA_COVER);
-    lv_obj_set_pos(ring, SP_2XL, 33);
+    lv_obj_set_pos(ring, SP_XL, 21);
     lv_obj_center(ctl_rect(ring, 22, 22, R_PILL, COL_TRACK, LV_OPA_COVER));
     g.w.radio[i] = ctl_rect(ring, 14, 14, R_PILL, COL_PSN_HI, LV_OPA_COVER);
     lv_obj_center(g.w.radio[i]);
-    label(o, 80, SP_XL, FONT_TITLE, COL_TEXT, i ? "Full test" : "Quick test");
-    unsigned runs = i ? BENCH_COUNT : 8u;
-    /* No pause follows the final run. Reconnects and retries add time. */
-    unsigned minutes = (runs * RUN_SECONDS - PAUSE_SECONDS + 30u) / 60u;
-    char duration[48];
-    snprintf(duration, sizeof(duration), "%u runs   /   %u min+", runs, minutes);
-    lv_obj_t *time = ctl_label(o, FONT_BODY, COL_PSN_HI, duration);
-    lv_obj_align(time, LV_ALIGN_TOP_RIGHT, -SP_2XL, 30);
-    label(o, SP_2XL, 85, FONT_BODY, COL_TEXT,
-          i ? "720p60 or 1080p60" BULLET "H.264 or H.265" BULLET "10 or 20 Mbps"
-            : "1080p60" BULLET "H.265" BULLET "20 Mbps");
-    label(o, SP_2XL, 132, FONT_CAPTION, COL_SUBTLE,
-          i ? "Pan alone turns right for 15 s, then left for 15 s."
-            : "Compare eight playback modes at one video setting.");
+    label(o, 68, 17, FONT_HEADING, COL_TEXT, mode_name[i]);
+    unsigned runs = bench_mode_count((bench_mode_t)i);
+    unsigned seconds = runs * RUN_SECONDS - PAUSE_SECONDS;
+    char duration[60];
+    snprintf(duration, sizeof(duration), "%u runs" BULLET "%u min %02u s + setup", runs, seconds / 60, seconds % 60);
+    label(o, SP_XL, 62, FONT_CAPTION, COL_PSN_HI, duration);
+    label(o, SP_XL, 106, FONT_CAPTION, COL_TEXT, first[i]);
+    label(o, SP_XL, 140, FONT_CAPTION, COL_SUBTLE, second[i]);
 }
 
-static void mode_set(bool full) {
-    g.full = full;
-    for (int i = 0; i < 2; ++i) {
-        bool selected = i == (int)full;
+static void sweep_note(void) {
+    bool long_pan = g.mode != BENCH_MODE_QUICK && !bench_move_enabled();
+    const char *text =
+        long_pan ? "During measurement, Pan alone turns right for 15 s, then left for 15 s. Move uses short sweeps."
+                 : "Enabled sticks make short sweeps left and right during measurement.";
+    lv_label_set_text_fmt(g.w.sweep, "%s Both switch off at the end.", text);
+}
+
+static void mode_set(bench_mode_t mode) {
+    g.mode = mode;
+    for (int i = 0; i < BENCH_MODE_COUNT; ++i) {
+        bool selected = i == (int)mode;
         lv_obj_set_style_bg_color(g.w.action[i], C(selected ? COL_ACCENT_DEEP : COL_TRACK), 0);
         lv_obj_set_style_bg_opa(g.w.radio[i], selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
-    lv_label_set_text_static(g.w.start, full ? "Start full test" : "Start quick test");
+    bool preset = mode == BENCH_MODE_PRESET || mode == BENCH_MODE_REPEAT;
+    lv_label_set_text_static(g.w.pacing, preset ? "On (#49)" : "Off  /  On (#49)");
+    lv_label_set_text_static(g.w.smooth, preset ? "Fixed 100 ms" : "Fixed 100 ms  /  Auto 150-200 ms");
+    lv_label_set_text_fmt(g.w.start, "Start %s", mode_name[mode]);
+    sweep_note();
 }
 
 static void stick_card(int i) {
@@ -201,6 +231,7 @@ static void stick_set(int i) {
     else bench_move_set(on);
     ctl_toggle_set(&g.w.stick[i], on);
     lv_label_set_text_static(g.w.state[i], on ? "On" : "Off");
+    sweep_note();
 }
 
 static void timeline(void) {
@@ -243,21 +274,19 @@ static void setup(void) {
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     }
     button(A_EXIT, AREA_W - BACK_W, SP_M, BACK_W, "Back to Lab");
-    mode_card(0);
-    mode_card(1);
-    eyebrow(p, 0, PAIR_Y, "ENGINE");
+    for (int i = 0; i < BENCH_MODE_COUNT; ++i) mode_card(i);
+    eyebrow(p, 0, PAIR_Y, "ENGINES    /    60 FPS SDR");
     label(p, 0, PAIR_Y + 36, FONT_BODY, COL_TEXT, "Lab X  /  Core #54");
     eyebrow(p, 486, PAIR_Y, "IMPROVED FRAME PACING");
-    label(p, 486, PAIR_Y + 36, FONT_BODY, COL_TEXT, "Off  /  On");
+    g.w.pacing = label(p, 486, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
     eyebrow(p, 1104, PAIR_Y, "SMOOTHING");
-    label(p, 1104, PAIR_Y + 36, FONT_BODY, COL_TEXT, "Fixed 100 ms  /  Auto 150-200 ms");
+    g.w.smooth = label(p, 1104, PAIR_Y + 36, FONT_BODY, COL_TEXT, "");
     timeline();
     stick_card(0);
     stick_card(1);
     label(p, 0, WARNING_Y, FONT_BODY, COL_WARN,
           "Prepare a safe single-player scene. Stick movement can move your character or trigger other game actions.");
-    label(p, 0, WARNING_Y + 40, FONT_BODY, COL_TEXT,
-          "Enabled sticks sweep left and right only during measurement. Both switches turn off when the test ends.");
+    g.w.sweep = label(p, 0, WARNING_Y + 40, FONT_BODY, COL_TEXT, "");
     g.w.start = button(A_START, 0, ACTION_Y, ACTION_W, "");
     const bench_state_t *s = app_bench_state();
     if (s->phase == BENCH_END && s->count > 0)
@@ -271,8 +300,8 @@ static void setup(void) {
              PAUSE_SECONDS, 2u * PAUSE_SECONDS);
     label(p, 882, ACTION_Y + 42, FONT_CAPTION, COL_SUBTLE, timing);
     setup_note(app_bench_unavailable());
-    mode_set(g.full);
-    focus(g.full ? A_FULL : A_QUICK);
+    mode_set(g.mode);
+    focus((action_t)(A_QUICK + g.mode));
 }
 
 static const char *sticks(bool move, bool pan) {
@@ -349,6 +378,14 @@ static void update_progress(const bench_state_t *s) {
     snprintf(title, sizeof(title), "Run %d / %d" BULLET "%s", s->index + 1, s->count, desc);
     lv_label_set_text(g.w.phase, title);
     lv_obj_set_width(g.w.fill, STRIP_W * (s->index * RUN_SECONDS + elapsed) / (RUN_SECONDS * s->count));
+    const char *motion = sticks(g.used_move, g.used_pan);
+    if (s->phase == BENCH_MEASURE && g.used_pan && !g.used_move && s->mode != BENCH_MODE_QUICK)
+        lv_label_set_text_static(g.w.motion, s->seconds < 15 ? "Pan right" : s->seconds < 30 ? "Pan left" : "Idle");
+    else if (new_phase) {
+        if ((g.used_move || g.used_pan) && s->phase != BENCH_MEASURE)
+            lv_label_set_text_fmt(g.w.motion, "%s   /   Idle", motion);
+        else lv_label_set_text(g.w.motion, motion);
+    }
     if (!new_phase) return;
     video(mode, sizeof(mode), r);
     if (s->phase == BENCH_PAUSE && !s->retry && r->reason)
@@ -357,24 +394,38 @@ static void update_progress(const bench_state_t *s) {
         snprintf(detail, sizeof(detail), "%s" BULLET "%s" BULLET "Improved pacing %s" BULLET "%s", engine(r), mode,
                  r->improved ? "on" : "off", smoothing(r));
     lv_label_set_text(g.w.profile, detail);
-    const char *motion = sticks(g.used_move, g.used_pan);
-    if ((g.used_move || g.used_pan) && s->phase != BENCH_MEASURE)
-        lv_label_set_text_fmt(g.w.motion, "%s   /   Idle", motion);
-    else lv_label_set_text(g.w.motion, motion);
+}
+
+static void bounded(lv_obj_t *p, int x, int y, int width, const lv_font_t *font, uint32_t color, const char *value) {
+    lv_obj_t *o = label(p, x, y, font, color, value);
+    lv_obj_set_width(o, width);
+    lv_obj_set_height(o, font->line_height);
+    lv_label_set_long_mode(o, LV_LABEL_LONG_DOT);
 }
 
 static void best_value(lv_obj_t *box, int x, const char *value, const char *unit) {
-    label(box, x, 28, FONT_DISPLAY, COL_TEXT, value);
+    bounded(box, x, 28, 226, FONT_DISPLAY, COL_TEXT, value);
     label(box, x, 89, FONT_CAPTION, COL_PSN_HI, unit);
 }
 
-static const char *best_reason(const bench_state_t *s) {
-    const bench_row_t *a = &s->row[g.order[0]], *b = &s->row[g.order[1]];
-    if (a->gaps_min != b->gaps_min) return "Fewest gaps per minute";
-    if (a->accepted_fps != b->accepted_fps) return "Tie won on accepted fps";
-    if (a->stream.height != b->stream.height) return "Tie won on resolution";
-    if (a->max_gap_ms != b->max_gap_ms) return b->max_gap_ms < 0 ? "Longest gap available" : "Smaller peak gap";
-    return "First of the tied runs";
+static bool same_profile(const bench_row_t *a, const bench_row_t *b) {
+    const stream_settings_t *x = &a->stream, *y = &b->stream;
+    return a->core == b->core && a->improved == b->improved && a->adaptive == b->adaptive && x->width == y->width &&
+           x->height == y->height && x->fps == y->fps && x->codec == y->codec && x->hdr == y->hdr &&
+           x->bitrate_kbps == y->bitrate_kbps && x->smooth_ms == y->smooth_ms;
+}
+
+/* Repeat cycles through the presets in different orders. For each profile, keep
+ * the second occurrence in performance order. Never average unrelated trials. */
+static bool group_repeat(const bench_state_t *s) {
+    int n = 0;
+    for (int i = 0; i < g.rows; ++i) {
+        int prior = 0, index = g.order[i];
+        for (int j = 0; j < i; ++j)
+            if (same_profile(&s->row[index], &s->row[g.order[j]])) ++prior;
+        if (prior == 1 && n < 6) g.median[n++] = index;
+    }
+    return n == 6;
 }
 
 static void recommendation(const bench_state_t *s) {
@@ -391,46 +442,59 @@ static void recommendation(const bench_state_t *s) {
         label(box, SP_2XL, 82, FONT_BODY, COL_TEXT, why);
         return;
     }
-    const bench_row_t *r = &s->row[g.order[0]];
-    char text[190], mode[80];
-    eyebrow(box, SP_2XL, 16, "RECOMMENDED   /   BEST MEASURED");
-    label(box, 548, 16, FONT_CAPTION, COL_TEXT, best_reason(s));
+    int index = g.recommendation;
+    const bench_row_t *r = &s->row[index];
+    char text[180], mode[80];
+    snprintf(text, sizeof(text), "BEST MEASURED   /   %s   /   Run %d", goal_name[g.goal], index + 1);
+    eyebrow(box, SP_2XL, 16, text);
     video(mode, sizeof(mode), r);
     snprintf(text, sizeof(text), "%s" BULLET "%s", engine(r), mode);
     label(box, SP_2XL, 51, FONT_HEADING, COL_TEXT, text);
-    snprintf(text, sizeof(text), "Improved pacing %s" BULLET "%s" BULLET "Settings unchanged",
-             r->improved ? "on" : "off", smoothing(r));
+    snprintf(text, sizeof(text), "Pacing #49 %s" BULLET "%s" BULLET "%s", r->improved ? "on" : "off", smoothing(r),
+             s->mode == BENCH_MODE_REPEAT ? "Median run of 3" : "One run per profile");
     label(box, SP_2XL, 97, FONT_CAPTION, COL_SUBTLE, text);
     snprintf(text, sizeof(text), "%.2f", r->gaps_min);
     best_value(box, 940, text, "Gaps / min");
     snprintf(text, sizeof(text), "%.2f", r->accepted_fps);
     best_value(box, 1215, text, "Accepted fps");
-    if (r->max_gap_ms >= 0) snprintf(text, sizeof(text), "%d ms", r->max_gap_ms);
-    else snprintf(text, sizeof(text), "--");
-    best_value(box, 1474, text, "Longest gap");
+    if (s->mode == BENCH_MODE_REPEAT) {
+        snprintf(text, sizeof(text), "%.2f", bench_spread(s, index));
+        best_value(box, 1474, text, "FPS range");
+    } else {
+        snprintf(text, sizeof(text), "%d ms", r->max_gap_ms);
+        best_value(box, 1474, text, "Longest gap");
+    }
 }
 
 static void result_row(const bench_row_t *r, int index, int position) {
     int y = FIRST_Y + (position % PAGE_SIZE) * ROW_STEP;
     bool ok = r->result == BENCH_OK;
-    bool first = g.comparable && position == 0;
-    lv_obj_t *box = ctl_rect(g.w.panel, AREA_W, ROW_H, R_SM, first ? COL_PSN_DEEP : COL_FROST,
-                             first          ? LV_OPA_50
+    bool selected = g.comparable && index == g.recommendation;
+    lv_obj_t *box = ctl_rect(g.w.panel, AREA_W, ROW_H, R_SM, selected ? COL_PSN_DEEP : COL_FROST,
+                             selected       ? LV_OPA_50
                              : position % 2 ? LV_OPA_10
                                             : 14);
     lv_obj_set_y(box, y);
     char text[96];
     if (g.comparable) snprintf(text, sizeof(text), "#%d", position + 1);
     else snprintf(text, sizeof(text), "%d", index + 1);
-    label(box, RANK_X, 13, FONT_BODY, first ? COL_PSN_HI : COL_SUBTLE, text);
+    label(box, RANK_X, 13, FONT_BODY, selected ? COL_PSN_HI : COL_SUBTLE, text);
     label(box, ENGINE_X, 13, FONT_BODY, COL_TEXT, engine(r));
     video(text, sizeof(text), r);
     label(box, VIDEO_X, 15, FONT_CAPTION, COL_TEXT, text);
-    label(box, PACING_X, 15, FONT_CAPTION, COL_SUBTLE, r->improved ? "On" : "Off");
-    label(box, DELAY_X, 15, FONT_CAPTION, COL_SUBTLE, r->adaptive ? "Auto" : "100 ms");
+    if (g.summary) {
+        snprintf(text, sizeof(text), "%d", index + 1);
+        label(box, PACING_X, 15, FONT_CAPTION, COL_SUBTLE, text);
+        snprintf(text, sizeof(text), "%.2f", bench_spread(app_bench_state(), index));
+        bounded(box, DELAY_X, 15, 178, FONT_CAPTION, COL_TEXT, text);
+    } else {
+        snprintf(text, sizeof(text), "%d / %s", index + 1, r->improved ? "On" : "Off");
+        label(box, PACING_X, 15, FONT_CAPTION, COL_SUBTLE, text);
+        label(box, DELAY_X, 15, FONT_CAPTION, COL_SUBTLE, r->adaptive ? "Auto" : "100 ms");
+    }
     if (!ok) {
         const char *reason = r->reason ? r->reason : r->result == BENCH_CANCELLED ? "Cancelled" : "Failed";
-        label(box, GAPS_X, 15, FONT_CAPTION, COL_WARN, reason);
+        bounded(box, GAPS_X, 15, AREA_W - GAPS_X - SP_L, FONT_CAPTION, COL_WARN, reason);
         return;
     }
     if (!isfinite(r->accepted_fps) || !isfinite(r->gaps_min) || !isfinite(r->mbps) || r->accepted_fps <= 0 ||
@@ -439,64 +503,225 @@ static void result_row(const bench_row_t *r, int index, int position) {
         return;
     }
     snprintf(text, sizeof(text), "%.2f", r->gaps_min);
-    label(box, GAPS_X, 13, FONT_BODY, COL_PSN_HI, text);
+    bounded(box, GAPS_X, 13, 170, FONT_BODY, COL_PSN_HI, text);
     snprintf(text, sizeof(text), "%.2f", r->accepted_fps);
-    label(box, FPS_X, SP_S, FONT_CAPTION, COL_TEXT, text);
+    bounded(box, FPS_X, SP_S, 184, FONT_CAPTION, COL_TEXT, text);
     lv_obj_t *bar = ctl_rect(box, FPS_BAR_W, 4, R_PILL, COL_LINE, LV_OPA_COVER);
     lv_obj_set_pos(bar, FPS_X, 39);
     int width = (int)(LV_MIN(r->accepted_fps, 60.0) * FPS_BAR_W / 60.0);
     ctl_rect(bar, width, 4, R_PILL, COL_ACCENT_HI, LV_OPA_COVER);
     snprintf(text, sizeof(text), "%.2f", r->mbps);
-    label(box, RX_X, 13, FONT_BODY, COL_TEXT, text);
+    bounded(box, RX_X, 13, 164, FONT_BODY, COL_TEXT, text);
 }
 
-static int page_count(void) { return LV_MAX(1, (g.rows + PAGE_SIZE - 1) / PAGE_SIZE); }
+static int count_rows(void) { return g.summary && g.view == REPORT ? 6 : g.rows; }
+static int page_count(void) { return LV_MAX(1, (count_rows() + PAGE_SIZE - 1) / PAGE_SIZE); }
+
+static void footer(int page) {
+    bool details = g.view == DETAILS;
+    char text[48];
+    if (page > 0) button(A_PREVIOUS, 0, ACTION_Y, BACK_W, LV_SYMBOL_LEFT "   Previous");
+    snprintf(text, sizeof(text), "Page %d / %d", page + 1, page_count());
+    lv_obj_t *number = label(g.w.panel, BACK_W, ACTION_Y + SP_XL, FONT_BODY, COL_TEXT, text);
+    lv_obj_set_width(number, 492 - BACK_W);
+    lv_obj_set_style_text_align(number, LV_TEXT_ALIGN_CENTER, 0);
+    if (page + 1 < page_count()) button(A_NEXT, 492, ACTION_Y, BACK_W, "Next   " LV_SYMBOL_RIGHT);
+    button(A_DETAILS, 770, ACTION_Y, 230, details ? "Results" : "Motion details");
+    if (g.comparable && !details) {
+        if (app_bench_state()->mode == BENCH_MODE_REPEAT)
+            button(A_SUMMARY, 1016, ACTION_Y, 180, g.summary ? "All runs" : "Medians");
+        button(A_APPLY, 1214, ACTION_Y, 236, "Apply settings");
+    }
+    button(A_EXIT, AREA_W - BACK_W, ACTION_Y, BACK_W, "Back to setup");
+    focus(A_EXIT);
+}
 
 static void report(int page) {
     const bench_state_t *s = app_bench_state();
     reset_view(REPORT);
     g.page = page;
     lv_obj_t *p = g.w.panel;
-    eyebrow(p, 0, 0, TEST_LABEL);
+    char text[180];
+    snprintf(text, sizeof(text), TEST_LABEL BULLET "%s" BULLET "%d/%d passed", mode_name[s->mode], s->passed, s->count);
+    bounded(p, 0, 0, 694, FONT_CAPTION, COL_PSN_HI, text);
     label(p, 0, TITLE_Y, FONT_HERO, COL_TEXT, "Benchmark results");
-    char text[160];
-    snprintf(text, sizeof(text), "%s" BULLET "%d of %d passed" BULLET "%s",
-             s->count == BENCH_COUNT ? "Full test" : "Quick test", s->passed, s->count,
-             sticks(g.used_move, g.used_pan));
-    label(p, 880, SP_S, FONT_BODY, COL_PSN_HI, text);
-    if (!g.comparable && s->passed == s->count) label(p, 880, 50, FONT_BODY, COL_TEXT, "Results could not be matched.");
-    else if (s->note) label(p, 880, 50, FONT_BODY, COL_TEXT, s->note);
+    g.recommendation = g.comparable ? bench_recommend(s, g.goal) : -1;
+    if (g.recommendation < 0 || g.recommendation >= s->count) g.comparable = false;
+    if (g.comparable) {
+        for (int i = 0; i < BENCH_GOAL_COUNT; ++i) {
+            action_t id = (action_t)(A_PERFORMANCE + i);
+            button(id, 712 + i * 344, SP_M, 328, goal_name[i]);
+            if ((int)g.goal == i) lv_obj_set_style_bg_color(g.w.action[id], C(COL_ACCENT_DEEP), 0);
+        }
+    } else if (s->note) {
+        bounded(p, 784, 44, 925, FONT_BODY, COL_SUBTLE, s->note);
+    }
     recommendation(s);
-    label(p, 0, 268, FONT_CAPTION, COL_TEXT,
-          "Gaps/min = gaps of 50 ms or more between frames accepted by the TV decoder x 60 / measured seconds.");
+    static const char *const why[BENCH_GOAL_COUNT] = {
+        "Performance favors fewer long gaps, fewer playback errors and steadier decoder input.",
+        "Balanced favors 1080p at 10 Mbps when stability and decoder input are tied.",
+        "Quality favors 1080p at a higher target bitrate when stability and decoder input are tied."
+    };
+    if (g.saved >= 0 && config_temporary_storage())
+        snprintf(text, sizeof(text), "%s applied to temporary storage. Settings may be lost when the TV restarts.",
+                 goal_name[g.saved]);
+    else if (g.saved >= 0) snprintf(text, sizeof(text), "%s saved. %s", goal_name[g.saved], why[g.goal]);
+    else if (g.comparable) snprintf(text, sizeof(text), "%s Settings unchanged.", why[g.goal]);
+    else
+        snprintf(text, sizeof(text), "Shown in test order. Settings unchanged. Failed or cancelled runs have no rank.");
+    label(p, 0, 268, FONT_CAPTION, g.saved >= 0 ? COL_OK : COL_TEXT, text);
     label(p, 0, 296, FONT_CAPTION, COL_SUBTLE,
-          g.comparable ? "Fewer gaps win. Ties favor higher accepted fps, then 1080p, then a smaller peak gap. "
-                         "The blue bar shows decoder input against 60 fps."
-                       : "The blue bar shows decoder input against 60 fps. "
-                         "RX Mbps is the video data received in megabits per second.");
+          g.summary ? "Each row is the middle of three runs ranked by performance. FPS range = highest minus lowest "
+                      "accepted fps."
+          : g.comparable
+              ? "Rank follows Performance. Gaps/min counts decoder input gaps of 50 ms or more per minute. The bar "
+                "compares input with 60 fps."
+              : "Gaps/min counts decoder input gaps of 50 ms or more per minute. RX Mbps is the received video rate.");
     const int x[] = { RANK_X, ENGINE_X, VIDEO_X, PACING_X, DELAY_X, GAPS_X, FPS_X, RX_X };
-    const char *const titles[] = { g.comparable ? "Rank" : "Run",
-                                   "Engine",
-                                   "Video target",
-                                   "Pacing",
-                                   "Smoothing",
-                                   "Gaps/min",
-                                   "Accepted fps",
-                                   "RX Mbps" };
+    const char *const titles[] = {
+        g.comparable ? "Rank" : "Run",         "Engine",   "Video target", g.summary ? "Median run" : "Run / #49",
+        g.summary ? "FPS range" : "Smoothing", "Gaps/min", "Accepted fps", "RX Mbps"
+    };
     for (size_t i = 0; i < sizeof(x) / sizeof(x[0]); ++i)
         label(p, x[i], COL_Y + SP_S, FONT_CAPTION, COL_MUTED, titles[i]);
-    for (int i = page * PAGE_SIZE; i < g.rows && i < (page + 1) * PAGE_SIZE; ++i)
-        result_row(&s->row[g.order[i]], g.order[i], i);
-    if (page > 0) button(A_PREVIOUS, 0, ACTION_Y, BACK_W, LV_SYMBOL_LEFT "   Previous");
-    snprintf(text, sizeof(text), "Page %d / %d", page + 1, page_count());
-    lv_obj_t *number = label(p, BACK_W, ACTION_Y + SP_XL, FONT_BODY, COL_TEXT, text);
-    lv_obj_set_width(number, 492 - BACK_W);
-    lv_obj_set_style_text_align(number, LV_TEXT_ALIGN_CENTER, 0);
-    if (page + 1 < page_count()) button(A_NEXT, 492, ACTION_Y, BACK_W, "Next   " LV_SYMBOL_RIGHT);
-    label(p, 810, ACTION_Y + 26, FONT_CAPTION, COL_SUBTLE,
-          g.comparable ? "All runs completed. Settings unchanged." : "Shown in test order. Settings unchanged.");
-    button(A_EXIT, AREA_W - BACK_W, ACTION_Y, BACK_W, "Back to setup");
-    focus(A_EXIT);
+    for (int i = page * PAGE_SIZE; i < count_rows() && i < (page + 1) * PAGE_SIZE; ++i) {
+        int index = g.summary ? g.median[i] : g.order[i];
+        result_row(&s->row[index], index, i);
+    }
+    if (g.summary) {
+        label(p, 0, 757, FONT_BODY, COL_TEXT,
+              "All six profiles use pacing #49 and a fixed 100 ms buffer. Rank follows Performance.");
+        label(p, 0, 802, FONT_CAPTION, COL_SUBTLE,
+              "Select All runs for the 18 measurements. Motion details shows the traffic during each turn.");
+    }
+    footer(page);
+}
+
+/* Right/left samples describe incoming video while a stick command was active.
+ * They cannot tell whether a game accepted the command or turned the camera. */
+static const int detail_x[] = { 20, 100, 253, 408, 632, 844, 990, 1130, 1342, 1480, AREA_W };
+static void detail_cell(lv_obj_t *row, int col, const char *text, uint32_t color) {
+    bounded(row, detail_x[col], 15, detail_x[col + 1] - detail_x[col] - SP_M, FONT_CAPTION, color, text);
+}
+
+static void traffic(lv_obj_t *row, int col, double mbps, unsigned ms, bool measured) {
+    char value[48] = "--";
+    if (ms && measured && isfinite(mbps) && mbps >= 0)
+        snprintf(value, sizeof(value), "%.2f / %.1f s", mbps, ms / 1000.0);
+    else if (ms) snprintf(value, sizeof(value), "-- / %.1f s", ms / 1000.0);
+    detail_cell(row, col, value, COL_TEXT);
+}
+
+static void detail_row(const bench_row_t *r, int index, int position) {
+    lv_obj_t *box = ctl_rect(g.w.panel, AREA_W, ROW_H, R_SM, COL_FROST, position % 2 ? LV_OPA_10 : 14);
+    lv_obj_set_y(box, FIRST_Y + (position % PAGE_SIZE) * ROW_STEP);
+    char text[96];
+    snprintf(text, sizeof(text), "%d", index + 1);
+    detail_cell(box, 0, text, COL_PSN_HI);
+    detail_cell(box, 1, engine(r), COL_TEXT);
+    if (isfinite(r->warm_mbps) && r->warm_mbps > 0) snprintf(text, sizeof(text), "%.2f", r->warm_mbps);
+    else snprintf(text, sizeof(text), "--");
+    detail_cell(box, 2, text, COL_TEXT);
+    bool long_pan = g.used_pan && !g.used_move && app_bench_state()->mode != BENCH_MODE_QUICK;
+    traffic(box, 3, r->right_mbps, r->right_ms, long_pan && r->windows >= 1);
+    traffic(box, 4, r->left_mbps, r->left_ms, long_pan && r->windows >= 2);
+    if (r->result != BENCH_OK) {
+        const char *reason = r->reason ? r->reason : "Incomplete measurement";
+        bounded(box, detail_x[5], 15, 610, FONT_CAPTION, COL_WARN, reason);
+        if (r->motion == BENCH_MOTION_STALLED) detail_cell(box, 9, "Video stall", COL_WARN);
+        return;
+    }
+    snprintf(text, sizeof(text), "%.1f s", r->low_ms / 1000.0);
+    detail_cell(box, 5, text, r->low_ms ? COL_WARN : COL_TEXT);
+    if (isfinite(r->min_fps) && r->min_fps > 0) snprintf(text, sizeof(text), "%.2f", r->min_fps);
+    else snprintf(text, sizeof(text), "--");
+    detail_cell(box, 6, text, COL_TEXT);
+    snprintf(text, sizeof(text), "%u%s / %u%s", r->p95_ms, r->p95_ms == 250 ? "+" : "", r->p99_ms,
+             r->p99_ms == 250 ? "+" : "");
+    detail_cell(box, 7, text, COL_TEXT);
+    if (isfinite(r->stall_ms) && r->stall_ms >= 0) snprintf(text, sizeof(text), "%.0f", r->stall_ms);
+    else snprintf(text, sizeof(text), "--");
+    detail_cell(box, 8, text, COL_TEXT);
+    switch (r->motion) {
+        case BENCH_MOTION_LIKELY: detail_cell(box, 9, "Likely motion", COL_PSN_HI); break;
+        case BENCH_MOTION_LOW: detail_cell(box, 9, "Low variation", COL_WARN); break;
+        case BENCH_MOTION_STALLED: detail_cell(box, 9, "Video stall", COL_WARN); break;
+        default: detail_cell(box, 9, "Unknown", COL_SUBTLE); break;
+    }
+}
+
+static void details(int page) {
+    const bench_state_t *s = app_bench_state();
+    reset_view(DETAILS);
+    g.page = page;
+    lv_obj_t *p = g.w.panel;
+    eyebrow(p, 0, 0, TEST_LABEL);
+    label(p, 0, TITLE_Y, FONT_HERO, COL_TEXT, "Motion details");
+    char text[132];
+    snprintf(text, sizeof(text), "%s" BULLET "%s" BULLET "%d of %d passed", mode_name[s->mode],
+             sticks(g.used_move, g.used_pan), s->passed, s->count);
+    label(p, 806, 46, FONT_BODY, COL_PSN_HI, text);
+    label(p, 0, 114, FONT_BODY, COL_TEXT,
+          "Warm shows the first 10 s. Right and Left show estimated Mbps for long pans and stick time in seconds.");
+    label(p, 0, 154, FONT_CAPTION, COL_SUBTLE,
+          "Likely motion means either direction rose by at least 25% and 0.5 Mbps over warm-up. Video traffic cannot "
+          "verify a camera turn.");
+    label(p, 0, 187, FONT_CAPTION, COL_WARN,
+          "Low variation? Try a detailed scene with Pan only in Full or a preset test. Unknown means no usable "
+          "long-pan comparison.");
+    label(p, 0, 220, FONT_CAPTION, COL_SUBTLE,
+          "Low RX counts time in 5 s intervals below 1 Mbps. Min fps is the lowest decoder input rate in a measured 10 "
+          "s window.");
+    label(p, 0, 253, FONT_CAPTION, COL_SUBTLE,
+          "P95 and P99 show the 95th and 99th percentiles of decoder input gaps in ms. 250+ means at least 250 ms.");
+    label(p, 0, 286, FONT_CAPTION, COL_SUBTLE,
+          "Gap ms totals gaps of 50 ms or more. A stall means no recent frame within 500 ms. Missing readings appear "
+          "as --.");
+    const char *const titles[] = {
+        "Run",     "Engine",       "Warm Mbps", "Right Mbps / time", "Left Mbps / time", "Low RX",
+        "Min fps", "P95 / P99 ms", "Gap ms",    "Motion signal"
+    };
+    for (size_t i = 0; i < sizeof(titles) / sizeof(titles[0]); ++i)
+        label(p, detail_x[i], COL_Y + SP_S, FONT_CAPTION, COL_MUTED, titles[i]);
+    int pos = 0;
+    for (int i = 0; i < s->count && i < BENCH_COUNT; ++i) {
+        if (s->row[i].result == BENCH_EMPTY) continue;
+        if (pos >= page * PAGE_SIZE && pos < (page + 1) * PAGE_SIZE) detail_row(&s->row[i], i, pos);
+        ++pos;
+    }
+    footer(page);
+}
+
+static void confirm_settings(void) {
+    const bench_state_t *s = app_bench_state();
+    int index = bench_recommend(s, g.goal);
+    if (!g.comparable || index < 0 || index >= s->count || index != g.recommendation) return;
+    const bench_row_t *r = &s->row[index];
+    reset_view(CONFIRM);
+    lv_obj_t *p = g.w.panel;
+    eyebrow(p, 226, 119, TEST_LABEL);
+    label(p, 226, 170, FONT_HERO, COL_TEXT, "Apply settings?");
+    lv_obj_t *card = ctl_rect(p, AREA_W - 452, 216, CARD_R, COL_PSN_DEEP, LV_OPA_50);
+    lv_obj_set_pos(card, 226, 264);
+    char text[160], mode[80];
+    snprintf(text, sizeof(text), "%s" BULLET "Run %d", goal_name[g.goal], index + 1);
+    eyebrow(card, SP_2XL, 25, text);
+    video(mode, sizeof(mode), r);
+    snprintf(text, sizeof(text), "%s" BULLET "%s" BULLET "SDR", engine(r), mode);
+    label(card, SP_2XL, 74, FONT_TITLE, COL_TEXT, text);
+    snprintf(text, sizeof(text), "Improved pacing #49 %s" BULLET "%s", r->improved ? "on" : "off", smoothing(r));
+    label(card, SP_2XL, 143, FONT_BODY, COL_SUBTLE, text);
+    label(p, 226, 515, FONT_BODY, COL_TEXT,
+          "Saving replaces the engine, video, pacing and smoothing settings for future streams.");
+    label(p, 226, 557, FONT_BODY, COL_SUBTLE,
+          r->core ? "Core uses LAN only. Saving keeps your PS5 pairing and saved route preference."
+                  : "Your PS5 pairing stays unchanged. Cancel keeps your current settings.");
+    button(A_DISMISS, 400, 630, ACTION_W, "Cancel");
+    button(A_SAVE, 940, 630, ACTION_W, "Save settings");
+    const char *advice =
+        r->motion == BENCH_MOTION_LOW ? "Video traffic changed little. Check Motion details before saving." : "";
+    g.w.message = label(p, 226, 770, FONT_BODY, COL_WARN, advice);
+    focus(A_DISMISS);
 }
 
 static void sticks_off(void) {
@@ -507,9 +732,14 @@ static void sticks_off(void) {
 static void show_results(void) {
     sticks_off();
     const bench_state_t *s = app_bench_state();
+    g.goal = BENCH_PERFORMANCE;
     g.comparable = bench_comparison_ready(s);
-    if (g.comparable) g.rows = bench_rank_rows(s, g.order);
-    else {
+    g.summary = false;
+    if (g.comparable) {
+        g.rows = bench_rank_rows(s, g.order);
+        if (s->mode == BENCH_MODE_REPEAT) g.comparable = g.summary = group_repeat(s);
+    }
+    if (!g.comparable) {
         /* Keep incomplete data in its original order, without implying a winner. */
         g.rows = 0;
         for (int i = 0; i < s->count && i < BENCH_COUNT; ++i)
@@ -518,10 +748,42 @@ static void show_results(void) {
     report(0);
 }
 
-void ui_bench_open(void) {
-    if (g.view != CLOSED || app_bench_running()) return;
+/* A remote Enter can be queued before SDL reports a focus loss and delivered by
+ * LVGL afterwards. Disarm setup as well as cancelling an active comparison. */
+static bool g_background, g_hidden, g_unfocused;
+static bool inactive(void) { return g_background || g_hidden || g_unfocused; }
+
+void ui_bench_lifecycle(const SDL_Event *event) {
+    bool blocked = inactive();
+    switch (event->type) {
+        case SDL_APP_WILLENTERBACKGROUND:
+        case SDL_APP_DIDENTERBACKGROUND: g_background = true; break;
+        case SDL_APP_DIDENTERFOREGROUND: g_background = false; break;
+        case SDL_WINDOWEVENT:
+            switch (event->window.event) {
+                case SDL_WINDOWEVENT_FOCUS_LOST: g_unfocused = true; break;
+                case SDL_WINDOWEVENT_FOCUS_GAINED: g_unfocused = false; break;
+                case SDL_WINDOWEVENT_HIDDEN:
+                case SDL_WINDOWEVENT_MINIMIZED: g_hidden = true; break;
+                case SDL_WINDOWEVENT_SHOWN:
+                case SDL_WINDOWEVENT_RESTORED: g_hidden = false; break;
+                default: return;
+            }
+            break;
+        default: return;
+    }
+    if (blocked || !inactive()) return;
+    if (app_bench_running()) app_bench_cancel();
     sticks_off();
-    g.full = false;
+    if (g.view == SETUP) setup();
+    else if (g.view == CONFIRM) ui_bench_back();
+    else ui_bench_tick();
+}
+
+void ui_bench_open(void) {
+    if (inactive() || g.view != CLOSED || app_bench_running()) return;
+    sticks_off();
+    g.mode = BENCH_MODE_QUICK;
     ui_cover(true);
     setup();
 }
@@ -555,6 +817,14 @@ void ui_bench_back(void) {
             app_bench_cancel();
             ui_bench_tick();
             break;
+        case CONFIRM:
+            report(g.page);
+            focus(A_APPLY);
+            break;
+        case DETAILS:
+            report(g.summary ? 0 : g.page);
+            focus(A_DETAILS);
+            break;
         case REPORT: setup(); break;
         case CLOSED: break;
     }
@@ -565,7 +835,9 @@ static void activate(action_t id) {
     switch (id) {
         case A_QUICK:
         case A_FULL:
-            mode_set(id == A_FULL);
+        case A_PRESET:
+        case A_REPEAT:
+            mode_set((bench_mode_t)(id - A_QUICK));
             focus(id);
             break;
         case A_MOVE:
@@ -575,7 +847,8 @@ static void activate(action_t id) {
             break;
         case A_START: {
             bool move = bench_move_enabled(), pan = bench_pan_enabled();
-            if (app_bench_start(g.full)) {
+            if (app_bench_start_mode(g.mode)) {
+                g.saved = -1;
                 g.used_move = move;
                 g.used_pan = pan;
                 progress();
@@ -586,16 +859,52 @@ static void activate(action_t id) {
             break;
         }
         case A_RESULTS: show_results(); break;
-        case A_PREVIOUS: report(g.page - 1); break;
-        case A_NEXT: report(g.page + 1); break;
-        case A_CANCEL:
-        case A_EXIT: ui_bench_back(); break;
+        case A_PERFORMANCE:
+        case A_BALANCED:
+        case A_QUALITY:
+            g.goal = (bench_goal_t)(id - A_PERFORMANCE);
+            report(g.page);
+            focus(id);
+            break;
+        case A_PREVIOUS:
+        case A_NEXT: {
+            int page = g.page + (id == A_NEXT ? 1 : -1);
+            if (g.view == DETAILS) details(page);
+            else report(page);
+            break;
+        }
+        case A_DETAILS:
+            if (g.view == DETAILS) ui_bench_back();
+            else details(g.summary ? 0 : g.page);
+            break;
+        case A_SUMMARY:
+            g.summary = !g.summary;
+            report(0);
+            focus(A_SUMMARY);
+            break;
+        case A_APPLY: confirm_settings(); break;
+        case A_DISMISS: ui_bench_back(); break;
+        case A_SAVE:
+            if (g.view != CONFIRM) break;
+            if (bench_recommend(app_bench_state(), g.goal) == g.recommendation && app_bench_apply(g.goal)) {
+                g.saved = g.goal;
+                report(g.page);
+            } else {
+                lv_label_set_text_static(g.w.message, "Could not save. Your previous settings are still in use.");
+                focus(A_DISMISS);
+            }
+            break;
+        case A_EXIT:
+            if (g.view == DETAILS) setup();
+            else ui_bench_back();
+            break;
+        case A_CANCEL: ui_bench_back(); break;
         default: break;
     }
 }
 
 void ui_bench_key(uint32_t key) {
-    if (g.view == CLOSED) return;
+    if (inactive() || g.view == CLOSED) return;
     if (key == LV_KEY_ESC) {
         ui_bench_back();
         return;
@@ -603,34 +912,57 @@ void ui_bench_key(uint32_t key) {
     if (g.view == PROGRESS) return;
     if (key == LV_KEY_PREV) key = LV_KEY_UP;
     if (key == LV_KEY_NEXT) key = LV_KEY_DOWN;
-    if (g.view == REPORT) {
-        if (key == LV_KEY_LEFT || key == LV_KEY_UP) activate(A_PREVIOUS);
-        else if (key == LV_KEY_RIGHT || key == LV_KEY_DOWN) activate(A_NEXT);
-        else if (key == LV_KEY_ENTER) ui_bench_back();
-        return;
-    }
     if (key == LV_KEY_ENTER) {
         activate(g.focus);
         return;
     }
-    bool right = key == LV_KEY_RIGHT;
-    if (key == LV_KEY_LEFT || right) {
-        if (g.focus == A_QUICK || g.focus == A_FULL) activate(right ? A_FULL : A_QUICK);
-        else if (g.focus == A_MOVE || g.focus == A_PAN) focus(right ? A_PAN : A_MOVE);
+    bool right = key == LV_KEY_RIGHT, horizontal = key == LV_KEY_LEFT || right;
+    if (g.view == CONFIRM) {
+        if (horizontal) focus(right ? A_SAVE : A_DISMISS);
+        return;
+    }
+    if (g.view == REPORT || g.view == DETAILS) {
+        bool goals = g.focus >= A_PERFORMANCE && g.focus <= A_QUALITY;
+        bool has_goals = g.w.action[A_PERFORMANCE] != NULL;
+        if (horizontal) {
+            if (g.focus == A_EXIT) activate(right ? A_NEXT : A_PREVIOUS);
+            else if (goals) {
+                if (right && g.focus < A_QUALITY) activate((action_t)(g.focus + 1));
+                if (!right && g.focus > A_PERFORMANCE) activate((action_t)(g.focus - 1));
+            } else if (g.focus == A_DETAILS && right) {
+                focus(g.w.action[A_SUMMARY] ? A_SUMMARY : has_goals ? A_APPLY : A_EXIT);
+            } else if (g.focus == A_SUMMARY) focus(right ? A_APPLY : A_DETAILS);
+            else if (g.focus == A_APPLY) focus(right ? A_EXIT : g.w.action[A_SUMMARY] ? A_SUMMARY : A_DETAILS);
+        } else if (key == LV_KEY_UP) {
+            if (goals) focus(A_EXIT);
+            else if (has_goals) focus((action_t)(A_PERFORMANCE + g.goal));
+            else focus(g.focus == A_EXIT ? A_DETAILS : A_EXIT);
+        } else if (key == LV_KEY_DOWN) {
+            focus(g.focus == A_EXIT || goals ? A_DETAILS : A_EXIT);
+        }
+        return;
+    }
+    action_t mode = (action_t)(A_QUICK + g.mode);
+    action_t stick = g.mode == BENCH_MODE_QUICK ? A_MOVE : A_PAN;
+    if (horizontal) {
+        if (g.focus <= A_REPEAT) {
+            if (right && g.focus < A_REPEAT) activate((action_t)(g.focus + 1));
+            if (!right && g.focus > A_QUICK) activate((action_t)(g.focus - 1));
+        } else if (g.focus == A_MOVE || g.focus == A_PAN) focus(right ? A_PAN : A_MOVE);
         else if (g.focus == A_START || g.focus == A_RESULTS) focus(right ? A_RESULTS : A_START);
     } else if (key == LV_KEY_UP) {
-        if (g.focus == A_START || g.focus == A_RESULTS) focus(g.full ? A_PAN : A_MOVE);
-        else if (g.focus == A_MOVE || g.focus == A_PAN || g.focus == A_EXIT) focus(g.full ? A_FULL : A_QUICK);
+        if (g.focus == A_START || g.focus == A_RESULTS) focus(stick);
+        else if (g.focus == A_MOVE || g.focus == A_PAN || g.focus == A_EXIT) focus(mode);
         else focus(A_EXIT);
     } else if (key == LV_KEY_DOWN) {
-        if (g.focus == A_EXIT) focus(g.full ? A_FULL : A_QUICK);
-        else if (g.focus == A_QUICK || g.focus == A_FULL) focus(g.full ? A_PAN : A_MOVE);
+        if (g.focus == A_EXIT) focus(mode);
+        else if (g.focus <= A_REPEAT) focus(stick);
         else if (g.focus == A_MOVE || g.focus == A_PAN) focus(A_START);
     }
 }
 
 void ui_bench_tap(int x, int y) {
-    if (!g.w.root) return;
+    if (inactive() || !g.w.root) return;
     lv_obj_update_layout(g.w.root);
     for (int i = 0; i < A_ACTIONS; ++i) {
         if (!ui_tap_hit(g.w.action[i], x, y)) continue;

@@ -68,6 +68,7 @@ typedef enum {
     APP_CHANGED_STATE,    /* discovery: a console's state, firmware or running app changed */
     APP_CHANGED_UPDATE,   /* the release check answered: app_update_version() */
     APP_CHANGED_AVATAR,   /* a PSN account's avatar picture arrived (net/avatar.h) */
+    APP_CHANGED_SETTINGS, /* explicitly applied comparison, or a settings write failed */
 } app_change_t;
 
 typedef void (*app_listener_t)(app_change_t what);
@@ -123,6 +124,7 @@ void app_login_pin_submit(const char *pin);
 
 /* the UI edited config_get(): save shortly (debounced, sliders fire on every step) */
 void app_settings_changed(void);
+bool app_settings_unsaved(void); /* retry budget exhausted */
 
 /* a release newer than this build: its version ("0.3"), "" while none is known */
 const char *app_update_version(void);

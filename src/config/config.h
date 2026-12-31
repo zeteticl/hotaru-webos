@@ -70,6 +70,7 @@ typedef struct {
 } debug_settings_t;
 
 enum { LAB_AUTO, LAB_LAN_ONLY, LAB_PREFER_LAN, LAB_PSN_ONLY };
+enum { UI_NORMAL, UI_LITE, UI_MINIMAL };
 
 typedef struct {
     int route;      /* Lab override. Auto uses the saved route for each console. */
@@ -80,6 +81,8 @@ typedef struct {
     bool improved, adaptive;   /* frame pacing and automatic playout delay for both engines */
     bool udp_exact;            /* Lab X per-socket drop statistics when readable */
     bool compact, transparent; /* Stream Health presentation */
+    bool ui_monitor;           /* Home performance readout, independent of Stream Health */
+    int ui_mode;               /* UI_NORMAL, UI_LITE or UI_MINIMAL */
 } lab_settings_t;
 
 typedef struct {

@@ -2,6 +2,8 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <SDL.h>
+void ui_bench_lifecycle(const SDL_Event *event);
 void ui_bench_open(void);
 bool ui_bench_visible(void);
 void ui_bench_tick(void);

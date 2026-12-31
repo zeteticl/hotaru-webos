@@ -54,8 +54,10 @@ static int g_host_count;
 static int g_selected = -1;
 static conn_state_t g_conn = CONN_IDLE;
 static int g_progress;
-static bool g_login_pin;                /* the console asked for the login PIN; the UI shows a prompt */
-static Uint32 g_save_at;                /* 0 = no settings edit pending */
+static bool g_login_pin; /* the console asked for the login PIN; the UI shows a prompt */
+static Uint32 g_save_at; /* 0 = no settings edit pending */
+static unsigned g_save_retries;
+static bool g_save_failed;
 static Uint32 g_pad_next;               /* throttle for forwarding the pad to a running session */
 static bool g_pad_live;                 /* the last forward had a pad: send it released when the pad goes */
 static bool g_pad_fwd;                  /* the pad was being forwarded: send it released when that stops */
@@ -410,10 +412,28 @@ void app_probe_force(void) {
 }
 bool app_probe_forced(void) { return g_probe_forced; }
 
-static void save_pending(void) {
-    if (!g_save_at) return;
-    g_save_at = 0;
-    config_save();
+bool app_settings_unsaved(void) { return g_save_failed; }
+
+static void save_after(Uint32 delay) {
+    g_save_at = SDL_GetTicks() + delay;
+    if (!g_save_at) g_save_at = 1;
+}
+
+/* Keep edits in memory on failure. Bound retries so an unwritable directory
+ * cannot trigger a synchronous filesystem call on every UI tick. */
+static void save_pending(bool exiting) {
+    if (!g_save_at && !g_save_failed) return;
+    if (config_save()) {
+        g_save_at = g_save_retries = 0;
+        g_save_failed = false;
+    } else if (!exiting && g_save_retries < 3) {
+        save_after(1000u << g_save_retries);
+        ++g_save_retries;
+    } else {
+        g_save_at = 0;
+        g_save_failed = true;
+        if (!exiting) notify(APP_CHANGED_SETTINGS);
+    }
 }
 
 void app_init(app_listener_t listener) {
@@ -434,7 +454,7 @@ void app_quit(void) {
         bench_pan_set(false);
         bench_move_set(false);
     }
-    save_pending();
+    save_pending(true);
     disc_set(false);
     if (!testing) session_stop(); /* release the session thread before the logger closes */
     session_reg_stop();
@@ -444,8 +464,8 @@ void app_quit(void) {
 
 void app_settings_changed(void) {
     probe_apply();
-    g_save_at = SDL_GetTicks() + SETTINGS_SAVE_MS;
-    if (!g_save_at) g_save_at = 1;
+    g_save_retries = 0;
+    save_after(SETTINGS_SAVE_MS);
 }
 
 const char *app_update_version(void) { return update_latest(); }
@@ -1240,6 +1260,7 @@ void app_reg_cancel(void) {
 
 enum {
     BENCH_QUICK = 8,
+    BENCH_FRESH_MS = 500,
     BENCH_CONNECT_MS = 30000,
     BENCH_WINDOW_MS = 10000,
     BENCH_FAILURE_LIMIT = 3,
@@ -1253,6 +1274,9 @@ static struct {
     int failures;
     uint64_t frames, accepted, bytes, delay_sum;
     unsigned delay_weight;
+    unsigned hist[BENCH_HIST_MAX_MS + 1];
+    uint64_t turn_bytes[2];
+    unsigned turn_time[2];
 } g_run;
 
 const bench_state_t *app_bench_state(void) { return &g_bench; }
@@ -1292,51 +1316,55 @@ const char *app_bench_unavailable(void) {
     return NULL;
 }
 
-/* Successful runs only. Preserve test order for exact ties and for unranked attempts. */
-static bool better(const bench_row_t *a, const bench_row_t *b) {
-    if (a->result != BENCH_OK) return false;
-    if (b->result != BENCH_OK) return true;
-    if (a->gaps_min != b->gaps_min) return a->gaps_min < b->gaps_min;
-    if (a->accepted_fps != b->accepted_fps) return a->accepted_fps > b->accepted_fps;
-    if (a->stream.height != b->stream.height) return a->stream.height > b->stream.height;
-    return a->max_gap_ms >= 0 && (b->max_gap_ms < 0 || a->max_gap_ms < b->max_gap_ms);
-}
-
-int bench_rank_rows(const bench_state_t *s, int order[BENCH_COUNT]) {
-    int rows = 0;
-    for (int i = 0; i < s->count && i < BENCH_COUNT; ++i) {
-        if (s->row[i].result == BENCH_EMPTY) continue;
-        int j = rows++;
-        while (j && better(&s->row[i], &s->row[order[j - 1]])) {
-            order[j] = order[j - 1];
-            --j;
-        }
-        order[j] = i;
+int bench_mode_count(bench_mode_t mode) {
+    switch (mode) {
+        case BENCH_MODE_QUICK: return BENCH_QUICK;
+        case BENCH_MODE_FULL: return BENCH_COUNT;
+        case BENCH_MODE_PRESET: return 6;
+        case BENCH_MODE_REPEAT: return 18;
+        default: return 0;
     }
-    return rows;
 }
 
-bool bench_comparison_ready(const bench_state_t *s) {
-    if (!s || s->phase != BENCH_END || (s->count != BENCH_QUICK && s->count != BENCH_COUNT) || s->done != s->count ||
-        s->passed != s->count)
+void bench_mode_profile(int index, bench_mode_t mode, bench_row_t *out) {
+    if (index < 0 || index >= bench_mode_count(mode)) {
+        bench_profile(-1, false, out);
+        return;
+    }
+    if (mode == BENCH_MODE_QUICK || mode == BENCH_MODE_FULL) {
+        bench_profile(index, mode == BENCH_MODE_FULL, out);
+        return;
+    }
+    /* Pair each preset across engines. Rotate the first preset each pass and
+     * reverse the engine order on pass two to reduce order bias. */
+    static const int preset[] = { 2, 50, 58 };
+    int pass = index / 6;
+    int profile = preset[(index / 2 + pass) % 3] + ((index ^ pass) & 1);
+    bench_profile(profile, true, out);
+}
+
+bool app_bench_apply(bench_goal_t goal) {
+    if (!g_running || app_bench_running() || g_conn != CONN_IDLE || goal < 0 || goal >= BENCH_GOAL_COUNT) return false;
+    int best = bench_recommend(&g_bench, goal);
+    if (best < 0 || best >= g_bench.count) return false;
+    const bench_row_t *r = &g_bench.row[best];
+    config_t *cfg = config_get();
+    stream_settings_t old = cfg->stream;
+    lab_settings_t lab = cfg->lab;
+    cfg->stream = r->stream;
+    cfg->stream.custom = false;
+    cfg->lab.core = r->core;
+    cfg->lab.improved = r->improved;
+    cfg->lab.adaptive = r->adaptive;
+    cfg->stream.custom = config_stream_preset(app_stream_h264_only()) == PRESET_CUSTOM;
+    if (!config_save()) {
+        cfg->stream = old;
+        cfg->lab = lab;
         return false;
-    /* The raw rows stay in profile order even when the report sorts its index list.
-     * Checking every slot excludes duplicate profiles and missing engine partners. */
-    for (int i = 0; i < s->count; ++i) {
-        const bench_row_t *r = &s->row[i];
-        if (r->result != BENCH_OK || r->windows != BENCH_WINDOWS || r->sample_ms < BENCH_WINDOWS * BENCH_WINDOW_MS ||
-            r->sample_ms >= 2 * BENCH_WINDOWS * BENCH_WINDOW_MS || r->max_gap_ms < 0 || !isfinite(r->fps) ||
-            r->fps <= 0 || !isfinite(r->accepted_fps) || r->accepted_fps <= 0 || !isfinite(r->mbps) || r->mbps <= 0 ||
-            !isfinite(r->gaps_min) || r->gaps_min < 0)
-            return false;
-        bench_row_t expected;
-        bench_profile(i, s->count == BENCH_COUNT, &expected);
-        const stream_settings_t *a = &r->stream, *b = &expected.stream;
-        if (r->core != expected.core || r->improved != expected.improved || r->adaptive != expected.adaptive ||
-            a->width != b->width || a->height != b->height || a->fps != b->fps || a->codec != b->codec ||
-            a->hdr != b->hdr || a->bitrate_kbps != b->bitrate_kbps || a->smooth_ms != b->smooth_ms)
-            return false;
     }
+    g_save_at = g_save_retries = 0;
+    g_save_failed = false;
+    notify(APP_CHANGED_SETTINGS);
     return true;
 }
 
@@ -1360,14 +1388,15 @@ static void bench_pause(const char *reason) {
 static void bench_finish(bench_result_t result, const char *reason, bench_action_t action) {
     /* Release the sticks while the session is still live. Never take the normal
      * Disconnect route, which can ask the console to enter rest mode. */
-    bench_pan_neutral();
     bool paused = g_bench.phase == BENCH_PAUSE;
     bench_row_t *row = &g_bench.row[g_bench.index];
+    if (!paused) bench_pan_elapsed(&row->right_ms, &row->left_ms);
+    bench_pan_neutral();
     if (action == BENCH_BUSY && g_bench.retry < BENCH_BUSY_RETRIES) {
         /* Keep done and the failure streak unchanged. Discard any partial samples
          * before reconnecting to this same profile and warming up from scratch. */
         ++g_bench.retry;
-        bench_profile(g_bench.index, g_bench.count == BENCH_COUNT, row);
+        bench_mode_profile(g_bench.index, g_bench.mode, row);
         bench_pause("PS5 busy.");
         return;
     }
@@ -1410,6 +1439,9 @@ static void bench_begin_round(void) {
     g_run.lab.adaptive = row->adaptive;
     g_run.frames = g_run.accepted = g_run.bytes = g_run.delay_sum = 0;
     g_run.delay_weight = 0;
+    memset(g_run.hist, 0, sizeof(g_run.hist));
+    memset(g_run.turn_bytes, 0, sizeof(g_run.turn_bytes));
+    memset(g_run.turn_time, 0, sizeof(g_run.turn_time));
     g_progress = 0;
     g_stream_used = row->stream;
     bench_phase(BENCH_CONNECT);
@@ -1420,7 +1452,10 @@ static void bench_begin_round(void) {
     set_conn(CONN_CONNECTING);
 }
 
-bool app_bench_start(bool full) {
+bool app_bench_start(bool full) { return app_bench_start_mode(full ? BENCH_MODE_FULL : BENCH_MODE_QUICK); }
+
+bool app_bench_start_mode(bench_mode_t mode) {
+    if (!bench_mode_count(mode)) return false;
     if (app_bench_unavailable() || !route_entry_for(g_selected, ROUTE_LAN, &g_conn_cfg)) return false;
     /* Freeze one pairing for the complete run. No saved route or config gets edited,
      * even if a previous user settings change is saved by app_tick during the test. */
@@ -1438,8 +1473,9 @@ bool app_bench_start(bool full) {
     g_run.lab = config_get()->lab;
     g_run.lab.route = LAB_LAN_ONLY;
     memset(&g_bench, 0, sizeof(g_bench));
-    g_bench.count = full ? BENCH_COUNT : BENCH_QUICK;
-    for (int i = 0; i < g_bench.count; ++i) bench_profile(i, full, &g_bench.row[i]);
+    g_bench.mode = mode;
+    g_bench.count = bench_mode_count(mode);
+    for (int i = 0; i < g_bench.count; ++i) bench_mode_profile(i, mode, &g_bench.row[i]);
     bench_begin_round();
     return true;
 }
@@ -1482,7 +1518,49 @@ static void bench_event(const session_event_t *ev) {
 
 /* Accumulate actual interval totals. Do not average the menu's smoothed RX samples
  * or use the measured bitrate as a proxy for picture quality. */
+static double video_rate(uint64_t bytes, unsigned ms) { return ms ? 8.0 * bytes / (1000.0 * ms) : 0; }
+
+static unsigned bench_percentile(unsigned pct) {
+    unsigned total = 0;
+    for (unsigned i = 0; i <= BENCH_HIST_MAX_MS; ++i) total += g_run.hist[i];
+    unsigned target = (total * pct + 99) / 100;
+    for (unsigned i = 0; i < BENCH_HIST_MAX_MS; ++i) {
+        if (g_run.hist[i] >= target) return i;
+        target -= g_run.hist[i];
+    }
+    return BENCH_HIST_MAX_MS;
+}
+
+static bool long_pan(void) { return g_bench.mode != BENCH_MODE_QUICK && bench_pan_enabled() && !bench_move_enabled(); }
+
 static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
+    double fps = 1000.0 * w->accepted / w->ms;
+    if (!row->windows || fps < row->min_fps) row->min_fps = fps;
+    for (unsigned i = 0; i <= BENCH_HIST_MAX_MS; ++i) g_run.hist[i] += w->hist[i];
+    row->p95_ms = bench_percentile(95);
+    row->p99_ms = bench_percentile(99);
+    row->stall_ms += w->stall_ms;
+    /* Attribute a gap crossing an interval boundary to the interval in which
+     * it closes. At the very end also charge the unclosed tail exactly once. */
+    if (row->windows + 1 == BENCH_WINDOWS && w->tail_ms >= 50) {
+        row->gaps++;
+        row->stall_ms += w->tail_ms;
+        if ((int)w->tail_ms > row->max_gap_ms) row->max_gap_ms = (int)w->tail_ms;
+    }
+    /* The first three half-windows cover the right sweep, the last three
+     * the left. These are payload estimates, not optical motion detection. */
+    for (unsigned h = 0; h < 2; h++) {
+        uint64_t bytes = h ? w->second_bytes : w->first_bytes;
+        unsigned ms = h ? w->ms - 5000 : 5000;
+        if (video_rate(bytes, ms) < 1.0) row->low_ms += ms;
+        if (long_pan()) {
+            int dir = row->windows * 2 + h >= 3;
+            g_run.turn_bytes[dir] += bytes;
+            g_run.turn_time[dir] += ms;
+            row->right_mbps = video_rate(g_run.turn_bytes[0], g_run.turn_time[0]);
+            row->left_mbps = video_rate(g_run.turn_bytes[1], g_run.turn_time[1]);
+        }
+    }
     row->windows++;
     row->sample_ms += w->ms;
     row->gaps += w->gaps;
@@ -1518,6 +1596,13 @@ static void bench_tick(void) {
     }
     bench_window_t w;
     bench_row_t *row = &g_bench.row[g_bench.index];
+    /* Check on every control tick, independent of 10-second report delivery. */
+    if (g_bench.phase == BENCH_MEASURE && (bench_move_enabled() || bench_pan_enabled()) &&
+        !session_bench_video_fresh(BENCH_FRESH_MS)) {
+        row->motion = BENCH_MOTION_STALLED;
+        bench_finish(BENCH_FAILED, "Video stalled. Sticks released.", BENCH_CONTINUE);
+        return;
+    }
     unsigned expected = g_bench.phase == BENCH_WARM ? 1u : row->windows + 2u;
     if (!session_bench_window(&w) || w.id < expected) {
         if (now - g_run.window_at >= 2 * BENCH_WINDOW_MS) bench_finish(BENCH_FAILED, "No new samples.", BENCH_CONTINUE);
@@ -1528,18 +1613,40 @@ static void bench_tick(void) {
         return;
     }
     g_run.window_at = now;
-    /* Never drive a stick into a session that failed to deliver a picture.
-     * A single submission cannot establish a gap interval. */
+    if (w.tail_ms > BENCH_FRESH_MS || !session_bench_video_fresh(BENCH_FRESH_MS) ||
+        (g_bench.phase == BENCH_MEASURE && w.max_gap_ms > BENCH_FRESH_MS)) {
+        row->motion = BENCH_MOTION_STALLED;
+        bench_finish(BENCH_FAILED, "Video stalled for over 500 ms.", BENCH_CONTINUE);
+        return;
+    }
     if (!w.frames || !w.bytes || w.accepted < 2 || w.max_gap_ms < 0) {
         bench_finish(BENCH_FAILED, "Too few video submissions.", BENCH_CONTINUE);
         return;
     }
     if (g_bench.phase == BENCH_WARM) {
+        row->warm_mbps = video_rate(w.bytes, w.ms);
         bench_phase(BENCH_MEASURE);
         return;
     }
     bench_accumulate(row, &w);
-    if (row->windows == BENCH_WINDOWS) bench_finish(BENCH_OK, NULL, BENCH_CONTINUE);
+    if ((uint64_t)w.accepted * 1000 < (uint64_t)w.ms * 50 || (uint64_t)w.rejects * 99 > w.accepted) {
+        bench_finish(BENCH_FAILED, "Under 50 fps or over 1% rejected.", BENCH_CONTINUE);
+        return;
+    }
+    if (row->windows == BENCH_WINDOWS) {
+        if (long_pan()) {
+            unsigned right, left;
+            bench_pan_elapsed(&right, &left);
+            if (right < 14500 || right > 15500 || left < 14500 || left > 15500 || row->sample_ms > 30500) {
+                bench_finish(BENCH_FAILED, "Pan timing outside tolerance.", BENCH_CONTINUE);
+                return;
+            }
+            double peak = fmax(row->right_mbps, row->left_mbps);
+            row->motion =
+                peak >= row->warm_mbps * 1.25 && peak >= row->warm_mbps + 0.5 ? BENCH_MOTION_LIKELY : BENCH_MOTION_LOW;
+        }
+        bench_finish(BENCH_OK, NULL, BENCH_CONTINUE);
+    }
 }
 
 /* ---------- main loop ---------- */
@@ -1629,7 +1736,7 @@ void app_tick(void) {
     while (session_poll(&ev)) session_ev(&ev);
     session_reg_event_t rev;
     while (session_reg_poll(&rev)) reg_event(&rev);
-    if (g_save_at && (Sint32)(SDL_GetTicks() - g_save_at) >= 0) save_pending();
+    if (g_save_at && (Sint32)(SDL_GetTicks() - g_save_at) >= 0) save_pending(false);
     if (g_restart_at && (Sint32)(SDL_GetTicks() - g_restart_at) >= 0) restart_attempt();
     if (update_poll()) notify(APP_CHANGED_UPDATE);
     if (avatar_poll()) notify(APP_CHANGED_AVATAR);

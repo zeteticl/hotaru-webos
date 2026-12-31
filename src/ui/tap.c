@@ -68,7 +68,7 @@ static void drag(int x, int y, bool finish, bool cancel) {
         ui_perf_drag(g_tap.x, g_tap.y, x, y, &g_tap.steps, finish, cancel);
 }
 
-static void abort_contact(void) {
+void ui_tap_cancel(void) {
     if (g_tap.source != NONE && g_tap.dragging) drag(g_tap.x, g_tap.y, true, true);
     g_tap.source = NONE;
 }
@@ -93,7 +93,7 @@ void ui_tap_event(const SDL_Event *e) {
             (e->type == SDL_WINDOWEVENT &&
              (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST || e->window.event == SDL_WINDOWEVENT_HIDDEN ||
               e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED)))
-            abort_contact();
+            ui_tap_cancel();
         return;
     }
     mark_event(finger, down, up);
@@ -105,7 +105,7 @@ void ui_tap_event(const SDL_Event *e) {
         device = e->tfinger.touchId;
         float fx = e->tfinger.x, fy = e->tfinger.y;
         if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) {
-            abort_contact();
+            ui_tap_cancel();
             return;
         }
         x = LV_MIN(w - 1, (int)(fx * w));
@@ -123,7 +123,7 @@ void ui_tap_event(const SDL_Event *e) {
         if (win) SDL_GetWindowSize(win, &width, &height);
         int mx = motion ? e->motion.x : e->button.x, my = motion ? e->motion.y : e->button.y;
         if (mx < 0 || my < 0 || mx >= width || my >= height) {
-            abort_contact();
+            ui_tap_cancel();
             return;
         }
         x = (int)((Sint64)mx * w / width);
@@ -139,7 +139,7 @@ void ui_tap_event(const SDL_Event *e) {
              * contact can recover if the platform never delivered its release. */
             bool stale = now - g_tap.down > TAP_LIMIT_MS && source == g_tap.source && device == g_tap.device &&
                          contact == g_tap.contact;
-            abort_contact();
+            ui_tap_cancel();
             if (!stale) return;
         }
         if (g_tap.previous && g_tap.previous != source && now - g_tap.last < TAP_ECHO_MS &&
@@ -158,7 +158,7 @@ void ui_tap_event(const SDL_Event *e) {
     }
     if (source != g_tap.source || device != g_tap.device || contact != g_tap.contact) return;
     if (surface() != g_tap.layer) {
-        abort_contact();
+        ui_tap_cancel();
         return;
     }
     if (!g_tap.dragging && !nearby(x, y, g_tap.x, g_tap.y)) {

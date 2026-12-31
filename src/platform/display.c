@@ -75,6 +75,23 @@ void display_set_draw(bool draw) {
 
 static unsigned g_frames;       /* presented since display_take_stats() */
 static unsigned long g_flushed; /* pixels LVGL redrew in them */
+static struct {
+    lv_obj_t *panel;
+    uint64_t first, ticks;
+    bool outside;
+} g_timing;
+
+void display_timing_begin(lv_obj_t *panel) {
+    g_timing.panel = panel;
+    g_timing.first = g_timing.ticks = 0;
+    g_timing.outside = false;
+}
+
+uint64_t display_timing_end(double *present_ms) {
+    g_timing.panel = NULL;
+    *present_ms = g_timing.first ? 1000.0 * g_timing.ticks / SDL_GetPerformanceFrequency() : 0;
+    return g_timing.first;
+}
 
 void display_take_stats(unsigned *frames, unsigned long *pixels) {
     *frames = g_frames;
@@ -86,6 +103,11 @@ void display_take_stats(unsigned *frames, unsigned long *pixels) {
 static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) {
     int w = area->x2 - area->x1 + 1, h = area->y2 - area->y1 + 1;
     g_flushed += (unsigned long)w * (unsigned long)h;
+    if (g_timing.panel && !g_timing.outside) {
+        lv_area_t box;
+        lv_obj_get_coords(g_timing.panel, &box);
+        g_timing.outside = area->x1 < box.x1 || area->y1 < box.y1 || area->x2 > box.x2 || area->y2 > box.y2;
+    }
     if (g_draw) {
         SDL_Rect r = { area->x1, area->y1, w, h };
         SDL_UpdateTexture(g_tex, &r, px, w * (int)sizeof(lv_color_t));
@@ -99,7 +121,14 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) 
             SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_BLEND);
             SDL_RenderCopy(g_ren, g_tex, NULL, NULL);
         }
+        uint64_t before = g_timing.panel && g_timing.outside ? SDL_GetPerformanceCounter() : 0;
         SDL_RenderPresent(g_ren);
+        if (before) {
+            uint64_t after = SDL_GetPerformanceCounter();
+            g_timing.ticks += after - before;
+            if (!g_timing.first) g_timing.first = after;
+            g_timing.outside = false;
+        }
         g_frames++;
     }
     lv_disp_flush_ready(drv);
