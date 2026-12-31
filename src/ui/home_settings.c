@@ -25,20 +25,24 @@
 #include "smooth.h"
 #include "tap.h"
 
-#define MAX_ROWS   5
-#define SUM_X      (HOME_PROW_W + 40)
-#define SUM_W      (HOME_PANEL_W - SUM_X)
-#define SUM_H      (5 * HOME_PROW_H + 4 * HOME_PROW_GAP)
-#define SUM_PAD    36
-#define SUM_CW     (SUM_W - 2 * SUM_PAD - 4) /* the summary card's content width (inside its border) */
-#define PACING_Y   150
-#define APPLY_Y    370
-#define HOLD_MS    400 /* presses closer than this are a held key: a meter speeds up */
-#define BUZZ_MS    250 /* turning rumble on: a short buzz shows it works */
-#define BUZZ_LEVEL 160
-#define PAD_BATT_W 132 /* the controller summary's battery gauge, and the level it shows as a share of it */
-#define PAD_BATT_H 14
-#define PAD_BATT_Y 326
+#define MAX_ROWS      5
+#define PAD_CHECK_MS  32
+#define PAD_CHECK_Y   (3 * (HOME_PROW_H + HOME_PROW_GAP) + SP_S)
+#define PAD_CHECK_H   (SUM_H - PAD_CHECK_Y)
+#define PAD_CHECK_COL ((HOME_PROW_W - 2 * SP_2XL) / 3)
+#define SUM_X         (HOME_PROW_W + 40)
+#define SUM_W         (HOME_PANEL_W - SUM_X)
+#define SUM_H         (5 * HOME_PROW_H + 4 * HOME_PROW_GAP)
+#define SUM_PAD       36
+#define SUM_CW        (SUM_W - 2 * SUM_PAD - 4) /* the summary card's content width (inside its border) */
+#define PACING_Y      150
+#define APPLY_Y       370
+#define HOLD_MS       400 /* presses closer than this are a held key: a meter speeds up */
+#define BUZZ_MS       250 /* turning rumble on: a short buzz shows it works */
+#define BUZZ_LEVEL    160
+#define PAD_BATT_W    132 /* the controller summary's battery gauge, and the level it shows as a share of it */
+#define PAD_BATT_H    14
+#define PAD_BATT_Y    326
 
 typedef enum { ROW_SEG, ROW_METER, ROW_TOGGLE, ROW_ACTION, ROW_INFO, ROW_ACCOUNT } row_kind_t;
 typedef enum { ACT_NONE, ACT_ADD_ACCOUNT } row_action_t;
@@ -84,8 +88,11 @@ static struct {
     lv_obj_t *sum_big, *sum_txt, *sum_fill, *sum_note; /* Stream */
     lv_obj_t *sum_pacing, *sum_when;
     lv_obj_t *pad_art_box, *pad_art, *pad_name, *pad_state, *pad_note; /* Controller */
-    lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct;                 /* Controller: the battery gauge */
-    lv_obj_t *log_card, *log, *log_size;                               /* Log */
+    lv_obj_t *pad_readout[3];
+    lv_timer_t *pad_timer;
+    int pad_sample;
+    lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct; /* Controller: the battery gauge */
+    lv_obj_t *log_card, *log, *log_size;               /* Log */
     bool log_compact;
     int preview_mbps; /* Zero outside a bitrate drag. Never store a preview in the configuration. */
     lv_coord_t log_drag_y;
@@ -252,10 +259,67 @@ static void build_stream(void) {
     lv_obj_set_pos(g.sum_when, 0, APPLY_Y);
 }
 
+/* Only poll while the Controller page is visible. Preview the same contact
+ * filter as play. No session calls, logs, finger positions or event history.
+ * Starting a real stream re-arms the filter independently of this preview. */
+static void pad_preview(lv_timer_t *timer) {
+    (void)timer;
+    if (g.shown != SET_PAD || input_streaming() || !lv_obj_is_visible(g.panel[SET_PAD])) return;
+    input_pad_t raw = { 0 }, filtered = { 0 };
+    const input_settings_t *in = &config_get()->input;
+    bool online = input_pad_get(&raw);
+    bool touches = online && input_pad_touches();
+    bool click = online && (raw.buttons & PAD_BTN_TOUCHPAD);
+    bool contact = online && in->touchpad && input_pad_for_stream(&filtered, in->ignore_taps) && filtered.touch_down;
+    int sample = online | (touches << 1) | (raw.touch_down << 2) | (click << 3) | (contact << 4);
+    if (g.pad_sample == sample) return;
+    g.pad_sample = sample;
+    const char *finger = !touches ? "Unavailable" : raw.touch_down ? "Touching" : "Lifted";
+    const char *button = !online ? "Disconnected" : click ? "Pressed" : "Released";
+    const char *output = !online          ? "--"
+                         : click          ? (contact ? "Click + touch" : "Click")
+                         : contact        ? "Touch only"
+                         : raw.touch_down ? "Ignored"
+                                          : "None";
+    lv_label_set_text_static(g.pad_readout[0], finger);
+    lv_label_set_text_static(g.pad_readout[1], button);
+    lv_label_set_text_static(g.pad_readout[2], output);
+    lv_obj_set_style_text_color(g.pad_readout[1], C(click ? COL_OK : COL_TEXT), 0);
+    lv_obj_set_style_text_color(g.pad_readout[2], C(click || contact ? COL_PSN_HI : COL_TEXT), 0);
+}
+
+static void pad_preview_delete(lv_event_t *event) {
+    (void)event;
+    if (g.pad_timer) lv_timer_del(g.pad_timer);
+    g.pad_timer = NULL;
+}
+
+static void build_pad_check(void) {
+    lv_obj_t *box = ctl_rect(g.panel[SET_PAD], HOME_PROW_W, PAD_CHECK_H, R_MD, COL_SHADE, LV_OPA_30);
+    lv_obj_set_y(box, PAD_CHECK_Y);
+    lv_obj_set_pos(ctl_label(box, FONT_SMALL, COL_PSN_HI, "TOUCHPAD CHECK"), SP_2XL, SP_M);
+    lv_obj_set_pos(ctl_label(box, FONT_CAPTION, COL_SUBTLE,
+                             "Rest a finger, then press down. This preview sends nothing to the console."),
+                   SP_2XL, SP_2XL + SP_S);
+    static const char *const title[] = { "Finger", "Touchpad button", "Game input preview" };
+    for (int i = 0; i < 3; ++i) {
+        int x = SP_2XL + i * PAD_CHECK_COL;
+        lv_obj_set_pos(ctl_label(box, FONT_CAPTION, COL_MUTED, title[i]), x, PAD_CHECK_H - 90);
+        g.pad_readout[i] = ctl_label(box, FONT_BODY, COL_TEXT, "--");
+        lv_obj_set_pos(g.pad_readout[i], x, PAD_CHECK_H - 56);
+    }
+    g.pad_sample = -1;
+    g.pad_timer = lv_timer_create(pad_preview, PAD_CHECK_MS, NULL);
+    lv_timer_pause(g.pad_timer);
+    lv_obj_add_event_cb(box, pad_preview_delete, LV_EVENT_DELETE, NULL);
+}
+
 static void build_pad(void) {
     input_settings_t *in = &config_get()->input;
     row_toggle(add_row(SET_PAD, "Rumble and triggers", "Use vibration and supported PS5 trigger effects"), &in->rumble);
-    row_toggle(add_row(SET_PAD, "Touchpad", "Send touches to the console"), &in->touchpad);
+    row_toggle(add_row(SET_PAD, "Touchpad", ""), &in->touchpad);
+    row_toggle(add_row(SET_PAD, "Ignore light taps", ""), &in->ignore_taps);
+    build_pad_check();
     lv_obj_t *c = summary(SET_PAD, "CONTROLLER");
     g.pad_art_box = ctl_obj(c);
     lv_obj_set_size(g.pad_art_box, SUM_CW, 200);
@@ -597,9 +661,16 @@ static void refresh_pad(void) {
     lv_label_set_text(g.rows[SET_PAD][0].caption, on && !input_pad_rumbles()
                                                       ? "No rumble here. Trigger effects depend on the pad"
                                                       : "Use vibration and supported PS5 trigger effects");
-    lv_label_set_text(g.rows[SET_PAD][1].caption, on && !input_pad_touches()
-                                                      ? "Its touches do not reach the console on this TV"
-                                                      : "Send touches to the console");
+    const input_settings_t *in = &config_get()->input;
+    bool no_touch = on && !input_pad_touches();
+    lv_label_set_text_static(g.rows[SET_PAD][1].caption,
+                             no_touch ? "This controller reports no finger positions on this TV."
+                                      : "Send finger movements to the game. Physical clicks work even when off.");
+    const char *hint = "Touches start when you swipe or press down. Turn this off for tap controls.";
+    if (no_touch) hint = "This setting needs a controller and TV that report finger positions.";
+    else if (!in->touchpad) hint = "Turn on Touchpad to use swipes. Physical clicks still work.";
+    else if (!in->ignore_taps) hint = "The game receives every touch. Turn this on if light taps trigger actions.";
+    lv_label_set_text_static(g.rows[SET_PAD][2].caption, hint);
 }
 
 static void refresh_account(void) {
@@ -673,6 +744,12 @@ void home_settings_show(int panel) {
     for (int p = 0; p < SET__N; p++)
         if (p != panel) lv_obj_add_flag(g.panel[p], LV_OBJ_FLAG_HIDDEN);
     g.shown = panel;
+    if (g.pad_timer) {
+        if (panel == SET_PAD) {
+            lv_timer_resume(g.pad_timer);
+            lv_timer_ready(g.pad_timer);
+        } else lv_timer_pause(g.pad_timer);
+    }
     if (panel < 0 || panel >= SET__N) return;
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
     if (panel == SET_LAB) home_lab_refresh();
@@ -834,6 +911,7 @@ static void edit_row(int panel, int row, uint32_t key) {
             *r->flag = v;
             app_settings_changed();
             if (panel == SET_ABOUT) refresh_probe();
+            if (panel == SET_PAD) refresh_pad();
             if (v && r->flag == &config_get()->input.rumble && input_pad_rumbles()) {
                 input_rumble(BUZZ_LEVEL, BUZZ_LEVEL);
                 lv_timer_set_repeat_count(lv_timer_create(buzz_end_cb, BUZZ_MS, NULL), 1);

@@ -57,8 +57,9 @@ typedef struct {
 } stream_settings_t;
 
 typedef struct {
-    bool rumble;   /* the console's rumble reaches the pad */
-    bool touchpad; /* touches on the pad's touchpad reach the console (its click always does) */
+    bool rumble;      /* the console's rumble reaches the pad */
+    bool touchpad;    /* touches on the pad's touchpad reach the console (its click always does) */
+    bool ignore_taps; /* wait for a swipe or physical click before forwarding a contact */
 } input_settings_t;
 
 typedef struct {

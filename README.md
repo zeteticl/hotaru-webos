@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 1.0.2
+# Hotaru Lab X2 · 1.0.3
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -33,17 +33,27 @@ The [local diagnostics file](docs/lab-x2.md#log-size-and-diagnostics) restarts a
 enables single buffering and improved frame scheduling. See the
 [trade-offs and restart instructions](docs/lab-x2.md#ui-performance-and-monitoring).
 
+### Controller touchpad
+
+**Settings > Controller > Ignore light taps** keeps swipes and physical clicks
+while filtering resting fingers. Turn it off for games that need every touch.
+[Touchpad settings](docs/lab-x2.md#controller-touchpad) are independent of TV touch controls.
+
 ### Compare playback modes on a local PS5
 
 Open **Settings > Lab > Stream benchmark**. Start with **Preset** for the three presets
 on both engines. **Preset Repeat** runs each combination three times. **Quick** tests
-8 playback combinations and **Full** tests 64 video and playback combinations.
+10 playback combinations and **Full** tests 80 video and playback combinations.
+**Latency** compares the two engines with smoothing off (0 ms). **Extended** runs
+144 combinations including 150 and 200 ms manual limits. **Run metrics** shows
+mean smoothing wait, CPU, resident memory and automated right-stick commands.
 Each run reconnects to the same PIN-paired PS5. Both movement switches start off.
 Prepare a safe single-player scene before enabling either stick. In every test,
 **Right stick (Pan)** holds 80% right for 15 seconds, then 80% left for 15 seconds
 after warm-up. Leave **Left stick (Move)** off to isolate camera movement.
 See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark).
-Complete comparisons offer three recommendations. Saving one requires confirmation.
+Choose Performance, Balanced, Quality or Lowest buffering after a complete
+comparison. Saving a recommendation requires confirmation.
 Partial results stay in test order. The previews use simulated data.
 
 Both Stream Health layouts show whether Hotaru has captured the controller.

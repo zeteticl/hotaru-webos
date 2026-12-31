@@ -301,6 +301,7 @@ static struct {
     /* Only benchmark sessions collect these, under the same lock as the window counters. */
     bool benchmark;
     uint64_t first_bytes;
+    uint64_t wait_ms; /* elapsed video pacing sleeps, attributed on submission */
     unsigned stall_ms, hist[BENCH_HIST_MAX_MS + 1];
     unsigned pace_restarts; /* smoothing: stalls longer than the delay (pacer_t.restarts) */
     /* session_stats(): monotonic totals and the live window over them, for the stream menu */
@@ -367,12 +368,18 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
     (void)user;
     int mode = SDL_AtomicGet(&g_pace);
     unsigned queue_wait = mode & PACE_STATS ? SDL_GetTicks() - pushed_ms : 0;
+    uint32_t before_wait = 0;
+    bool slept = false;
     if (mode & (PACE_AUTO | PACE_LIMIT)) {
         double due = pacer_schedule_ex(&g_vpace, pushed_ms, g_frame_ms, mode & PACE_LIMIT, (mode & PACE_IMPROVED) != 0,
                                        (mode & PACE_AUTO) != 0, (mode & PACE_SCHEDULE) != 0);
         SDL_AtomicSet(&g_av_delay_ms, (int)g_vpace.delay_ms);
-        int32_t wait = (int32_t)(due - (double)SDL_GetTicks());
-        if (wait > 0) SDL_Delay((Uint32)wait);
+        before_wait = SDL_GetTicks();
+        int32_t wait = (int32_t)(due - (double)before_wait);
+        if (wait > 0) {
+            slept = true;
+            SDL_Delay((Uint32)wait);
+        }
     } else if (g_vpace.next_ms > 0) {
         pacer_reset(&g_vpace);
         SDL_AtomicSet(&g_av_delay_ms, 0);
@@ -384,6 +391,9 @@ static void video_feed_cb(int tag, uint8_t *data, size_t len, uint32_t pushed_ms
     /* Publish the submission before the status query can block across a window boundary. */
     if (g_lock) SDL_LockMutex(g_lock);
     video_submission_locked(accepted, submitted);
+    /* Reuse the clocks bracketing SDL_Delay. Count actual wake-up time,
+     * including oversleep, without charging queue residence or the NDL call. */
+    if (g_stats.benchmark && slept) g_stats.wait_ms += t0 - before_wait;
     if (took > g_stats.push_max_ms) g_stats.push_max_ms = took;
     if (queue_wait > g_stats.video_wait_max_ms) g_stats.video_wait_max_ms = queue_wait;
     g_stats.pace_restarts = g_vpace.restarts;
@@ -1465,6 +1475,8 @@ static void stats_tick(void) {
                                            .ms = dt,
                                            .frames = frames,
                                            .accepted = g_stats.video_accepted,
+                                           .wait_ms = g_stats.wait_ms,
+                                           .wait_frames = g_stats.video_accepted + vrej,
                                            .gaps = long_gaps,
                                            .rejects = vrej,
                                            .skips = audio_skips,
@@ -1483,6 +1495,7 @@ static void stats_tick(void) {
         memcpy(g_bench.window.hist, g_stats.hist, sizeof(g_stats.hist));
         memset(g_stats.hist, 0, sizeof(g_stats.hist));
         g_stats.first_bytes = 0;
+        g_stats.wait_ms = 0;
         g_stats.stall_ms = 0;
         g_bench.previous_restarts = restarts;
     }

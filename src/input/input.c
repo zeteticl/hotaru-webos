@@ -81,7 +81,8 @@ void input_set_streaming(bool on) {
     gamepad_streaming(on);
 }
 
-bool input_pad_get(input_pad_t *out) { return gamepad_get(out); }
+bool input_pad_get(input_pad_t *out) { return gamepad_get(out, false); }
+bool input_pad_for_stream(input_pad_t *out, bool ignore_taps) { return gamepad_get(out, ignore_taps); }
 
 bool input_streaming(void) { return g_in.streaming; }
 

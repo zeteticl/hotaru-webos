@@ -18,6 +18,8 @@ static struct {
     Uint32 start, last;
     Uint32 changed, right_ms, left_ms;
     int16_t left, right;
+    int min, max, previous;
+    unsigned switches, interruptions, updates;
 } motion;
 
 /* Track the time between actual changes to the requested horizontal axis.
@@ -36,6 +38,18 @@ void bench_pan_elapsed(unsigned *right, unsigned *left) {
         if (motion.right > 0) *right += dt;
         if (motion.right < 0) *left += dt;
     }
+}
+
+void bench_pan_snapshot(bench_row_t *row, bool interrupted) {
+    if (!motion.active) return;
+    bench_pan_elapsed(&row->right_ms, &row->left_ms);
+    row->pan_min = motion.min;
+    row->pan_max = motion.max;
+    row->pan_peak = (unsigned)(motion.max > -motion.min ? motion.max : -motion.min);
+    row->pan_switches = motion.switches;
+    row->pan_interruptions = motion.interruptions;
+    if (interrupted && motion.right && SDL_GetTicks() - motion.start < LIMIT_MS) ++row->pan_interruptions;
+    row->pan_updates = motion.updates;
 }
 
 void bench_pan_neutral(void) {
@@ -74,6 +88,8 @@ void bench_pan_tick(void) {
         motion.index = b->index;
         motion.start = motion.changed = now;
         motion.right_ms = motion.left_ms = 0;
+        motion.min = motion.max = motion.previous = 0;
+        motion.switches = motion.interruptions = motion.updates = 0;
         motion.last = now - REFRESH_MS;
     }
     Uint32 elapsed = now - motion.start;
@@ -87,6 +103,14 @@ void bench_pan_tick(void) {
     }
     if (motion.left == pad.left_x && motion.right == pad.right_x && now - motion.last < REFRESH_MS) return;
     account_until(now);
+    /* Count commands sent by this benchmark, never a player's live input. */
+    if (pad.right_x) {
+        ++motion.updates;
+        if (motion.previous && (motion.previous < 0) != (pad.right_x < 0)) ++motion.switches;
+        motion.previous = pad.right_x;
+        if (pad.right_x > motion.max) motion.max = pad.right_x;
+        if (pad.right_x < motion.min) motion.min = pad.right_x;
+    } else if (motion.right && elapsed < LIMIT_MS) ++motion.interruptions;
     motion.left = pad.left_x;
     motion.right = pad.right_x;
     motion.last = now;

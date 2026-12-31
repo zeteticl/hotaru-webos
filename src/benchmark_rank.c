@@ -47,6 +47,7 @@ static bool better(const bench_state_t *s, int ai, int bi, bench_goal_t goal) {
     bench_audio_t aa = bench_profile_audio(s, ai), ab = bench_profile_audio(s, bi);
     if (aa != ab) return aa < ab;
 
+    if (goal == BENCH_GOAL_BUFFER && a->wait_avg_ms != b->wait_avg_ms) return a->wait_avg_ms < b->wait_avg_ms;
     /* All runs take the same number of windows. Tiny differences in their elapsed time must
      * not decide between equal gap counts, even if the displayed per-minute rates differ. */
     if (a->gaps != b->gaps) return a->gaps < b->gaps;
@@ -69,7 +70,14 @@ static bool better(const bench_state_t *s, int ai, int bi, bench_goal_t goal) {
         if (a->skips != b->skips) return a->skips < b->skips;
     }
 
-    if (goal != BENCH_PERFORMANCE) {
+    if (goal == BENCH_PERFORMANCE || goal == BENCH_GOAL_BUFFER) {
+        /* Use comparable measurements only after delivery and audio health tie.
+         * Round to one core percentage point and one MiB to avoid false precision. */
+        int ca = whole_ms(a->cpu_avg), cb = whole_ms(b->cpu_avg);
+        if (ca != cb) return ca < cb;
+        int ra = whole_ms(a->rss_avg_mib), rb = whole_ms(b->rss_avg_mib);
+        if (ra != rb) return ra < rb;
+    } else {
         if (a->stream.height != b->stream.height) return a->stream.height > b->stream.height;
         int ra = a->stream.bitrate_kbps, rb = b->stream.bitrate_kbps;
         if (goal == BENCH_QUALITY && ra != rb) return ra > rb;
@@ -155,6 +163,7 @@ int bench_recommend(const bench_state_t *s, bench_goal_t goal) {
                 if (same_profile(&s->row[order[j]], r)) ++prior;
             if (prior != REPEATS / 2) continue;
         }
+        if (goal == BENCH_GOAL_BUFFER && (!isfinite(r->wait_avg_ms) || r->wait_avg_ms < 0)) continue;
         if (best < 0 || better(s, index, best, goal)) best = index;
     }
     return best;

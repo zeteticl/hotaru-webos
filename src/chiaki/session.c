@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "../log.h"
+#include "../media/pacer.h"
 
 #define SIM_PIN_MS     2000 /* simulated chiaki_regist round trip */
 #define SIM_CODE_MS    1200 /* simulated PSN token exchange */
@@ -77,6 +78,10 @@ static struct {
     bool bench;
     lab_settings_t bench_lab;
     uint32_t bench_accept_until;
+    pacer_t bench_pacer;
+    uint32_t bench_ready_ms;
+    unsigned bench_wait_id;
+    uint64_t bench_wait_ms;
     bool bench_stop_rx, bench_quiet, bench_motion, bench_audio_rejected, bench_no_audio, bench_blip, bench_partial_warm;
 } g_session;
 
@@ -167,6 +172,9 @@ bool session_start_bench(const config_host_t *host, const stream_settings_t *str
         g_session.bench = true;
         g_session.bench_lab = *lab;
         g_session.bench_lab.route = LAB_LAN_ONLY;
+        pacer_reset(&g_session.bench_pacer);
+        g_session.bench_ready_ms = g_session.bench_wait_id = 0;
+        g_session.bench_wait_ms = 0;
         /* Time since connection. A stale stream stops arriving, while mid and
          * tail keep receiving video but reject all subsequent submissions. */
         const char *fault = getenv("HOTARU_SIM_BENCH_FAULT");
@@ -196,6 +204,31 @@ static uint32_t sim_bench_last(uint32_t elapsed, unsigned fps) {
     if (elapsed > g_session.bench_accept_until) elapsed = g_session.bench_accept_until;
     uint64_t accepted = (uint64_t)elapsed * fps / 1000;
     return (uint32_t)((accepted * 1000 + fps - 1) / fps);
+}
+
+/* Drive the real pacer with the simulated steady input cadence. A single
+ * feeder becomes available when the previous frame's virtual sleep ends.
+ * Charge only its remaining sleep after dequeue. Polls of the same completed
+ * window must neither replay frames nor advance the pacer a second time. */
+static uint64_t sim_bench_wait(unsigned id, unsigned fps, unsigned frames) {
+    const lab_settings_t *lab = &g_session.bench_lab;
+    int limit = g_session.stream.smooth_ms;
+    if (!frames || (!lab->adaptive && limit <= 0)) return 0;
+    if (g_session.bench_wait_id == id) return g_session.bench_wait_ms;
+    uint32_t start = (id - 1) * SIM_BENCH_MS;
+    uint64_t total = 0;
+    for (unsigned i = 1; i <= frames; ++i) {
+        uint32_t arrival = start + (i * 1000 + fps - 1) / fps;
+        uint32_t now = g_session.bench_ready_ms > arrival ? g_session.bench_ready_ms : arrival;
+        double due = pacer_schedule_ex(&g_session.bench_pacer, arrival, 1000.0 / fps, limit, lab->improved,
+                                       lab->adaptive, lab->improved_schedule);
+        uint32_t sleep_ms = due > now ? (uint32_t)(due - now) : 0;
+        total += sleep_ms;
+        g_session.bench_ready_ms = now + sleep_ms;
+    }
+    g_session.bench_wait_id = id;
+    g_session.bench_wait_ms = total;
+    return total;
 }
 
 bool session_bench_video_fresh(uint32_t max_age_ms) {
@@ -231,6 +264,8 @@ bool session_bench_window(bench_window_t *out) {
                              .frames = frames,
                              .accepted = accepted,
                              .rejects = frames - accepted,
+                             .wait_ms = sim_bench_wait(id, fps, frames),
+                             .wait_frames = frames,
                              .audio_attempts = audio_attempts,
                              .audio_rejects = g_session.bench_audio_rejected ? audio_attempts : 0,
                              .bytes = bytes,

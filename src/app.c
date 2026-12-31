@@ -1259,7 +1259,9 @@ void app_reg_cancel(void) {
 /* ---------- LAN benchmark (main thread, one session and one settings snapshot at a time) ---------- */
 
 enum {
-    BENCH_QUICK = 8,
+    BENCH_QUICK = 10,
+    BENCH_FULL = 80,
+    BENCH_EXTENDED_GROUP = 18,
     BENCH_FRESH_MS = 500,
     BENCH_CONNECT_MS = 30000,
     BENCH_WINDOW_MS = 10000,
@@ -1275,7 +1277,9 @@ static struct {
     Uint32 phase_at, window_at;
     int failures;
     uint64_t frames, accepted, bytes, delay_sum;
-    unsigned delay_weight;
+    unsigned delay_weight, wait_frames;
+    uint64_t wait_ms;
+    bool wait_missing;
     unsigned hist[BENCH_HIST_MAX_MS + 1];
     uint64_t turn_bytes[2];
     unsigned turn_time[2];
@@ -1286,22 +1290,27 @@ const bench_state_t *app_bench_state(void) { return &g_bench; }
 
 bool app_bench_running(void) { return g_bench.phase != BENCH_IDLE && g_bench.phase != BENCH_END; }
 
-void bench_profile(int index, bool full, bench_row_t *out) {
-    if (!out) return;
-    *out = (bench_row_t){ .max_gap_ms = -1, .delay_ms = -1 };
-    if (index < 0 || index >= (full ? BENCH_COUNT : BENCH_QUICK)) return;
-    /* Alternate engines on each identical video/pacing profile. Quick uses the last eight combinations. */
-    int mode = full ? index : BENCH_COUNT - BENCH_QUICK + index;
-    out->core = (mode & 1) != 0;
-    out->improved = (mode & 2) != 0;
-    out->adaptive = (mode & 4) != 0;
-    out->stream = (stream_settings_t){ .codec = (mode & 32) ? CODEC_H265 : CODEC_H264,
-                                       .width = (mode & 16) ? 1920 : 1280,
-                                       .height = (mode & 16) ? 1080 : 720,
+/* Each quality has engine pairs. Off bypasses the pacer, so testing #49
+ * twice there would duplicate a setting. Auto also stores a zero manual limit. */
+_Static_assert(BENCH_COUNT == 8 * BENCH_EXTENDED_GROUP && BENCH_FULL == 8 * BENCH_QUICK,
+               "each video profile must contain all distinct pacing settings");
+static void bench_video_profile(int video, int playback, bench_row_t *out) {
+    static const int cap[] = { 0, 100, 100, 0, 0, 150, 150, 200, 200 };
+    int pair = playback / 2;
+    out->core = (playback & 1) != 0;
+    out->improved = pair > 0 && !(pair & 1);
+    out->adaptive = pair == 3 || pair == 4;
+    out->stream = (stream_settings_t){ .codec = (video & 4) ? CODEC_H265 : CODEC_H264,
+                                       .width = (video & 2) ? 1920 : 1280,
+                                       .height = (video & 2) ? 1080 : 720,
                                        .fps = 60,
-                                       .bitrate_kbps = (mode & 8) ? 20000 : 10000,
-                                       .smooth_ms = out->adaptive ? 0 : 100,
+                                       .bitrate_kbps = (video & 1) ? 20000 : 10000,
+                                       .smooth_ms = cap[pair],
                                        .custom = true };
+}
+
+void bench_profile(int index, bool full, bench_row_t *out) {
+    bench_mode_profile(index, full ? BENCH_MODE_FULL : BENCH_MODE_QUICK, out);
 }
 
 const char *app_bench_unavailable(void) {
@@ -1322,7 +1331,9 @@ const char *app_bench_unavailable(void) {
 int bench_mode_count(bench_mode_t mode) {
     switch (mode) {
         case BENCH_MODE_QUICK: return BENCH_QUICK;
-        case BENCH_MODE_FULL: return BENCH_COUNT;
+        case BENCH_MODE_FULL: return BENCH_FULL;
+        case BENCH_MODE_EXTENDED: return BENCH_COUNT;
+        case BENCH_MODE_LATENCY: return 2;
         case BENCH_MODE_PRESET: return 6;
         case BENCH_MODE_REPEAT: return 18;
         default: return 0;
@@ -1330,20 +1341,26 @@ int bench_mode_count(bench_mode_t mode) {
 }
 
 void bench_mode_profile(int index, bench_mode_t mode, bench_row_t *out) {
-    if (index < 0 || index >= bench_mode_count(mode)) {
-        bench_profile(-1, false, out);
-        return;
+    if (!out) return;
+    *out = (bench_row_t){ .max_gap_ms = -1,
+                          .delay_ms = -1,
+                          .wait_avg_ms = -1,
+                          .cpu_avg = -1,
+                          .cpu_peak = -1,
+                          .rss_avg_mib = -1,
+                          .rss_peak_mib = -1,
+                          .peak_zone_mc = -1 };
+    if (index < 0 || index >= bench_mode_count(mode)) return;
+    if (mode == BENCH_MODE_PRESET || mode == BENCH_MODE_REPEAT) {
+        /* Same three presets as before. Rotate each pass and reverse the engine order on pass two. */
+        static const int video[] = { 0, 6, 7 };
+        int pass = index / 6;
+        bench_video_profile(video[(index / 2 + pass) % 3], 4 + ((index ^ pass) & 1), out);
+    } else {
+        int group = mode == BENCH_MODE_EXTENDED ? BENCH_EXTENDED_GROUP : BENCH_QUICK;
+        int video = mode == BENCH_MODE_QUICK || mode == BENCH_MODE_LATENCY ? 7 : index / group;
+        bench_video_profile(video, index % group, out);
     }
-    if (mode == BENCH_MODE_QUICK || mode == BENCH_MODE_FULL) {
-        bench_profile(index, mode == BENCH_MODE_FULL, out);
-        return;
-    }
-    /* Pair each preset across engines. Rotate the first preset each pass and
-     * reverse the engine order on pass two to reduce order bias. */
-    static const int preset[] = { 2, 50, 58 };
-    int pass = index / 6;
-    int profile = preset[(index / 2 + pass) % 3] + ((index ^ pass) & 1);
-    bench_profile(profile, true, out);
 }
 
 bool app_bench_apply(bench_goal_t goal) {
@@ -1393,8 +1410,9 @@ static void bench_finish(bench_result_t result, const char *reason, bench_action
      * Disconnect route, which can ask the console to enter rest mode. */
     bool paused = g_bench.phase == BENCH_PAUSE;
     bench_row_t *row = &g_bench.row[g_bench.index];
-    if (!paused) bench_pan_elapsed(&row->right_ms, &row->left_ms);
+    if (!paused) bench_pan_snapshot(row, result != BENCH_OK);
     bench_pan_neutral();
+    if (g_bench.phase == BENCH_MEASURE) bench_resources_tick(row, true);
     if (action == BENCH_BUSY && g_bench.retry < BENCH_BUSY_RETRIES) {
         /* Keep done and the failure streak unchanged. Discard any partial samples
          * before reconnecting to this same profile and warming up from scratch. */
@@ -1406,6 +1424,14 @@ static void bench_finish(bench_result_t result, const char *reason, bench_action
     if (!paused || g_bench.retry) { /* an ordinary pause belongs to an already recorded profile */
         row->result = result;
         row->reason = reason;
+        /* One bounded aggregate per trial. No controller events, addresses or pairing data. */
+        log_msg("HL bench mode=%d run=%d total=%d result=%d core=%d improved=%d auto=%d smooth_ms=%d "
+                "sample_ms=%u wait_avg_ms=%.3f cpu_avg=%.2f cpu_peak=%.2f rss_avg_mib=%.2f rss_peak_mib=%.2f "
+                "peak_zone_mc=%d right_ms=%u left_ms=%u pan_min=%d pan_max=%d switches=%u interruptions=%u updates=%u",
+                (int)g_bench.mode, g_bench.index + 1, g_bench.count, (int)result, row->core, row->improved,
+                row->adaptive, row->stream.smooth_ms, row->sample_ms, row->wait_avg_ms, row->cpu_avg, row->cpu_peak,
+                row->rss_avg_mib, row->rss_peak_mib, row->peak_zone_mc, row->right_ms, row->left_ms, row->pan_min,
+                row->pan_max, row->pan_switches, row->pan_interruptions, row->pan_updates);
         if (result != BENCH_CANCELLED) g_bench.done++;
         if (result == BENCH_OK) {
             ++g_bench.passed;
@@ -1441,7 +1467,9 @@ static void bench_begin_round(void) {
     g_run.lab.improved = row->improved;
     g_run.lab.adaptive = row->adaptive;
     g_run.frames = g_run.accepted = g_run.bytes = g_run.delay_sum = 0;
-    g_run.delay_weight = 0;
+    g_run.delay_weight = g_run.wait_frames = 0;
+    g_run.wait_ms = 0;
+    g_run.wait_missing = false;
     memset(g_run.hist, 0, sizeof(g_run.hist));
     memset(g_run.turn_bytes, 0, sizeof(g_run.turn_bytes));
     memset(g_run.turn_time, 0, sizeof(g_run.turn_time));
@@ -1579,6 +1607,10 @@ static void bench_accumulate(bench_row_t *row, const bench_window_t *w) {
     g_run.frames += w->frames;
     g_run.accepted += w->accepted;
     g_run.bytes += w->bytes;
+    if (!w->wait_frames) g_run.wait_missing = true;
+    g_run.wait_ms += w->wait_ms;
+    g_run.wait_frames += w->wait_frames;
+    row->wait_avg_ms = g_run.wait_missing ? -1 : (double)g_run.wait_ms / g_run.wait_frames;
     if (w->delay_ms >= 0) {
         g_run.delay_sum += (uint64_t)w->delay_ms * w->ms;
         g_run.delay_weight += w->ms;
@@ -1636,6 +1668,7 @@ static void bench_tick(void) {
         /* A partial first window can give a static scene an artificial rise. */
         g_run.reliable_baseline = (uint64_t)w.accepted * 1000 >= (uint64_t)w.ms * 50 && w.max_gap_ms <= BENCH_FRESH_MS;
         bench_phase(BENCH_MEASURE);
+        bench_resources_begin();
         return;
     }
     bench_accumulate(row, &w);
@@ -1759,6 +1792,7 @@ void app_tick(void) {
     if (app_bench_running()) {
         bench_tick();
         if (app_bench_running()) bench_pan_tick();
+        if (g_bench.phase == BENCH_MEASURE) bench_resources_tick(&g_bench.row[g_bench.index], false);
         return;
     }
 
@@ -1775,7 +1809,7 @@ void app_tick(void) {
         if ((Sint32)(now - g_pad_next) >= 8) {
             g_pad_next = now;
             input_pad_t ip;
-            if (input_pad_get(&ip)) {
+            if (input_pad_for_stream(&ip, config_get()->input.ignore_taps)) {
                 session_pad_t sp = { 0 };
                 sp.buttons = ip.buttons; /* input and session share the canonical bits */
                 sp.l2 = ip.l2;

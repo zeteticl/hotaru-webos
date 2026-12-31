@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 1.0.2
+# Hotaru Lab X2 · 1.0.3
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -116,6 +116,22 @@ and nonzero counters. The overlay and benchmark receive the original measurement
 | frames | fec_ok, fec_fail, idr_sent, idr_wait_drop, ref_failed |
 | reorder | old, ahead, skipped, late_returns |
 
+## Controller touchpad
+
+**Settings > Controller > Ignore light taps** is on by default, including when
+an older settings file has no preference for it. With **Touchpad** enabled, resting
+a finger on the pad sends no contact until you press down or swipe at least 24
+units on the 1920 by 1080 touch surface. A swipe sends finger coordinates without
+adding a click. Turn off **Ignore light taps** for games that need every touch.
+Release the button while keeping your finger still to end a stationary click.
+Turn off **Touchpad** to send only physical clicks. The TV touchscreen is separate.
+
+Use **Touchpad check** in Controller settings before connecting to the console.
+Rest a finger on the pad. With protection on, the button should show **Released**
+and the preview **Ignored**. Press down to see **Pressed**. A swipe should show
+**Touch only**. This local preview sends nothing to the console. If **Pressed**
+appears when you only touch the pad, the TV is already reporting a button event.
+
 ## Stream benchmark
 
 Select a local, PIN-paired PS5 on Home. Turn it on, sign in and prepare a safe
@@ -125,15 +141,21 @@ same PS5. The test never requests PSN fallback, wake or rest mode.
 
 | Test | Video requests at 60 fps SDR | Runs | Time before connections and retries |
 |---|---|---:|---:|
-| Quick | 1080p H.265 at 20 Mbps | 8 | 6 min 44 s |
-| Full | 720p and 1080p, H.264 and H.265, 10 and 20 Mbps | 64 | 55 min 16 s |
+| Latency | 1080p H.265 at 20 Mbps, smoothing off | 2 | 1 min 32 s |
+| Quick | 1080p H.265 at 20 Mbps | 10 | 8 min 28 s |
+| Full | 720p and 1080p, H.264 and H.265, 10 and 20 Mbps | 80 | 69 min 8 s |
+| Extended | Full with additional 150 and 200 ms manual caps | 144 | 124 min 36 s |
 | Preset | 720p H.264 at 10 Mbps, 1080p H.265 at 10 or 20 Mbps | 6 | 5 min |
 | Preset Repeat | Same six profiles in three passes with rotating order | 18 | 15 min 24 s |
 
-Quick and Full alternate both engines across improved frame pacing off/on and
-manual smoothing up to 100 ms or automatic smoothing starting at 150 ms and
-capped at 200 ms. Both preset tests use each engine with pacing #49 on and a
-manual cap of 100 ms. Test profiles are temporary.
+Each test alternates Lab X and Core #54. Latency requests Off on both engines.
+Off means zero extra smoothing. Network, decoding, display and controller delays
+still apply. With smoothing off, #49 has no effect, so the test skips that duplicate.
+Quick and Full also test manual 100 ms and Auto with #49 both off and on.
+Auto starts at 150 ms and can adjust up to 200 ms. Extended adds each manual
+150 and 200 ms cap with #49 off and on. Preset and Preset Repeat use #49 on and
+manual 100 ms. Profiles are temporary. Durations include 40 seconds per run and
+12 seconds between runs. Allow extra time for each connection and any retries.
 
 **Optional movement**. Left stick (Move) and Right stick (Pan) start off. Games
 can assign different actions to either stick. Avoid online play, menus and unsafe
@@ -182,6 +204,23 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
   **FPS range** is highest minus lowest accepted fps across the three runs.
   Select **All runs** to inspect individual measurements.
 
+**Run metrics** shows each trial in test order. A missing reading appears as
+`--`. The values cover the three measurement windows after warm-up.
+
+- **Wait** divides time spent sleeping for smoothing by video submissions,
+  including those requiring no sleep. It includes late wake-ups, excludes time
+  in the feeder queue and decoder, and cannot measure end-to-end latency.
+- **CPU** uses the app's user and system time divided by elapsed time. 100% is
+  one CPU core. **RSS** is the process's resident memory in MiB. The app samples
+  about once a second. A short spike can exceed the largest sampled value.
+- **Pan** measures right-stick requests sent by Hotaru. A complete turn normally
+  shows about 15 seconds per side, 80% peak travel, one reversal and zero early
+  returns to centre. Only the game can show how the camera responded.
+- With **Log stream metrics** on, one numeric `HL bench` summary per trial also
+  includes the signed axis extremes, update count and peak thermal zone 0 reading
+  in thousandths of a degree Celsius. A negative temperature means unavailable.
+  The summary includes only automated stick commands.
+
 **Audio rejects** shows rejected PCM submissions divided by all PCM submission
 attempts. More than 1% in any measured 10-second window excludes that profile from
 recommendations, including all three runs in Preset Repeat. Other profiles stay eligible.
@@ -190,12 +229,15 @@ windows lack submission data. Complete audio measurements rank first. When all e
 profiles have unknown audio, the recommendation uses video only. **Drop / skip** counts
 audio packets refused by the feeder and packets skipped to catch up, respectively.
 
-Within each eligible audio group all goals favour fewer long gaps, less time in them,
+Within each eligible audio group **Lowest buffering** first chooses the smallest
+measured mean smoothing wait, skipping unknown waits. Ties use Performance order.
+The other goals first favour fewer long gaps, less time in them,
 lower P99 and P95 intervals, fewer video rejects, then higher minimum and average
 accepted fps in fixed 0.3 fps bands capped at 60. For measured audio the next criteria
 are rejection rate, drops and skips. Playback clock resets are diagnostic only.
-**Performance** then compares buffer delay before resolution and maximum
-gap. **Balanced** and **Quality** first break stability ties by preferring 1080p,
+**Performance** then compares average app CPU rounded to a whole percentage
+point, then average RSS rounded to a whole MiB, before buffer delay, resolution
+and maximum gap. **Balanced** and **Quality** first break stability ties by preferring 1080p,
 then a 10 Mbps target or the higher target respectively. Exact ties keep test order.
 The table follows Performance order even when the highlighted recommendation changes.
 

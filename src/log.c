@@ -66,7 +66,7 @@ static bool numeric(const char *s) {
     static const char *groups[] = { "build ",  "cc ",      "sources ", "audio ",      "quality ", "reorder ",
                                     "output ", "profile ", "frames ",  "recovery ",   "route ",   "decoder ",
                                     "logger ", "display ", "session ", "connection ", "touch ",   "evdev ",
-                                    "pad ",    "startup ", NULL };
+                                    "pad ",    "startup ", "bench ",   NULL };
     unsigned i = 0;
     while (groups[i] && !starts(s, groups[i])) i++;
     if (!groups[i]) return false;

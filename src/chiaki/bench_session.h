@@ -12,6 +12,11 @@ typedef struct {
     unsigned audio_drops;                   /* audio packets refused by the feeder, separate from catch-up skips */
     uint64_t bytes;
     int max_gap_ms, delay_ms;
+    /* Actual time asleep for video pacing after dequeue, before calling NDL.
+     * Divide summed wait_ms by summed wait_frames, including zero waits and
+     * rejected submissions. A zero denominator means no samples. */
+    uint64_t wait_ms;
+    unsigned wait_frames;
     bool core;
     unsigned tail_ms;                     /* age of the last successful NDL submission, UINT_MAX if none this session */
     unsigned stall_ms;                    /* sum of completed gaps >= 50 ms, without histogram clipping */

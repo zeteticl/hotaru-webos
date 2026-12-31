@@ -16,7 +16,7 @@
  *
  * input never includes UI headers; it reports through input_hooks_t.
  * Streaming: while a session runs, input_set_streaming() stops the UI effects and
- * input_pad_get() exposes the raw pad the app forwards to chiaki/session.h.
+ * input_pad_get() exposes the raw pad. input_pad_for_stream() applies the optional tap filter.
  */
 #ifndef HOTARU_INPUT_H
 #define HOTARU_INPUT_H
@@ -117,12 +117,14 @@ bool input_pad_rumbles(void); /* the attached controller can rumble on this TV (
 bool input_pad_touches(void);
 
 /* While a session streams the pad drives the console, not the UI: its keys and scrolling
- * stop and the raw state is read with input_pad_get(). Set by ui.c on a
+ * stop and the state is read with input_pad_for_stream(). Set by ui.c on a
  * connection change. Buttons still held when streaming starts (the Circle that closed
  * the menu) stay out of input_pad_get() until they are released. */
 void input_set_streaming(bool on);
-bool input_streaming(void);                     /* the pad is captured for the console right now */
-bool input_pad_get(input_pad_t *out);           /* false when no pad is attached */
+bool input_streaming(void);           /* the pad is captured for the console right now */
+bool input_pad_get(input_pad_t *out); /* false when no pad is attached */
+/* Read once per forwarded sample. Physical buttons always pass through, including the touchpad click. */
+bool input_pad_for_stream(input_pad_t *out, bool ignore_taps);
 void input_rumble(uint8_t left, uint8_t right); /* 0..255; 0/0 stops (pad FF_RUMBLE) */
 /* a PS5's L2/R2 effect: a mode and 10 params each; input_triggers_off() frees the triggers */
 void input_triggers(const uint8_t left[11], const uint8_t right[11]);

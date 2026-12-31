@@ -4,10 +4,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { BENCH_COUNT = 64, BENCH_WINDOWS = 3, BENCH_PAUSE_MS = 12000 };
+enum { BENCH_COUNT = 144, BENCH_WINDOWS = 3, BENCH_PAUSE_MS = 12000 };
 enum { BENCH_PAN_SECONDS = 15, BENCH_PAN_PERCENT = 80 };
-typedef enum { BENCH_MODE_QUICK, BENCH_MODE_FULL, BENCH_MODE_PRESET, BENCH_MODE_REPEAT, BENCH_MODE_COUNT } bench_mode_t;
-typedef enum { BENCH_PERFORMANCE, BENCH_BALANCED, BENCH_QUALITY, BENCH_GOAL_COUNT } bench_goal_t;
+typedef enum {
+    BENCH_MODE_QUICK,
+    BENCH_MODE_FULL,
+    BENCH_MODE_PRESET,
+    BENCH_MODE_REPEAT,
+    BENCH_MODE_LATENCY,
+    BENCH_MODE_EXTENDED,
+    BENCH_MODE_COUNT
+} bench_mode_t;
+typedef enum { BENCH_PERFORMANCE, BENCH_BALANCED, BENCH_QUALITY, BENCH_GOAL_BUFFER, BENCH_GOAL_COUNT } bench_goal_t;
 typedef enum { BENCH_AUDIO_MEASURED, BENCH_AUDIO_UNKNOWN, BENCH_AUDIO_EXCLUDED } bench_audio_t;
 typedef enum { BENCH_MOTION_UNKNOWN, BENCH_MOTION_LIKELY, BENCH_MOTION_LOW, BENCH_MOTION_STALLED } bench_motion_t;
 typedef enum { BENCH_IDLE, BENCH_CONNECT, BENCH_WARM, BENCH_MEASURE, BENCH_PAUSE, BENCH_END } bench_phase_t;
@@ -23,6 +31,10 @@ typedef struct {
     double warm_mbps, right_mbps, left_mbps, min_fps, stall_ms;
     unsigned p95_ms, p99_ms; /* submission intervals. 250 is the overflow bin */
     unsigned right_ms, left_ms, low_ms;
+    unsigned pan_peak, pan_switches, pan_interruptions, pan_updates;
+    int pan_min, pan_max; /* signed horizontal commands, independent of the physical controller */
+    double wait_avg_ms, cpu_avg, cpu_peak, rss_avg_mib, rss_peak_mib; /* -1 when unavailable */
+    int peak_zone_mc; /* thermal zone 0 in millidegrees Celsius, -1 when unavailable */
     bench_motion_t motion;
     unsigned audio_attempts, audio_rejects, audio_drops; /* NDL calls, refused calls, feeder queue drops */
     bool audio_missing, audio_over_limit;                /* any measured window, excluding warm-up */
@@ -39,7 +51,7 @@ typedef struct {
 } bench_state_t;
 const bench_state_t *app_bench_state(void);
 const char *app_bench_unavailable(void); /* NULL if the selected console is eligible */
-bool app_bench_start(bool full);         /* full: 64 modes. quick: 8 at 1080p60 HEVC 20 Mbps */
+bool app_bench_start(bool full);         /* full: 80 modes. quick: 10 at 1080p60 HEVC 20 Mbps */
 int bench_mode_count(bench_mode_t mode);
 void bench_mode_profile(int index, bench_mode_t mode, bench_row_t *out);
 bool app_bench_start_mode(bench_mode_t mode);
@@ -65,4 +77,8 @@ void bench_move_set(bool enabled);
 bool bench_move_enabled(void);
 void bench_pan_tick(void);
 void bench_pan_neutral(void);
+void bench_pan_snapshot(bench_row_t *row, bool interrupted);
+/* Only the 30-second measurement on the main thread. No per-frame /proc reads. */
+void bench_resources_begin(void);
+void bench_resources_tick(bench_row_t *row, bool final);
 void bench_pan_elapsed(unsigned *right, unsigned *left);

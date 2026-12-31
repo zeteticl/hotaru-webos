@@ -982,7 +982,7 @@ static bool block_save(char *tmp, size_t cap) {
 static void test_stream_presets(void) {
     config_t *c = config_get();
     config_t saved = *c;
-    const int runs[] = { 4, 52, 60 };
+    const int runs[] = { 6, 66, 76 };
     bool matches = true;
     for (int core = 0; core <= 1; ++core) {
         for (int i = 0; i < PRESET_CUSTOM; ++i) {
@@ -1004,7 +1004,7 @@ static void test_stream_presets(void) {
                       c->lab.core == row.core && c->lab.route == (core ? LAB_LAN_ONLY : LAB_PSN_ONLY);
         }
     }
-    expect(matches, "presets match Full Test runs 4/52/60 or 3/51/59 without changing engine or route");
+    expect(matches, "presets match Full Test runs 6/66/76 or 5/65/75 without changing engine or route");
     c->stream.smooth_ms = 125;
     bool custom = config_stream_preset(false) == PRESET_CUSTOM;
     c->stream.smooth_ms = 100;
@@ -1056,6 +1056,7 @@ static void test_persistence(void) {
     c->stream.custom = true;
     c->input.rumble = false;
     c->input.touchpad = false;
+    c->input.ignore_taps = false;
     c->session.sleep_on_disconnect = true;
     config_host_t h = { .nickname = "Round \\ trip\nPS5",
                         .addr = "10.0.0.7",
@@ -1098,6 +1099,7 @@ static void test_persistence(void) {
     c->stream.bitrate_kbps = 5000; /* change memory: what comes back must be the file */
     config_host_remove(0);
     bool loaded = config_load();
+    expect(loaded && !c->input.ignore_taps, "the light tap preference survives a settings reload");
     expect(loaded && c->lab.core && c->lab.adaptive && !c->lab.improved && !c->lab.udp_exact && !c->lab.compact &&
                !c->lab.transparent,
            "X2 preferences persist beside the original pairing");
@@ -1154,6 +1156,8 @@ static void test_persistence(void) {
                config_stream_preset(false) == PRESET_CUSTOM && config_host_count() == 0 && !c->input.touchpad &&
                !c->session.sleep_on_disconnect,
            "a corrupt file: bad lines and unknown keys are skipped, good ones kept, the rest defaults");
+    expect(c->input.ignore_taps && !c->input.touchpad,
+           "legacy settings enable tap protection without re-enabling touch forwarding");
     unlink(config_path());
     bool dir_created = mkdir(config_path(), 0700) == 0;
     expect(dir_created && !config_load() && !config_host_count() && !config_psn_count(),
@@ -1690,29 +1694,67 @@ static void test_update_versions(void) {
            "a tag that is no version is never newer");
 }
 
-/* Count each combination independently of the order chosen by the scheduler. Quick fixes
- * the three video choices, leaving the two engines and both timing switches independent. */
-static bool bench_matrix(bool full, const bench_row_t *actual) {
-    uint64_t seen = 0;
-    for (int i = 0; i < (full ? 64 : 8); ++i) {
+/* Use independent expectations for the video grid and the timing choices inside
+ * each group. Off and Auto both store zero, but only Off bypasses the pacer. */
+static int bench_expected_count(bench_mode_t mode) {
+    switch (mode) {
+        case BENCH_MODE_LATENCY: return 2;
+        case BENCH_MODE_QUICK: return 10;
+        case BENCH_MODE_FULL: return 80;
+        case BENCH_MODE_EXTENDED: return 144;
+        case BENCH_MODE_PRESET: return 6;
+        case BENCH_MODE_REPEAT: return 18;
+        default: return 0;
+    }
+}
+
+static bool bench_matrix(bench_mode_t mode, const bench_row_t *actual) {
+    static const struct {
+        int limit;
+        bool adaptive, improved;
+    } timing[] = { { 0, false, false },  { 100, false, false }, { 100, false, true },
+                   { 0, true, false },   { 0, true, true },     { 150, false, false },
+                   { 150, false, true }, { 200, false, false }, { 200, false, true } };
+    int count = bench_expected_count(mode);
+    if (!count || count > BENCH_COUNT || bench_mode_count(mode) != count) return false;
+    bool preset = mode == BENCH_MODE_PRESET || mode == BENCH_MODE_REPEAT;
+    bool single = mode == BENCH_MODE_LATENCY || mode == BENCH_MODE_QUICK;
+    int stride = single || preset ? count : count / 8;
+    unsigned seen = 0, group = 0;
+    for (int i = 0; i < count; ++i) {
         bench_row_t generated;
-        if (!actual) bench_profile(i, full, &generated);
+        if (!actual) bench_mode_profile(i, mode, &generated);
         const bench_row_t *r = actual ? &actual[i] : &generated;
         const stream_settings_t *v = &r->stream;
         bool hd = v->height == 1080;
         if ((v->codec != CODEC_H264 && v->codec != CODEC_H265) || v->hdr || v->fps != 60 || (!hd && v->height != 720) ||
-            v->width != (hd ? 1920 : 1280) || (v->bitrate_kbps != 10000 && v->bitrate_kbps != 20000) ||
-            v->smooth_ms != (r->adaptive ? 0 : 100))
+            v->width != (hd ? 1920 : 1280) || (v->bitrate_kbps != 10000 && v->bitrate_kbps != 20000))
             return false;
-        unsigned code = 32 * (v->codec == CODEC_H265) + 16 * hd + 8 * (v->bitrate_kbps == 20000) + 4 * r->adaptive +
-                        2 * r->improved + r->core;
-        seen |= UINT64_C(1) << code;
+        if (preset) {
+            /* Rotate the first preset each pass, with Core first on pass two only. */
+            int pass = i / 6, choice = (i % 6 / 2 + pass) % 3;
+            if (hd != (choice != 0) || v->codec != (hd ? CODEC_H265 : CODEC_H264) ||
+                v->bitrate_kbps != (choice == 2 ? 20000 : 10000) || !r->improved || r->adaptive ||
+                v->smooth_ms != 100 || r->core != ((i % 2 != 0) != (pass == 1)))
+                return false;
+            continue;
+        }
+        int pair = (i % stride) / 2;
+        if (v->smooth_ms != timing[pair].limit || r->adaptive != timing[pair].adaptive ||
+            r->improved != timing[pair].improved || r->core != (i % 2 != 0))
+            return false;
+        unsigned code = 4 * (v->codec == CODEC_H265) + 2 * hd + (v->bitrate_kbps == 20000);
+        if (i % stride == 0) {
+            if (seen & (1u << code)) return false;
+            seen |= 1u << code;
+            group = code;
+        } else if (code != group) return false;
     }
-    return seen == (full ? UINT64_MAX : UINT64_C(0xff) << 56);
+    return preset || seen == (single ? 0x80u : 0xffu);
 }
 
 /* Advance only the scheduler between key/tap/shot calls. Rendering every 5 ms of a
- * 51-minute simulated test would obscure the boundary conditions and waste CPU. */
+ * two-hour simulated test would obscure the boundary conditions and waste CPU. */
 static void bench_advance(Uint32 ms) {
     g_now += ms;
     app_tick();
@@ -1725,6 +1767,16 @@ static bool bench_sticks(int left, int right) {
            !p->r2 && !p->touch_down && !p->motion;
 }
 
+/* Preserve the right stick's periodic refresh even when the comparison
+ * jumps between UI events. Fault injection still uses bench_advance. */
+static void bench_play(Uint32 ms) {
+    while (bench_pan_enabled() && ms > 50) {
+        bench_advance(50);
+        ms -= 50;
+    }
+    bench_advance(ms);
+}
+
 static bool bench_cycle(bool move, bool pan) {
     static const struct {
         Uint32 step;
@@ -1733,7 +1785,7 @@ static bool bench_cycle(bool move, bool pan) {
                   { 499, 0 }, { 1, 16384 },  { 1999, 16384 },  { 1, 0 } };
     bool ok = bench_sticks(0, pan ? 26214 : 0);
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) {
-        bench_advance(edges[i].step);
+        bench_play(edges[i].step);
         int x = edges[i].x;
         ok = bench_sticks(move ? x : 0, pan ? 26214 : 0) && ok;
     }
@@ -1753,12 +1805,14 @@ static void bench_shot(const char *name) {
 }
 
 /* No manual reconnects. The scheduler owns every session from the first Start to the results. */
-static void bench_complete(bool full, const config_t *saved) {
+static void bench_complete(bench_mode_t mode, const config_t *saved) {
     const bench_state_t *s = app_bench_state();
-    int count = full ? 64 : 8;
-    bool ok = s->count == count && bench_matrix(full, s->row);
+    int count = bench_expected_count(mode);
+    bool sticks = mode == BENCH_MODE_QUICK;
+    bool ok = s->mode == mode && s->count == count && bench_matrix(mode, s->row);
     for (int i = 0; i < count && ok; ++i) {
         const bench_row_t *r = &s->row[i];
+        bool off = !r->adaptive && r->stream.smooth_ms == 0;
         ok = s->index == i && s->done == i && s->phase == BENCH_CONNECT && bench_local("192.0.2.55") &&
              app_conn_state() == CONN_CONNECTING && bench_sticks(0, 0);
         bench_advance(3000);
@@ -1769,35 +1823,47 @@ static void bench_complete(bool full, const config_t *saved) {
         bench_advance(5000);
         ok = ok && s->phase == BENCH_MEASURE && !r->windows && !r->sample_ms &&
              !memcmp(config_get(), saved, sizeof(*saved));
-        /* The first cycle starts afresh on every round. Full leaves both switches off. */
-        ok = bench_cycle(!full, !full) && ok;
-        bench_advance(5000);
+        /* The first cycle starts afresh on every round. Only this Quick test enables the sticks. */
+        ok = bench_cycle(sticks, sticks) && ok;
+        bench_play(5000);
         ok = ok && r->windows == 1 && r->sample_ms == 10000 && s->phase == BENCH_MEASURE;
+        bench_window_t w, again;
+        ok = ok && session_bench_window(&w) && w.id == 2 && w.wait_frames == 600 &&
+             w.wait_frames == w.accepted + w.rejects && session_bench_window(&again) && again.wait_ms == w.wait_ms &&
+             again.wait_frames == w.wait_frames && fabs(r->wait_avg_ms - (double)w.wait_ms / w.wait_frames) < 0.0001;
         Uint32 midpoint = g_now + 5000;
-        if (!full && !i) {
+        if (sticks && !i) {
             bench_shot("lab-bench-run");
+            bench_advance(0); /* flush the refresh at the screenshot's final time */
             expect(find_visible_part(lv_layer_top(), "Measuring") &&
                        find_visible_part(lv_layer_top(), "Move + Pan right 80%"),
                    "the live strip names the measurement phase and enabled sticks");
         }
-        bench_advance(midpoint - g_now); /* screenshots also advance the simulated clock */
-        bench_advance(5000);
+        bench_play(midpoint - g_now); /* screenshots also advance the simulated clock */
+        bench_play(5000);
         ok = ok && r->windows == 2 && r->sample_ms == 20000 && s->phase == BENCH_MEASURE;
-        bench_advance(5000);
-        bench_advance(4000);
-        ok = ok && bench_sticks(full ? 0 : 16384, full ? 0 : -26214);
-        bench_advance(1000);
+        bench_play(5000);
+        bench_play(4000);
+        ok = ok && bench_sticks(sticks ? 16384 : 0, sticks ? -26214 : 0);
+        bench_play(1000);
         ok = ok && s->done == i + 1 && s->passed == s->done && r->result == BENCH_OK && r->windows == 3 &&
              r->sample_ms == 30000 && r->fps == 60 && r->accepted_fps == 60 &&
-             r->mbps == r->stream.bitrate_kbps / 1000 && r->delay_ms == (r->adaptive ? 150 : 100) && !r->gaps &&
-             r->right_ms == (full ? 0u : 15000u) && r->left_ms == (full ? 0u : 15000u) && !r->rejects && !r->skips &&
-             !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE && bench_sticks(0, 0);
+             r->mbps == r->stream.bitrate_kbps / 1000 && r->delay_ms == (r->adaptive ? 150 : r->stream.smooth_ms) &&
+             (off ? r->wait_avg_ms == 0 : r->wait_avg_ms > 0 && r->wait_avg_ms < 30) &&
+             (!(i % 2) || r->wait_avg_ms == s->row[i - 1].wait_avg_ms) && r->cpu_avg > 0 && r->cpu_avg <= r->cpu_peak &&
+             r->rss_avg_mib > 0 && r->rss_avg_mib <= r->rss_peak_mib && r->right_ms == (sticks ? 15000u : 0u) &&
+             r->left_ms == (sticks ? 15000u : 0u) && r->pan_peak == (sticks ? 26214u : 0u) &&
+             r->pan_switches == (sticks ? 1u : 0u) && (sticks ? r->pan_updates > 0 : r->pan_updates == 0) && !r->gaps &&
+             !r->rejects && !r->skips && !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE &&
+             bench_sticks(0, 0);
         if (i + 1 < count) {
             bench_advance(BENCH_PAUSE_MS - 1);
             ok = ok && s->phase == BENCH_PAUSE && !session_active_host() && bench_sticks(0, 0);
             bench_advance(1);
         }
-        if (!ok) printf("Benchmark mismatch at round %d, phase %d, windows %u\n", i + 1, s->phase, r->windows);
+        if (!ok)
+            printf("Benchmark mismatch mode %d round %d phase %d windows %u wait %.3f CPU %.2f RSS %.2f Pan %u\n", mode,
+                   i + 1, s->phase, r->windows, r->wait_avg_ms, r->cpu_avg, r->rss_avg_mib, r->pan_updates);
     }
     expect(bench_comparison_ready(s), "only the complete paired matrix is ready for comparison");
     bench_state_t invalid = *s;
@@ -1805,16 +1871,117 @@ static void bench_complete(bool full, const config_t *saved) {
     expect(!bench_comparison_ready(&invalid), "a duplicate profile cannot replace a missing engine");
     expect(ok && s->phase == BENCH_END && s->passed == count && !app_bench_running() && !bench_move_enabled() &&
                !bench_pan_enabled() && !memcmp(config_get(), saved, sizeof(*saved)),
-           full ? "Full completes all 64 profiles without movement or settings changes"
-                : "Quick completes eight LAN profiles with two sticks, warm-up excluded and a 12 s reconnect delay");
+           mode == BENCH_MODE_QUICK  ? "Quick completes ten LAN profiles with both sticks and a 12 s reconnect delay"
+           : mode == BENCH_MODE_FULL ? "Full completes 80 profiles without movement or settings changes"
+           : mode == BENCH_MODE_EXTENDED
+               ? "Extended measures 144 profiles, including the 150 and 200 ms caps"
+               : "Latency measures both engines with zero pacing wait and no settings change");
     if (app_bench_running()) app_bench_cancel();
     pump(750);
+    char page[32];
+    snprintf(page, sizeof(page), "Page 1 / %d", (count + 7) / 8);
     expect(ui_bench_visible() && find_visible_part(lv_layer_top(), "Benchmark results") &&
-               find_visible_part(lv_layer_top(), "BEST MEASURED") &&
-               find_visible_text(lv_layer_top(), full ? "Page 1 / 8" : "Page 1 / 1") && app_host(app_selected()) &&
-               app_host(app_selected())->state == HOST_READY,
+               find_visible_part(lv_layer_top(), "BEST MEASURED") && find_visible_text(lv_layer_top(), page) &&
+               app_host(app_selected()) && app_host(app_selected())->state == HOST_READY,
            "results appear automatically and disconnect leaves the simulated PS5 awake");
-    bench_shot(full ? "lab-bench-full" : "lab-bench-result");
+    bench_shot(mode == BENCH_MODE_QUICK      ? "lab-bench-result"
+               : mode == BENCH_MODE_FULL     ? "lab-bench-full"
+               : mode == BENCH_MODE_EXTENDED ? "lab-bench-extended"
+                                             : "lab-bench-latency");
+}
+
+/* Change only the measurements in a completed Quick matrix. Buffering is the
+ * actual wait per submission, independent of the configured cap or delay estimate. */
+static void test_buffer_ranking(const bench_state_t *s) {
+    bench_state_t test = *s;
+    for (int i = 0; i < test.count; ++i) test.row[i].wait_avg_ms = -1;
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) < 0 && bench_recommend(&test, BENCH_PERFORMANCE) >= 0,
+           "missing wait samples disable only the buffering recommendation");
+    test.row[2].wait_avg_ms = 12; /* Manual 100 ms */
+    test.row[6].wait_avg_ms = 8;  /* Auto */
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) == 6,
+           "a lower measured wait beats a lower manual cap and skips missing readings");
+    test.row[6].wait_avg_ms = NAN;
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) == 2, "non-finite wait readings cannot win");
+    test.row[0].wait_avg_ms = 0;
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) == 0, "a measured zero is a valid buffering result");
+    test.row[0].audio_missing = true;
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) == 2, "complete audio takes priority over a shorter wait");
+    test.row[0].audio_missing = false;
+    test.row[0].audio_over_limit = true;
+    expect(bench_recommend(&test, BENCH_GOAL_BUFFER) == 2, "a zero wait cannot rescue rejected audio");
+
+    /* Only the two Off profiles share a zero wait. Put them ahead on cadence
+     * so the remaining eight profiles cannot disturb the resource tie-breaks. */
+    test = *s;
+    for (int i = 2; i < test.count; ++i) test.row[i].p99_ms = 35;
+    bench_row_t *a = &test.row[0], *b = &test.row[1];
+    a->cpu_peak = b->cpu_peak = a->rss_peak_mib = b->rss_peak_mib = 100;
+    a->cpu_avg = 60;
+    b->cpu_avg = 25;
+    a->rss_avg_mib = b->rss_avg_mib = 70;
+    expect(bench_recommend(&test, BENCH_PERFORMANCE) == 1, "lower CPU use breaks a performance tie");
+    a->cpu_avg = b->cpu_avg;
+    b->rss_avg_mib = 40;
+    expect(bench_recommend(&test, BENCH_PERFORMANCE) == 1, "lower resident memory breaks a CPU tie");
+    b->rss_avg_mib = b->rss_peak_mib = -1;
+    expect(bench_recommend(&test, BENCH_PERFORMANCE) == 0, "missing memory data cannot count as zero MiB");
+    a->cpu_avg = a->cpu_peak = -1;
+    expect(bench_recommend(&test, BENCH_PERFORMANCE) == 1, "missing CPU data cannot count as zero CPU use");
+}
+
+static void test_extra_bench_modes(void) {
+    const bench_state_t *s = app_bench_state();
+    config_t saved = *config_get();
+    ui_bench_open();
+    tap(1370, 400);
+    expect(find_visible_text(lv_layer_top(), "Start Extended"), "touch selects Extended on the second row");
+    ui_bench_tap(280, 970);
+    bench_complete(BENCH_MODE_EXTENDED, &saved);
+    tap(510, 970);
+    bool pages = true;
+    for (int page = 2; page <= 18; ++page) {
+        if (page > 2) key(SDLK_RIGHT);
+        char text[32];
+        snprintf(text, sizeof(text), "Page %d / 18", page);
+        pages = pages && find_visible_text(lv_layer_top(), text);
+    }
+    key(SDLK_RIGHT);
+    expect(pages && find_visible_text(lv_layer_top(), "#144") && find_visible_text(lv_layer_top(), "Page 18 / 18"),
+           "Extended pages through all 144 ranks and stops at the final page");
+    tap(690, 970);
+    expect(find_visible_text(lv_layer_top(), "Wait ms") && find_visible_text(lv_layer_top(), "144") &&
+               find_visible_text(lv_layer_top(), "200 ms / On") && find_visible_text(lv_layer_top(), "200 ms / Off") &&
+               find_visible_text(lv_layer_top(), "Page 18 / 18"),
+           "Run metrics reaches the final 200 ms profile in test order");
+    bench_shot("lab-bench-extended-metrics");
+    key(SDLK_ESCAPE);
+    key(SDLK_ESCAPE);
+    tap(500, 400);
+    expect(find_visible_text(lv_layer_top(), "Start Latency") && find_visible_text(lv_layer_top(), "Off (0 ms)"),
+           "Latency offers only the two unbuffered engines");
+    ui_bench_tap(280, 970);
+    bench_complete(BENCH_MODE_LATENCY, &saved);
+    int best = bench_recommend(s, BENCH_GOAL_BUFFER);
+    tap(1650, 100);
+    expect(best >= 0 && best < 2 && s->row[best].wait_avg_ms == 0 &&
+               find_visible_text(lv_layer_top(), "Mean wait (ms)") &&
+               find_visible_part(lv_layer_top(), "Smoothing off"),
+           "Lowest buffering names a measured zero without claiming end-to-end latency");
+    bench_shot("lab-bench-buffer");
+    tap(1420, 970);
+    expect(find_visible_text(lv_layer_top(), "Apply settings?") &&
+               find_visible_part(lv_layer_top(), "Smoothing off (0 ms)") &&
+               !memcmp(config_get(), &saved, sizeof(saved)),
+           "the zero-wait preview leaves saved settings untouched");
+    tap(1230, 725);
+    expect(best >= 0 && best < 2 && config_get()->stream.smooth_ms == 0 && !config_get()->lab.adaptive &&
+               !config_get()->lab.improved && config_get()->lab.core == s->row[best].core &&
+               config_get()->lab.route == saved.lab.route && config_host(0) && config_host(0)->prefer_psn &&
+               find_visible_part(lv_layer_top(), "Lowest buffering saved."),
+           "saving the buffering choice turns off Auto and #49 without changing the paired route");
+    key(SDLK_ESCAPE);
+    key(SDLK_ESCAPE);
 }
 
 static void test_startup_trace(void) {
@@ -1921,6 +2088,8 @@ static void test_pan_timeline(void) {
             }
             expect(ok && s->phase == BENCH_PAUSE && s->row[0].result == BENCH_OK && s->row[0].right_ms == 15000 &&
                        s->row[0].left_ms == 15000 && s->row[0].left_mbps > 0 && s->row[0].right_mbps > 0 &&
+                       s->row[0].pan_peak == 26214 && s->row[0].pan_min == -26214 && s->row[0].pan_max == 26214 &&
+                       s->row[0].pan_switches == 1 && !s->row[0].pan_interruptions && s->row[0].pan_updates == 600 &&
                        bench_sticks(0, 0),
                    with_move ? "Move never interrupts Pan at 80% across both 15-second turns"
                              : "Pan holds 80% right then left for every 50 ms command in this mode");
@@ -1994,7 +2163,8 @@ static void test_preset_report(void) {
         tap(1370, 660);
         bench_shot(repeat ? "lab-bench-repeat" : "lab-bench-preset");
         ui_bench_tap(280, 970);
-        bool ok = s->count == n && app_bench_running();
+        bool ok = s->count == n && app_bench_running() &&
+                  bench_matrix(repeat ? BENCH_MODE_REPEAT : BENCH_MODE_PRESET, s->row);
         for (int i = 0; i < n && ok; i++) {
             bench_advance(3000);
             bench_advance(10000);
@@ -2069,7 +2239,7 @@ static void test_preset_report(void) {
                "motion details distinguishes a rise in payload from a flat scene");
         bench_shot(repeat ? "lab-bench-motion-repeat" : "lab-bench-motion");
         key(SDLK_ESCAPE);
-        tap(1630, 100);
+        tap(1360, 100);
         bench_shot(repeat ? "lab-bench-quality" : "lab-bench-preset-results");
         contact(SDL_FINGERDOWN, 1230, 725, 1);
         ui_bench_tap(1420, 970);
@@ -2187,8 +2357,11 @@ static void test_benchmark(void) {
     ranked.row[6].result = BENCH_CANCELLED;
     expect(bench_rank_rows(&ranked, order) == 7 && order[0] == 7 && order[5] == 1 && order[6] == 6,
            "a new lowest gap rate changes the top recommendation, cancelled attempts are excluded");
-    expect(BENCH_COUNT == 64 && bench_matrix(true, NULL), "Full covers all 64 distinct video, engine and timing modes");
-    expect(bench_matrix(false, NULL), "Quick covers all eight 1080p60 H.265 20 Mbps combinations");
+    expect(BENCH_COUNT == 144 && bench_matrix(BENCH_MODE_EXTENDED, NULL),
+           "Extended pairs both engines across eight video targets and nine timing options");
+    expect(bench_matrix(BENCH_MODE_FULL, NULL), "Full pairs all eight video targets with five timing options");
+    expect(bench_matrix(BENCH_MODE_QUICK, NULL), "Quick covers ten 1080p60 H.265 20 Mbps combinations");
+    expect(bench_matrix(BENCH_MODE_LATENCY, NULL), "Latency tests only the first two unbuffered Quick profiles");
     bench_state_t near = { .count = 2 };
     for (int i = 0; i < 2; i++) {
         bench_row_t *r = &near.row[i];
@@ -2264,6 +2437,7 @@ static void test_benchmark(void) {
            "opening the benchmark starts neither a session nor controller movement");
     if (!ui_bench_visible()) return;
     bench_shot("lab-bench-setup");
+    key(SDLK_DOWN); /* cross the second row without selecting another test */
     key(SDLK_DOWN);
     key(SDLK_RETURN);
     expect(bench_move_enabled() && !bench_pan_enabled(), "OK toggles the left stick alone");
@@ -2274,8 +2448,21 @@ static void test_benchmark(void) {
            "Quick explains the independent 80% pan even with both sticks enabled");
     bench_shot("lab-bench-pan-setup");
     key(SDLK_DOWN);
+    /* Stop pumping as soon as Start is dispatched. A full key() pump can
+     * advance the session clock an extra refresh before warm-up starts. */
+    input_remote_key(SDLK_RETURN, KMOD_NONE);
+    for (int i = 0; i < 20 && !app_bench_running(); ++i) pump(5);
+    bench_complete(BENCH_MODE_QUICK, &saved);
+    test_buffer_ranking(app_bench_state());
+    key(SDLK_DOWN);
+    key(SDLK_LEFT);
     key(SDLK_RETURN);
-    bench_complete(false, &saved);
+    expect(find_visible_text(lv_layer_top(), "Wait ms") && find_visible_text(lv_layer_top(), "CPU %") &&
+               find_visible_text(lv_layer_top(), "RSS MiB") && find_visible_text(lv_layer_top(), "0.00") &&
+               find_visible_text(lv_layer_top(), "15.000 s") && find_visible_text(lv_layer_top(), "80%"),
+           "the remote opens Run metrics with measured waits and independent right-stick timings");
+    bench_shot("lab-bench-run-metrics");
+    key(SDLK_ESCAPE);
     key(SDLK_ESCAPE);
     key(SDLK_ESCAPE);
     expect(!ui_bench_visible(), "Back returns through setup to Lab");
@@ -2285,14 +2472,15 @@ static void test_benchmark(void) {
     bench_shot("lab-bench-selected");
     key(SDLK_DOWN);
     key(SDLK_DOWN);
+    key(SDLK_DOWN);
     key(SDLK_RETURN);
-    bench_complete(true, &saved);
+    bench_complete(BENCH_MODE_FULL, &saved);
     key(SDLK_RIGHT);
-    expect(find_visible_text(lv_layer_top(), "Page 2 / 8") && find_visible_text(lv_layer_top(), "#9"),
+    expect(find_visible_text(lv_layer_top(), "Page 2 / 10") && find_visible_text(lv_layer_top(), "#9"),
            "Right opens the second page of ranked runs");
     bench_shot("lab-bench-next");
     tap(225, 970);
-    expect(find_visible_text(lv_layer_top(), "Page 1 / 8") && find_visible_text(lv_layer_top(), "#1"),
+    expect(find_visible_text(lv_layer_top(), "Page 1 / 10") && find_visible_text(lv_layer_top(), "#1"),
            "Previous by touch returns to the top-ranked profile");
     tap(1695, 970);
 
@@ -2301,7 +2489,7 @@ static void test_benchmark(void) {
     tap(1370, 660);         /* Pan only */
     ui_bench_tap(280, 970); /* Avoid the tap helper's 600 ms clock advance. */
     bench_advance(3000);
-    bool sweep = s->count == BENCH_COUNT && s->phase == BENCH_WARM && bench_sticks(0, 0);
+    bool sweep = s->count == 80 && s->phase == BENCH_WARM && bench_sticks(0, 0);
     bench_advance(10000);
     sweep = sweep && s->phase == BENCH_MEASURE && bench_sticks(0, 26214);
     bench_advance(10000);
@@ -2341,6 +2529,8 @@ static void test_benchmark(void) {
                    find_visible_text(lv_layer_top(), "No completed run to recommend") && !bench_move_enabled() &&
                    !bench_pan_enabled() && bench_sticks(0, 0) && !session_active_host(),
                side ? "Cancel test by touch releases the right stick" : "Back during a run releases the left stick");
+        expect(s->row[0].pan_interruptions == (unsigned)side,
+               "an early return to centre counts only if the right stick was active");
         if (!side) bench_shot("lab-bench-cancel");
         tap(1695, 970);
     }
@@ -2798,6 +2988,41 @@ int main(int argc, char **argv) {
     key(SDLK_RIGHT);
     expect(home_index() == 1 && flipped && off && config_get()->input.rumble,
            "Controller: Cross flips Rumble, LEFT/RIGHT set it off/on");
+    key(SDLK_DOWN);
+    key(SDLK_DOWN);
+    expect(home_item() == 2 && config_get()->input.touchpad && config_get()->input.ignore_taps,
+           "Controller keeps Touchpad in place and defaults to ignoring light taps");
+    home_check("lab-controller-tap-guard");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 23);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 720);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 330);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(120);
+    expect(find_visible_text(home_root(), "Touching") && find_visible_text(home_root(), "Released") &&
+               find_visible_text(home_root(), "Ignored") && !session_active_host(),
+           "the Controller check separates finger contact from the button without a console session");
+    home_check("lab-controller-touch");
+    pad_ev(EV_KEY, 0x13d, 1);
+    pump(100);
+    expect(find_visible_text(home_root(), "Pressed") && find_visible_text(home_root(), "Click + touch"),
+           "the Controller check shows a physical click with its contact");
+    home_check("lab-controller-click");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pump(100);
+    expect(find_visible_text(home_root(), "Released") && find_visible_text(home_root(), "Ignored"),
+           "releasing the click while still resting stops both the click and contact");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 765);
+    pump(100);
+    expect(find_visible_text(home_root(), "Touch only") && find_visible_text(home_root(), "Released"),
+           "the Controller check reports a swipe separately from a click");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(100);
+    pad_btn(0x131);
+    expect(!config_get()->input.ignore_taps && config_get()->input.touchpad,
+           "Cross allows all touches without changing Touchpad");
+    tap(1140, 710);
+    expect(config_get()->input.ignore_taps && config_get()->input.touchpad,
+           "touch restores the tap filter without turning off swipes");
 
     /* the right stick scrolls the log on its panel (enough lines to scroll through first) */
     for (int i = 0; i < 60; i++) log_event(LOG_INFO, "TEST", "line %d of a long log", i);
@@ -3363,6 +3588,22 @@ int main(int argc, char **argv) {
     if (write(touch_w, tev, sizeof(tev)) != (ssize_t)sizeof(tev)) printf("touch write failed\n");
     pump(60);
     bool touched = input_pad_get(&p) && p.touch_down && p.touch_x == 1919 && p.touch_y == 1079;
+    struct input_event finger = { .type = EV_KEY, .code = 0x14a, .value = 1 }; /* BTN_TOUCH */
+    expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "send finger presence");
+    pump(40);
+    expect(input_pad_for_stream(&p, true) && !p.touch_down && !p.buttons,
+           "standard layout: a resting finger and BTN_TOUCH are not a physical click");
+    finger.code = BTN_LEFT;
+    expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "press touchpad");
+    pump(40);
+    expect(input_pad_for_stream(&p, true) && p.touch_down && p.touch_x == 1919 && p.touch_y == 1079 &&
+               p.buttons == PAD_BTN_TOUCHPAD,
+           "standard layout: a stationary physical click includes the contact position");
+    finger.value = 0;
+    expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "release touchpad");
+    pump(40);
+    expect(input_pad_for_stream(&p, true) && !p.buttons && !p.touch_down,
+           "standard layout: click releases before finger lift");
     tev[0].value = -1;
     if (write(touch_w, tev, sizeof(tev[0])) != (ssize_t)sizeof(tev[0])) printf("touch write failed\n");
     pump(60);
@@ -4259,12 +4500,14 @@ int main(int argc, char **argv) {
     expect(app_conn_state() == CONN_STREAMING && app_conn_over_psn() && app_host(ps4g)->route == ROUTE_LAN,
            "the fallback session streams; the saved route stays the local network");
     /* touches arrive in a PS5's 1919 x 1079 whichever pad sent them; a PS4 gets its own 942 rows */
+    config_get()->input.ignore_taps = false;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 3);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 1919);
     pad_ev(EV_ABS, ABS_MT_POSITION_Y, 941); /* the bottom of a DualShock 4's touchpad */
     pump(80);
     expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 1919 && session_last_pad()->touch_y == 942,
            "a PS4 gets touches in its own 1920 x 942");
+    config_get()->input.ignore_taps = true;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(80);
     app_disconnect();
@@ -4477,6 +4720,44 @@ int main(int argc, char **argv) {
                (sp->buttons & SESSION_PAD_BTN_DPAD_UP) && !(sp->buttons & SESSION_PAD_BTN_OPTIONS) && sp->l2 > 150 &&
                sp->left_x < -1000,
            "while streaming the raw pad state is forwarded to the console");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 8);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 400);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 300);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 408);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 9);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1400);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pump(100);
+    expect(!session_last_pad()->touch_down && !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_CROSS),
+           "LG: minor movement and a second finger neither swipe nor click, Cross still works");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 424);
+    pump(60);
+    expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 424 &&
+               !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "a short swipe reaches the game without a button press");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(40);
+    expect(!session_last_pad()->touch_down, "lifting ends a swipe");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 10);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 700);
+    pump(80);
+    expect(!session_last_pad()->touch_down, "a new stationary contact after a swipe is ignored");
+    pad_ev(EV_KEY, 0x13d, 1);
+    pump(40);
+    expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 700 &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "LG: a stationary physical press sends a click and its position");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pump(80);
+    expect(!session_last_pad()->touch_down && !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "a resting finger cannot repeat a released click");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(40);
+    config_get()->input.ignore_taps = false;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 1);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 500);
     pump(80);
@@ -4484,17 +4765,29 @@ int main(int argc, char **argv) {
     config_get()->input.touchpad = false;
     pump(80);
     bool touch_off = !session_last_pad()->touch_down;
+    config_get()->input.ignore_taps = true;
+    pad_ev(EV_KEY, 0x13d, 1);
+    pump(40);
+    expect(!session_last_pad()->touch_down && (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "physical clicks still work with Touchpad off and Ignore light taps on");
+    pad_ev(EV_KEY, 0x13d, 0);
     config_get()->input.touchpad = true;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(80);
     expect(touch_on && touch_off, "touches reach the console unless Settings > Controller > Touchpad is off");
     /* a pad lost mid-stream: libchiaki resends the last state, so what was held is released on the console */
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 11);
+    pad_ev(EV_KEY, 0x13d, 1);
+    pump(40);
+    expect(session_last_pad()->touch_down && (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "a physical click is held before disconnect");
     pad_ev(EV_KEY, 0x131, 1); /* Cross */
     pump(80);
     bool held_before = session_last_pad()->buttons & SESSION_PAD_BTN_CROSS;
     pad_unplug();
     pump(80);
     const session_pad_t *gone = session_last_pad();
+    expect(!gone->touch_down && !(gone->buttons & SESSION_PAD_BTN_TOUCHPAD), "disconnect releases contact and click");
     expect(held_before && gone->buttons == 0 && gone->l2 == 0 && gone->left_x == 0 && !gone->motion,
            "a pad lost mid-stream is sent released, so nothing stays held on the console");
     /* it comes back with Cross held: webOS has that press, so a grab now would keep the release from it
@@ -5149,6 +5442,7 @@ int main(int argc, char **argv) {
     test_benchmark();
     app_select(0);
     pump(600);
+    test_extra_bench_modes();
     test_bench_faults();
     test_pan_timeline();
     test_audio_health();

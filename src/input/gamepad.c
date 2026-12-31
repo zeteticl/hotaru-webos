@@ -43,6 +43,7 @@
 #define DS4_RSTICK_X     ABS_Z /* not ABS_RX: that is the L2 trigger here */
 #define DS4_RSTICK_Y     ABS_RZ
 #define DS_TOUCHPAD_CODE 0x13d /* the Touchpad button in both tables (LG's order) */
+#define SWIPE_DISTANCE   24    /* on the normalised 1919 x 1079 pad, about 1.25% of its width */
 
 /* A DualShock 3 on the kernel's hid-sony driver reports the Sixaxis layout instead
  * (docs/ds3-map-observed.txt): 19 buttons from 0x120 in the pad's own bit order, no hat switch (the
@@ -260,6 +261,8 @@ static struct {
     uint32_t buttons; /* PAD_BTN_* */
     uint16_t touch_x, touch_y;
     bool touch_down;
+    uint16_t origin_x, origin_y;
+    bool have_origin, touch_sent;
     bool motion;
     uint32_t motion_seq, motion_ts;
     float gyro[3], accel[3]; /* rad/s and g */
@@ -789,6 +792,56 @@ static uint16_t touch_scale(const axis_t *a, int v, int top) {
     return (uint16_t)((int32_t)(v - a->min) * top / (a->max - a->min));
 }
 
+/* LG's combined node and the separate Linux touchpad both report slots. Mixing
+ * two fingers in the one contact we forward would look like a sudden swipe. */
+static void touch_axis(int code, int value) {
+    if (code == ABS_MT_SLOT) g_touch_slot = value;
+    else if (g_touch_slot != 0) return;
+    else if (code == ABS_MT_TRACKING_ID) {
+        g_pad.touch_down = value >= 0;
+        g_pad.have_origin = g_pad.touch_sent = false;
+    } else if (code == ABS_MT_POSITION_X) g_pad.touch_x = touch_scale(&g_tx, value, 1919);
+    else if (code == ABS_MT_POSITION_Y) g_pad.touch_y = touch_scale(&g_ty, value, 1079);
+}
+
+/* Capture both coordinates together, even when several reports arrive in one tick. */
+static void touch_report(void) {
+    if (!g_pad.touch_down || g_pad.have_origin) return;
+    g_pad.origin_x = g_pad.touch_x;
+    g_pad.origin_y = g_pad.touch_y;
+    g_pad.have_origin = true;
+}
+
+static void touch_lost(void) {
+    g_touch_slot = 0;
+    g_pad.touch_down = g_pad.have_origin = g_pad.touch_sent = false;
+    g_pad.touch_x = g_pad.touch_y = 0;
+    g_pad.buttons &= ~PAD_BTN_TOUCHPAD;
+    g_chord.hidden &= ~PAD_BTN_TOUCHPAD;
+}
+
+/* A contact can trigger a game even without a click. A physical press can
+ * carry its position immediately, but must not latch a resting contact after
+ * release. A swipe keeps its contact until lift, starting at the origin. */
+static void filter_touch(input_pad_t *out) {
+    if (!out->touch_down || g_pad.touch_sent) return;
+    if (out->buttons & PAD_BTN_TOUCHPAD) {
+        g_pad.origin_x = out->touch_x;
+        g_pad.origin_y = out->touch_y;
+        g_pad.have_origin = true;
+        return;
+    }
+    int dx = out->touch_x - g_pad.origin_x, dy = out->touch_y - g_pad.origin_y;
+    if (!g_pad.have_origin || dx * dx + dy * dy < SWIPE_DISTANCE * SWIPE_DISTANCE) {
+        out->touch_down = false;
+        out->touch_x = out->touch_y = 0;
+        return;
+    }
+    out->touch_x = g_pad.origin_x;
+    out->touch_y = g_pad.origin_y;
+    g_pad.touch_sent = true;
+}
+
 /* ---------- more than one controller ----------
  * A session carries one controller. With several attached the scan used to take the first in
  * directory order (in practice the one switched on last), and webOS read the others as arrow keys.
@@ -1126,6 +1179,7 @@ static void gamepad_drop(const char *why, bool hold);
 
 static void reset_controls(void) {
     scroll_reset();
+    g_touch_slot = 0;
     g_hatx = g_haty = 0;
     g_ds3_dpad = 0;
     g_dpad_key = g_stick_key = 0;
@@ -1447,6 +1501,7 @@ static bool chord_delayed(int i, Uint32 now) {
 
 void gamepad_streaming(bool on) {
     if (!on) return;
+    g_pad.have_origin = g_pad.touch_sent = false; /* ignore movement while the menu was open */
     g_chord.hidden = g_pad.buttons;
     g_chord.down_at[0] = g_chord.down_at[1] = 0;
 }
@@ -1528,24 +1583,20 @@ static void touch_tick(Uint32 now) {
     struct input_event ev;
     ssize_t n;
     while ((n = read(g_touch_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
-        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) note_overrun(DROP_TOUCH, now);
-        if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+            note_overrun(DROP_TOUCH, now);
+            touch_lost();
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) touch_report();
+        else if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
             probe_event(ev.type, ev.code, DS_TOUCHPAD_CODE, ev.value);
             gamepad_button(DS_TOUCHPAD_CODE, ev.value);
-        } else if (ev.type == EV_ABS) {
-            if (ev.code == ABS_MT_SLOT) g_touch_slot = ev.value;
-            else if (g_touch_slot != 0) continue; /* one finger: the first */
-            else if (ev.code == ABS_MT_TRACKING_ID) g_pad.touch_down = ev.value >= 0;
-            else if (ev.code == ABS_MT_POSITION_X) g_pad.touch_x = touch_scale(&g_tx, ev.value, 1919);
-            else if (ev.code == ABS_MT_POSITION_Y) g_pad.touch_y = touch_scale(&g_ty, ev.value, 1079);
-        }
+        } else if (ev.type == EV_ABS) touch_axis(ev.code, ev.value);
     }
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
         log_msg("gamepad: touchpad lost: %s", n == 0 ? "end of stream" : strerror(errno));
         touch_close();
         g_can_touch = false;
-        g_pad.touch_down = false;
-        g_pad.buttons &= ~PAD_BTN_TOUCHPAD; /* a click held as the node went is released with it */
+        touch_lost(); /* a click held as the node went is released with it */
         g_touch_next_scan = now + PAD_RESCAN_MS;
         g_touch_tries = TOUCH_TRIES;
         notify_state();
@@ -1652,7 +1703,10 @@ void gamepad_tick(void) {
     struct input_event ev;
     ssize_t n;
     while ((n = read(g_pad_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
-        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) note_overrun(DROP_PAD, now);
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+            note_overrun(DROP_PAD, now);
+            if (g_can_touch && g_touch_fd < 0) touch_lost();
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && g_touch_fd < 0) touch_report();
         int raw = ev.code;
         /* the DS3's D-pad: four buttons where a hat switch would be (no table knows them) */
         if (ev.type == EV_KEY && g_layout == LAYOUT_DS3 && ds3_dpad_button(raw)) {
@@ -1685,9 +1739,7 @@ void gamepad_tick(void) {
             else if (ev.code == ABS_RY) g_r2.value = ev.value; /* R2 analog is ABS_RY here */
             else if (ev.code == ABS_HAT0X || ev.code == ABS_HAT0Y) dpad_event(ev.code, ev.value);
             /* a DS3 sends button pressures on axes named like these: g_can_touch is off for it */
-            else if (g_can_touch && ev.code == ABS_MT_TRACKING_ID) g_pad.touch_down = ev.value >= 0;
-            else if (g_can_touch && ev.code == ABS_MT_POSITION_X) g_pad.touch_x = touch_scale(&g_tx, ev.value, 1919);
-            else if (g_can_touch && ev.code == ABS_MT_POSITION_Y) g_pad.touch_y = touch_scale(&g_ty, ev.value, 1079);
+            else if (g_can_touch && g_touch_fd < 0) touch_axis(ev.code, ev.value);
         }
     }
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -1695,6 +1747,7 @@ void gamepad_tick(void) {
         return;
     }
     touch_tick(now);
+    touch_report(); /* fallback for sources without explicit report boundaries */
     motion_tick(now);
     if (g_in.streaming) return; /* no scrolling or key repeat: the pad is the console's */
     float dt = g_last_tick ? (float)(now - g_last_tick) / 1000.0f : 0.0f;
@@ -1729,7 +1782,7 @@ static uint8_t axis_u8(const axis_t *a, uint8_t dflt) {
     return (uint8_t)v;
 }
 
-bool gamepad_get(input_pad_t *out) {
+bool gamepad_get(input_pad_t *out, bool ignore_taps) {
     if (g_pad_fd < 0 || !out) return false;
     Uint32 now = SDL_GetTicks();
     out->buttons = g_pad.buttons & ~g_chord.hidden & ~CHORD_BTNS;
@@ -1744,6 +1797,7 @@ bool gamepad_get(input_pad_t *out) {
     out->touch_down = g_pad.touch_down;
     out->touch_x = g_pad.touch_x;
     out->touch_y = g_pad.touch_y;
+    if (ignore_taps) filter_touch(out);
     out->motion = g_pad.motion;
     out->motion_seq = g_pad.motion_seq;
     out->motion_ts = g_pad.motion_ts;

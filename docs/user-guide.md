@@ -129,8 +129,10 @@ Settings. The TV remote's arrows, OK and Back do the same.
     older media API, all three presets use H.264 SDR. You can adjust Smooth playback separately or choose
     Auto to adapt the buffering up to 200 ms. Turning smoothing off disables adaptive smoothing and
     leaves frame pacing #49 inactive until buffering resumes.
-- **Controller**: rumble (turning it on gives a short buzz), whether the touchpad's touches reach the console, and the
-  controller in use. A DualSense works for every stick and trigger and every button but Mute. On webOS 6 it cannot
+- **Controller** shows the active pad, rumble and touchpad settings. Enabling rumble gives a short buzz.
+  **Ignore light taps** starts on. Resting a finger sends no contact until you swipe or physically press the pad.
+  Disable it for games using tap gestures. Disabling **Touchpad** keeps physical clicks and turns off finger input.
+  A DualSense works for every stick and trigger and every button but Mute. On webOS 6 it cannot
   rumble and only its touchpad click reaches the console; on webOS 11 it rumbles, and its touches, its click and its
   motion (gyro aiming, in games that offer it) reach the console too. On webOS 11 a PS5 game's adaptive trigger effects
   (the resistance in L2 and R2) play on the DualSense too, over Bluetooth and USB; on webOS 6 they do not, as the

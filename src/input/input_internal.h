@@ -31,8 +31,8 @@ pad_kind_t gamepad_kind(void);       /* the controller kind decided at grab */
 bool gamepad_battery(int *pct);      /* the uhid node's power_supply capacity; false when it has none */
 bool gamepad_battery_charging(void); /* its power_supply status says Charging or Full */
 unsigned gamepad_serial(void);       /* counts the grabs: a new value is another controller (or the same, again) */
-bool gamepad_get(input_pad_t *out);  /* state for the session (chord-filtered); false when no pad */
-void gamepad_streaming(bool on);     /* streaming starts: hide the buttons held right now until released */
+bool gamepad_get(input_pad_t *out, bool ignore_taps); /* chord-filtered, optionally ignoring light touches */
+void gamepad_streaming(bool on);                  /* streaming starts: hide the buttons held right now until released */
 void gamepad_rumble(uint8_t left, uint8_t right); /* FF_RUMBLE (no-op without FF support) */
 bool gamepad_can_rumble(void);                    /* the node takes FF_RUMBLE */
 bool gamepad_can_touch(void);                     /* the node reports touchpad touches (ABS_MT_*) */

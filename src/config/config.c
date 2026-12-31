@@ -19,7 +19,7 @@
 #define DUID_PREFIX  "0000000700410080" /* chiaki-ng lib/include/chiaki/remote/holepunch.h */
 #define LINE_MAX_LEN 1024               /* longest valid line: an escaped 255-char token + key */
 
-/* StanbyME Full Test runs 4, 52 and 60. The matching Lab X runs were 3, 51 and 59.
+/* StanbyME 64-run Full Test (before 1.0.3), runs 4, 52 and 60. The matching Lab X runs were 3, 51 and 59.
  * Omitted fields are false (SDR, not Custom). */
 #define SDR60(c, w, h, rate)                                                                                           \
     { .codec = (c), .width = (w), .height = (h), .fps = 60, .bitrate_kbps = (rate), .smooth_ms = 100 }
@@ -31,7 +31,7 @@ static const stream_settings_t g_presets[PRESET_CUSTOM] = {
 };
 
 #define DEFAULT_CONFIG                                                                                                 \
-    .stream = BALANCED_STREAM, .input = { .rumble = true, .touchpad = true },                                          \
+    .stream = BALANCED_STREAM, .input = { .rumble = true, .touchpad = true, .ignore_taps = true },                     \
     .session = { .sleep_on_disconnect = false },                                                                       \
     .lab = { .route = LAB_AUTO,                                                                                        \
              .reorder_ms = 0,                                                                                          \
@@ -179,6 +179,7 @@ static void write_all(FILE *f, int omit_a, int omit_b) {
     put_int(f, "stream.smooth_ms", c->stream.smooth_ms);
     put_int(f, "input.rumble", c->input.rumble);
     put_int(f, "input.touch", c->input.touchpad);
+    put_int(f, "input.ignore_taps", c->input.ignore_taps);
     put_int(f, "session.sleep_on_disconnect", c->session.sleep_on_disconnect);
     put_int(f, "debug.probe", c->debug.probe);
     put_int(f, "lab.route", c->lab.route);
@@ -420,6 +421,7 @@ static void apply(const char *k, const char *v, config_host_t *hosts, bool *seen
     else if (!strcmp(k, "stream.smooth_ms")) get_int(v, 0, 300, &s->smooth_ms);
     else if (!strcmp(k, "input.rumble")) get_bool(v, &in->rumble);
     else if (!strcmp(k, "input.touch")) get_bool(v, &in->touchpad);
+    else if (!strcmp(k, "input.ignore_taps")) get_bool(v, &in->ignore_taps);
     else if (!strcmp(k, "session.sleep_on_disconnect")) get_bool(v, &g_config.session.sleep_on_disconnect);
     else if (!strcmp(k, "debug.probe")) get_bool(v, &g_config.debug.probe);
     else if (!strcmp(k, "lab.route")) get_int(v, LAB_AUTO, LAB_PSN_ONLY, &g_config.lab.route);
