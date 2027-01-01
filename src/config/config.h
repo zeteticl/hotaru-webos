@@ -40,6 +40,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "../input/pad_settings.h"
+
 #define CONFIG_MAX_HOSTS    16
 #define CONFIG_MAX_ACCOUNTS 4
 #define CONFIG_DUID_LEN     48 /* chiaki's DUID_PREFIX (16 hex) + 16 random bytes as hex */
@@ -55,12 +57,6 @@ typedef struct {
     bool custom;   /* the Stream panel's Custom mode: show the fine rows, the values are not a preset */
     int smooth_ms; /* last manual playout limit, 0 (off) .. 300 ms. Lab Auto temporarily overrides it. */
 } stream_settings_t;
-
-typedef struct {
-    bool rumble;      /* the console's rumble reaches the pad */
-    bool touchpad;    /* touches on the pad's touchpad reach the console (its click always does) */
-    bool ignore_taps; /* wait for a swipe or physical click before forwarding a contact */
-} input_settings_t;
 
 typedef struct {
     bool sleep_on_disconnect; /* ending a stream from the menu asks the console to go to rest mode */

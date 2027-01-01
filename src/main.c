@@ -174,20 +174,20 @@ static void poll_sdl(bool measure) {
             else if (app_conn_state() == CONN_STREAMING) ui_overlay_toggle();
             else app_quit();
         } else if (e.type == SDL_TEXTINPUT) input_remote_text(e.text.text);
-        else if (e.type == SDL_KEYDOWN) {
+        else if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
             SDL_Keycode k = e.key.keysym.sym;
-            bool back = (k == SDLK_ESCAPE);
-#ifdef SDLK_AC_BACK
-            if (k == SDLK_AC_BACK) back = true;
-#endif
+            bool down = e.type == SDL_KEYDOWN;
+            bool back = k == SDLK_ESCAPE || k == SDLK_AC_BACK;
 #ifndef HOTARU_SIM
             if (e.key.keysym.scancode == SDL_WEBOS_SCANCODE_BACK) back = true; /* the claimed TV remote Back */
 #endif
-            if (back) {
+            if (back && ui_bench_remote_back(down, e.key.repeat != 0)) {
+                accepted = true;
+            } else if (down && back) {
                 /* one level back: over a stream it opens/closes the menu; at Home's top level it exits */
                 accepted = ui_back();
                 if (!accepted) app_quit();
-            } else {
+            } else if (down && !app_bench_running()) {
                 accepted = input_remote_key(k, e.key.keysym.mod);
             }
         }

@@ -139,7 +139,8 @@ static int active_smooth_ms(void) { return g_bench.active ? g_bench.stream.smoot
 #ifdef HOTARU_HAVE_CORE
 static const session_core_api_t *g_core;
 #endif
-static session_pad_t g_last_pad; /* last pad state, for tests/diagnostics */
+static session_pad_t g_last_pad;               /* last pad state, for tests/diagnostics */
+static int8_t g_lab_touch_ids[2] = { -1, -1 }; /* previous Lab X snapshot, main thread only */
 static session_event_t g_sessq[EV_QUEUE];
 static unsigned g_sess_head, g_sess_tail;
 
@@ -1341,6 +1342,7 @@ void session_stop(void) {
     haptics_clear();
     bench_end();
     g_motion_was = false; /* the next session's motion starts a fresh orientation */
+    g_lab_touch_ids[0] = g_lab_touch_ids[1] = -1;
 }
 
 /* the kernel's drop counter for the stream socket (the last column of /proc/net/udp[6]): packets
@@ -1652,11 +1654,12 @@ void session_set_pad(const session_pad_t *pad) {
     st.left_y = pad->left_y;
     st.right_x = pad->right_x;
     st.right_y = pad->right_y;
-    if (pad->touch_down) {
-        st.touches[0].x = pad->touch_x;
-        st.touches[0].y = pad->touch_y;
-        st.touches[0].id = 0;
-        st.touch_id_next = 1;
+    _Static_assert(CHIAKI_CONTROLLER_TOUCHES_MAX == 2, "Lab X must support both touchpad slots");
+    bool lift[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        session_touch_t t = session_pad_touch(pad, i);
+        st.touches[i] = (ChiakiControllerTouch){ .id = t.id, .x = t.x, .y = t.y };
+        lift[i] = session_touch_replaced(g_lab_touch_ids[i], t.id);
     }
     if (pad->motion) {
         const char *why = motion_jumped(pad);
@@ -1677,7 +1680,15 @@ void session_set_pad(const session_pad_t *pad) {
         chiaki_orientation_tracker_apply_to_controller_state(&g_orient, &st);
     }
     g_motion_was = pad->motion;
+    if (lift[0] || lift[1]) {
+        ChiakiControllerState released = st;
+        for (unsigned i = 0; i < 2; ++i)
+            if (lift[i]) released.touches[i] = (ChiakiControllerTouch){ .id = -1 };
+        chiaki_session_set_controller_state(&g_session, &released);
+    }
     chiaki_session_set_controller_state(&g_session, &st);
+    g_lab_touch_ids[0] = st.touches[0].id;
+    g_lab_touch_ids[1] = st.touches[1].id;
 }
 
 const session_pad_t *session_last_pad(void) { return &g_last_pad; }

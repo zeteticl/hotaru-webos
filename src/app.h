@@ -38,6 +38,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "input/pad_settings.h"
 
 /* READY / STANDBY: discovery hears it (awake / in rest mode); OFFLINE: a console with a PIN pairing
  * that has not answered for a while; UNKNOWN: not heard yet, or reached over PSN only */
@@ -124,6 +125,7 @@ void app_login_pin_submit(const char *pin);
 
 /* the UI edited config_get(): save shortly (debounced, sliders fire on every step) */
 void app_settings_changed(void);
+void app_touch_mode_set(pad_touch_mode_t mode);
 bool app_settings_unsaved(void); /* retry budget exhausted */
 
 /* a release newer than this build: its version ("0.3"), "" while none is known */

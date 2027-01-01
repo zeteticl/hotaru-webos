@@ -7,7 +7,7 @@
  <img width="160" alt="Hotaru Icon" src="assets/icon-400.png">
 </p>
 
-# Hotaru Lab X2 · 1.0.3
+# Hotaru Lab X2 · 1.0.5
 
 > [!IMPORTANT]
 > This unofficial branch investigates [incorrect loss reports during PS5 streaming](https://github.com/renjfk/hotaru-webos/issues/55).
@@ -35,9 +35,14 @@ enables single buffering and improved frame scheduling. See the
 
 ### Controller touchpad
 
-**Settings > Controller > Ignore light taps** keeps swipes and physical clicks
-while filtering resting fingers. Turn it off for games that need every touch.
-[Touchpad settings](docs/lab-x2.md#controller-touchpad) are independent of TV touch controls.
+In **Settings > Controller**, **On press** sends finger positions only while
+you press the pad down. This is the default. Choose **Native** for taps and
+swipes, **Smart** for swipes without light taps, or **Click only** for the
+physical button alone. The game decides what each gesture does.
+
+During play, open the stream menu and select **Controller** to change modes or
+enable [Touchpad Debug](docs/lab-x2.md#controller-touchpad). It compares what
+the TV reports with what Hotaru sends to the engine, without logging the input.
 
 ### Compare playback modes on a local PS5
 
@@ -51,6 +56,9 @@ Each run reconnects to the same PIN-paired PS5. Both movement switches start off
 Prepare a safe single-player scene before enabling either stick. In every test,
 **Right stick (Pan)** holds 80% right for 15 seconds, then 80% left for 15 seconds
 after warm-up. Leave **Left stick (Move)** off to isolate camera movement.
+Move either stick to take control of it. Release it to resume its scheduled
+movement. A short Circle press reaches the game on release. To stop the test,
+hold **Circle**, the remote's **Back** or **Hold to cancel** for **1.2 seconds**.
 See [test procedure, scoring and limitations](docs/lab-x2.md#stream-benchmark).
 Choose Performance, Balanced, Quality or Lowest buffering after a complete
 comparison. Saving a recommendation requires confirmation.

@@ -576,11 +576,33 @@ static void touch_stream_tests(void) {
     expect(ui_stream_menu_open() && !ui_dialog_active() && config_get()->session.sleep_on_disconnect == sleep,
            "tap to restore the rest mode preference");
     bool rumble = config_get()->input.rumble;
-    tap(rumble ? 1229 : 1379, 880);
+    tap(rumble ? 1229 : 1379, 950);
     expect(ui_stream_menu_open() && config_get()->input.rumble != rumble,
            "touching Controller adjusts rumble while the game remains connected");
-    tap(rumble ? 1379 : 1229, 880);
+    tap(rumble ? 1379 : 1229, 950);
     expect(config_get()->input.rumble == rumble, "tap to restore rumble");
+    pad_touch_mode_t original = config_get()->input.touch_mode;
+    bool debug = config_get()->input.touch_debug;
+    tap(1304, 858);
+    tap(230, 882);
+    expect(ui_overlay_open() && config_get()->input.touch_mode == PAD_TOUCH_NATIVE && !app_stream_settings_pending() &&
+               app_conn_state() == CONN_STREAMING,
+           "touching Controller opens touch modes, Native applies without restarting");
+    tap(522, 882);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_SMART, "Smart switches live");
+    tap(1106, 882);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_CLICK_ONLY && !config_get()->input.touchpad,
+           "Click only disables streamed contacts");
+    tap(814, 882);
+    tap(1398, 882);
+    expect(config_get()->input.touch_debug != debug && config_get()->input.touch_mode == PAD_TOUCH_PRESS,
+           "live debug switch is independent of On press");
+    shot_ex("lab-touch-modes", true);
+    tap(1398, 882);
+    tap(1690, 882);
+    expect(ui_overlay_open() && config_get()->input.touch_debug == debug && !app_stream_settings_pending(),
+           "Done returns to the stream menu without a restart");
+    app_touch_mode_set(original);
     tap(541, 880);
     expect(app_stream_settings_pending(), "touching a lower quality marks the stream for restart");
     tap(691, 880);
@@ -1056,7 +1078,8 @@ static void test_persistence(void) {
     c->stream.custom = true;
     c->input.rumble = false;
     c->input.touchpad = false;
-    c->input.ignore_taps = false;
+    c->input.touch_mode = PAD_TOUCH_CLICK_ONLY;
+    c->input.touch_debug = true;
     c->session.sleep_on_disconnect = true;
     config_host_t h = { .nickname = "Round \\ trip\nPS5",
                         .addr = "10.0.0.7",
@@ -1099,7 +1122,8 @@ static void test_persistence(void) {
     c->stream.bitrate_kbps = 5000; /* change memory: what comes back must be the file */
     config_host_remove(0);
     bool loaded = config_load();
-    expect(loaded && !c->input.ignore_taps, "the light tap preference survives a settings reload");
+    expect(loaded && c->input.touch_mode == PAD_TOUCH_CLICK_ONLY && c->input.touch_debug,
+           "Click only and the local Touchpad Debug switch survive a settings reload");
     expect(loaded && c->lab.core && c->lab.adaptive && !c->lab.improved && !c->lab.udp_exact && !c->lab.compact &&
                !c->lab.transparent,
            "X2 preferences persist beside the original pairing");
@@ -1156,8 +1180,26 @@ static void test_persistence(void) {
                config_stream_preset(false) == PRESET_CUSTOM && config_host_count() == 0 && !c->input.touchpad &&
                !c->session.sleep_on_disconnect,
            "a corrupt file: bad lines and unknown keys are skipped, good ones kept, the rest defaults");
-    expect(c->input.ignore_taps && !c->input.touchpad,
-           "legacy settings enable tap protection without re-enabling touch forwarding");
+    expect(c->input.touch_mode == PAD_TOUCH_CLICK_ONLY && !c->input.touchpad && !c->input.touch_debug,
+           "legacy settings keep touch forwarding off, and debug is opt-in");
+    f = fopen(config_path(), "w");
+    fputs("input.touch=1\ninput.ignore_taps=1\n", f);
+    fclose(f);
+    expect(config_load() && c->input.touch_mode == PAD_TOUCH_PRESS && c->input.touchpad,
+           "1.0.3 tap protection upgrades to On press with Touchpad still on");
+    f = fopen(config_path(), "w");
+    fputs("input.touch=1\ninput.ignore_taps=0\n", f);
+    fclose(f);
+    expect(config_load() && c->input.touch_mode == PAD_TOUCH_NATIVE && c->input.touchpad,
+           "an explicit 1.0.3 opt-out preserves all touches");
+    f = fopen(config_path(), "w");
+    fputs("input.touch=1\ninput.touch_mode=1\n", f);
+    fclose(f);
+    expect(config_load() && c->input.touch_mode == PAD_TOUCH_SMART, "1.0.4 Swipes upgrades to Smart");
+    f = fopen(config_path(), "w");
+    fputs("input.touch_mode=99\n", f);
+    fclose(f);
+    expect(config_load() && c->input.touch_mode == PAD_TOUCH_PRESS, "invalid touch modes default to On press");
     unlink(config_path());
     bool dir_created = mkdir(config_path(), 0700) == 0;
     expect(dir_created && !config_load() && !config_host_count() && !config_psn_count(),
@@ -1764,7 +1806,7 @@ static void bench_advance(Uint32 ms) {
 static bool bench_sticks(int left, int right) {
     const session_pad_t *p = session_last_pad();
     return p && p->left_x == left && p->right_x == right && !p->left_y && !p->right_y && !p->buttons && !p->l2 &&
-           !p->r2 && !p->touch_down && !p->motion;
+           !p->r2 && !p->touch_down && !p->touch2_down && !p->motion;
 }
 
 /* Preserve the right stick's periodic refresh even when the comparison
@@ -1804,6 +1846,136 @@ static void bench_shot(const char *name) {
     rings_fit(lv_layer_top());
 }
 
+/* Use the same Back edges as main.c. Repeats must neither restart the clock
+ * nor step out of the results that replace the progress strip. */
+static void bench_hold_back(void) {
+    ui_bench_remote_back(true, false);
+    bench_advance(600);
+    ui_bench_remote_back(true, true);
+    bench_advance(599);
+    expect(app_bench_running(), "Back still needs one millisecond after 1199 ms");
+    bench_advance(1);
+    expect(!app_bench_running(), "the original Back press cancels after 1200 ms despite key repeat");
+    bool captured = ui_bench_remote_back(true, true);
+    bool released = ui_bench_remote_back(false, false);
+    expect(captured && released && !ui_bench_remote_back(true, false),
+           "the results absorb the held key's tail but allow the next Back press");
+}
+
+static void bench_hold_touch(void) {
+    tap(1660, 945);
+    expect(app_bench_running(), "a short tap on Hold to cancel keeps the test running");
+    contact(SDL_FINGERDOWN, 1660, 945, 1);
+    bench_advance(550);
+    contact(SDL_FINGERMOTION, 900, 945, 1);
+    bench_advance(700);
+    contact(SDL_FINGERUP, 900, 945, 1);
+    expect(app_bench_running(), "dragging away disarms a pending hold");
+    contact(SDL_FINGERDOWN, 1660, 945, 1);
+    bench_advance(1199);
+    expect(app_bench_running(), "a fresh touch starts its own 1200 ms timer");
+    bench_advance(1);
+    expect(!app_bench_running(), "holding Cancel for 1200 ms ends the test before finger release");
+    contact(SDL_FINGERUP, 1660, 945, 1);
+}
+
+/* The same simulated evdev pad used in normal gameplay reaches the session.
+ * Read the last submitted pad, not the raw controller cache. */
+static void test_bench_manual(void) {
+    const bench_state_t *s = app_bench_state();
+    tap(500, 275); /* Quick, with both automatic movements enabled */
+    tap(500, 660);
+    tap(1370, 660);
+    ui_bench_tap(280, 970);
+    bench_advance(3000);
+    Uint32 warm = g_now;
+    pad_ev(EV_KEY, 0x131, 1); /* Cross */
+    pad_ev(EV_ABS, ABS_X, 255);
+    pad_ev(EV_ABS, ABS_Y, 0);
+    pad_ev(EV_ABS, ABS_Z, 0);
+    pad_ev(EV_ABS, ABS_RZ, 255);
+    pump(80);
+    const session_pad_t *pad = session_last_pad();
+    expect(s->phase == BENCH_WARM && input_streaming() && pad->buttons == SESSION_PAD_BTN_CROSS &&
+               pad->left_x > 30000 && pad->left_y < -30000 && pad->right_x < -30000 && pad->right_y > 30000,
+           "Cross and both physical sticks control the console during warm-up");
+    pad_ev(EV_KEY, 0x131, 0);
+    pad_ev(EV_ABS, ABS_X, 128);
+    pad_ev(EV_ABS, ABS_Y, 128);
+    pad_ev(EV_ABS, ABS_Z, 128);
+    pad_ev(EV_ABS, ABS_RZ, 128);
+    pump(80);
+    expect(bench_sticks(0, 0), "releasing the controls returns to neutral before automatic movement starts");
+    bench_advance(10000 - (g_now - warm));
+    Uint32 measure = g_now;
+    bench_play(500);
+    expect(s->phase == BENCH_MEASURE && bench_sticks(-16384, 26214), "Move and Pan start on schedule");
+    pad_ev(EV_ABS, ABS_Z, 0);
+    pad_ev(EV_KEY, 0x131, 1);
+    pump(100);
+    pad = session_last_pad();
+    expect(pad->left_x == -16384 && pad->right_x < -30000 && pad->buttons == SESSION_PAD_BTN_CROSS,
+           "manual camera control overrides Pan alone and still passes Cross");
+    unsigned right, left, next_right, next_left;
+    bench_pan_elapsed(&right, &left);
+    pump(600); /* exceed the automatic sweep's 500 ms timing tolerance */
+    bench_pan_elapsed(&next_right, &next_left);
+    expect(right >= 500 && right == next_right && !left && !next_left,
+           "neither the interrupted Pan nor a manual turn contributes automatic movement time");
+    pad_ev(EV_KEY, 0x131, 0);
+    pad_ev(EV_ABS, ABS_Z, 128);
+    pad_ev(EV_ABS, ABS_X, 255);
+    pump(100);
+    pad = session_last_pad();
+    expect(pad->left_x > 30000 && pad->right_x == 26214 && !pad->buttons,
+           "centring the right stick restores Pan while the left stick overrides Move");
+    pad_ev(EV_ABS, ABS_X, 128);
+    pump(100);
+    expect(bench_sticks(-16384, 26214), "releasing both sticks restores the original movement timeline");
+    pad_ev(EV_KEY, 0x132, 1); /* Circle */
+    pump(100);
+    bool withheld = !(session_last_pad()->buttons & SESSION_PAD_BTN_CIRCLE);
+    pad_ev(EV_KEY, 0x132, 0);
+    pump(20);
+    bool pulse = (session_last_pad()->buttons & SESSION_PAD_BTN_CIRCLE) != 0;
+    pump(100);
+    expect(withheld && pulse && app_bench_running() && bench_sticks(-16384, 26214),
+           "a short Circle reaches the game on release and clears without cancelling");
+    bench_play(30000 - (g_now - measure));
+    const bench_row_t *first = &s->row[0];
+    expect(s->phase == BENCH_PAUSE && s->passed == 1 && first->manual_override && first->right_ms < 14500 &&
+               first->left_ms >= 14500 && first->pan_interruptions && bench_sticks(0, 0),
+           "a player takeover is marked without failing an otherwise healthy measurement");
+    bench_advance(BENCH_PAUSE_MS);
+    bench_advance(3000);
+    bench_advance(10000);
+    expect(s->phase == BENCH_MEASURE && s->index == 1 && !s->row[1].manual_override && bench_sticks(0, 26214),
+           "the next engine starts a fresh sweep with no carried-over player input");
+    pad_ev(EV_KEY, 0x132, 1);
+    input_tick();
+    bench_advance(0);
+    bench_advance(1199);
+    expect(app_bench_running() && !(session_last_pad()->buttons & SESSION_PAD_BTN_CIRCLE),
+           "holding Circle keeps the button out of the game before cancellation");
+    bench_advance(1);
+    expect(!app_bench_running(), "Circle cancels at 1200 ms without waiting for release");
+    pad_ev(EV_KEY, 0x132, 0);
+    pump(100);
+    expect(s->phase == BENCH_END && !input_streaming() && bench_sticks(0, 0) && !session_active_host() &&
+               s->row[1].result == BENCH_CANCELLED && find_visible_part(lv_layer_top(), "Comparison incomplete"),
+           "holding Circle for 1200 ms releases all input and leaves the results open");
+    tap(980, 970);
+    expect(find_visible_text(lv_layer_top(), "Manual override") &&
+               find_visible_part(lv_layer_top(), "Leave both sticks centred"),
+           "Motion details explains how to avoid a manual override on the next sweep");
+    bench_shot("lab-bench-manual");
+    tap(690, 970);
+    expect(find_visible_text(lv_layer_top(), "1M") && find_visible_text(lv_layer_top(), "2*"),
+           "Run metrics distinguishes a completed manual takeover from a cancelled run");
+    key(SDLK_ESCAPE);
+    tap(1695, 970);
+}
+
 /* No manual reconnects. The scheduler owns every session from the first Start to the results. */
 static void bench_complete(bench_mode_t mode, const config_t *saved) {
     const bench_state_t *s = app_bench_state();
@@ -1816,12 +1988,12 @@ static void bench_complete(bench_mode_t mode, const config_t *saved) {
         ok = s->index == i && s->done == i && s->phase == BENCH_CONNECT && bench_local("192.0.2.55") &&
              app_conn_state() == CONN_CONNECTING && bench_sticks(0, 0);
         bench_advance(3000);
-        ok = ok && s->phase == BENCH_WARM && app_conn_state() == CONN_STREAMING && !input_streaming() &&
+        ok = ok && s->phase == BENCH_WARM && app_conn_state() == CONN_STREAMING && input_streaming() &&
              !session_sleep() && bench_sticks(0, 0);
         bench_advance(5000);
         ok = ok && s->phase == BENCH_WARM && !r->windows && bench_sticks(0, 0);
         bench_advance(5000);
-        ok = ok && s->phase == BENCH_MEASURE && !r->windows && !r->sample_ms &&
+        ok = ok && s->phase == BENCH_MEASURE && input_streaming() && !r->windows && !r->sample_ms &&
              !memcmp(config_get(), saved, sizeof(*saved));
         /* The first cycle starts afresh on every round. Only this Quick test enables the sticks. */
         ok = bench_cycle(sticks, sticks) && ok;
@@ -1838,6 +2010,9 @@ static void bench_complete(bench_mode_t mode, const config_t *saved) {
             expect(find_visible_part(lv_layer_top(), "Measuring") &&
                        find_visible_part(lv_layer_top(), "Move + Pan right 80%"),
                    "the live strip names the measurement phase and enabled sticks");
+            expect(find_visible_text(lv_layer_top(), "Hold to cancel") &&
+                       find_visible_part(lv_layer_top(), "1.2 s / Back or Circle"),
+                   "the live strip gives the cancel action, duration and physical controls");
         }
         bench_play(midpoint - g_now); /* screenshots also advance the simulated clock */
         bench_play(5000);
@@ -1855,7 +2030,7 @@ static void bench_complete(bench_mode_t mode, const config_t *saved) {
              r->left_ms == (sticks ? 15000u : 0u) && r->pan_peak == (sticks ? 26214u : 0u) &&
              r->pan_switches == (sticks ? 1u : 0u) && (sticks ? r->pan_updates > 0 : r->pan_updates == 0) && !r->gaps &&
              !r->rejects && !r->skips && !r->restarts && !session_active_host() && app_conn_state() == CONN_IDLE &&
-             bench_sticks(0, 0);
+             !r->manual_override && bench_sticks(0, 0);
         if (i + 1 < count) {
             bench_advance(BENCH_PAUSE_MS - 1);
             ok = ok && s->phase == BENCH_PAUSE && !session_active_host() && bench_sticks(0, 0);
@@ -2039,6 +2214,28 @@ static void test_bench_faults(void) {
     expect(turning && !app_bench_running() && bench_sticks(0, 0) && !bench_pan_enabled(),
            "backgrounding releases a live Pan and ends the test");
     event.type = SDL_APP_DIDENTERFOREGROUND;
+    ui_bench_lifecycle(&event);
+    ui_bench_back();
+    /* A manual-only test has no automatic stick state to release. It still
+     * needs to clear the last player input immediately on loss of focus. */
+    ui_bench_tap(280, 970);
+    bench_advance(3000);
+    bench_advance(10000);
+    pad_ev(EV_KEY, 0x131, 1);
+    pad_ev(EV_ABS, ABS_Z, 255);
+    pump(80);
+    expect(s->phase == BENCH_MEASURE && !bench_move_enabled() && !bench_pan_enabled() &&
+               session_last_pad()->buttons == SESSION_PAD_BTN_CROSS && session_last_pad()->right_x > 30000,
+           "the controller also reaches the game with Move and Pan switched off");
+    event.type = SDL_WINDOWEVENT;
+    event.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    ui_bench_lifecycle(&event);
+    expect(!app_bench_running() && !session_active_host() && bench_sticks(0, 0),
+           "losing focus immediately releases physical input without waiting for a cancel hold");
+    pad_ev(EV_KEY, 0x131, 0);
+    pad_ev(EV_ABS, ABS_Z, 128);
+    pump(50);
+    event.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
     ui_bench_lifecycle(&event);
     ui_bench_back();
     ui_bench_back();
@@ -2436,6 +2633,10 @@ static void test_benchmark(void) {
     expect(ui_bench_visible() && !app_bench_running() && !bench_move_enabled() && !bench_pan_enabled(),
            "opening the benchmark starts neither a session nor controller movement");
     if (!ui_bench_visible()) return;
+    expect(find_visible_part(lv_layer_top(), "safe single-player scene") &&
+               find_visible_part(lv_layer_top(), "stick to take over") &&
+               find_visible_part(lv_layer_top(), "1.2 s to stop"),
+           "setup warns that controls affect gameplay and explains takeover and cancellation");
     bench_shot("lab-bench-setup");
     key(SDLK_DOWN); /* cross the second row without selecting another test */
     key(SDLK_DOWN);
@@ -2508,9 +2709,16 @@ static void test_benchmark(void) {
     bench_advance(10000);
     sweep = s->index == 1 && s->phase == BENCH_MEASURE && bench_sticks(0, 26214);
     key(SDLK_ESCAPE);
+    ui_bench_remote_back(true, false);
+    bench_advance(500);
+    ui_bench_remote_back(false, false);
+    bench_advance(750);
+    expect(app_bench_running() && bench_sticks(0, 26214),
+           "a queued Escape and a released Back press cannot cancel a live sweep");
+    bench_hold_back();
     expect(sweep && s->phase == BENCH_END && !bench_pan_enabled() && bench_sticks(0, 0) &&
                !memcmp(config_get(), &saved, sizeof(saved)),
-           "a new Full round starts right and cancelling immediately releases Pan");
+           "a new Full round starts right and holding Back releases Pan without saving");
     tap(1695, 970);
     for (int side = 0; side < 2; ++side) {
         tap(500, 275);
@@ -2523,17 +2731,18 @@ static void test_benchmark(void) {
         expect(idle && s->phase == BENCH_MEASURE && bench_cycle(!side, side), "only the chosen X axis moves");
         bench_advance(500);
         bool moved = bench_sticks(side ? 0 : -16384, side ? 26214 : 0);
-        if (side) tap(1660, 945);
-        else key(SDLK_ESCAPE);
+        if (side) bench_hold_touch();
+        else bench_hold_back();
         expect(moved && s->phase == BENCH_END && !s->done && s->row[0].result == BENCH_CANCELLED &&
                    find_visible_text(lv_layer_top(), "No completed run to recommend") && !bench_move_enabled() &&
                    !bench_pan_enabled() && bench_sticks(0, 0) && !session_active_host(),
-               side ? "Cancel test by touch releases the right stick" : "Back during a run releases the left stick");
+               side ? "holding Cancel by touch releases the right stick" : "holding Back releases the left stick");
         expect(s->row[0].pan_interruptions == (unsigned)side,
                "an early return to centre counts only if the right stick was active");
         if (!side) bench_shot("lab-bench-cancel");
         tap(1695, 970);
     }
+    test_bench_manual();
     /* Inject the console's explicit busy event on the simulated LAN backend. */
     tap(500, 275);
     setenv("HOTARU_SIM_BENCH_BUSY", "1", 1);
@@ -2574,7 +2783,7 @@ static void test_benchmark(void) {
     bench_advance(BENCH_PAUSE_MS);
     bench_advance(1000);
     unsetenv("HOTARU_SIM_BENCH_BUSY");
-    key(SDLK_ESCAPE);
+    bench_hold_back();
     pump(400);
     expect(s->phase == BENCH_END && s->done == 2 && s->passed == 1 && !bench_comparison_ready(s) &&
                s->row[2].result == BENCH_CANCELLED && !session_active_host() &&
@@ -2990,8 +3199,8 @@ int main(int argc, char **argv) {
            "Controller: Cross flips Rumble, LEFT/RIGHT set it off/on");
     key(SDLK_DOWN);
     key(SDLK_DOWN);
-    expect(home_item() == 2 && config_get()->input.touchpad && config_get()->input.ignore_taps,
-           "Controller keeps Touchpad in place and defaults to ignoring light taps");
+    expect(home_item() == 2 && config_get()->input.touchpad && config_get()->input.touch_mode == PAD_TOUCH_PRESS,
+           "Controller defaults to On press");
     home_check("lab-controller-tap-guard");
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 23);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 720);
@@ -3004,25 +3213,63 @@ int main(int argc, char **argv) {
     home_check("lab-controller-touch");
     pad_ev(EV_KEY, 0x13d, 1);
     pump(100);
-    expect(find_visible_text(home_root(), "Pressed") && find_visible_text(home_root(), "Click + touch"),
+    expect(find_visible_text(home_root(), "Pressed") && find_visible_text(home_root(), "Click + touch") &&
+               find_visible_text(home_root(), "Left press"),
            "the Controller check shows a physical click with its contact");
     home_check("lab-controller-click");
     pad_ev(EV_KEY, 0x13d, 0);
     pump(100);
     expect(find_visible_text(home_root(), "Released") && find_visible_text(home_root(), "Ignored"),
            "releasing the click while still resting stops both the click and contact");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1860);
+    pump(100);
+    expect(find_visible_text(home_root(), "Ignored") && find_visible_text(home_root(), "Released"),
+           "On press ignores long swipes after physical release");
+    pad_btn(0x131);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_CLICK_ONLY && !config_get()->input.touchpad,
+           "Cross chooses Click only without enabling positions");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(80);
+    tap(840, 718);
+    pump(400);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_SMART && config_get()->input.touchpad,
+           "the second segment selects Smart and allows deliberate swipes");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 24);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1730);
+    pump(90);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 765);
     pump(100);
-    expect(find_visible_text(home_root(), "Touch only") && find_visible_text(home_root(), "Released"),
+    expect(find_visible_text(home_root(), "Touch only") && find_visible_text(home_root(), "Released") &&
+               find_visible_text(home_root(), "Swipe left"),
            "the Controller check reports a swipe separately from a click");
+    home_check("lab-controller-smart");
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(100);
-    pad_btn(0x131);
-    expect(!config_get()->input.ignore_taps && config_get()->input.touchpad,
-           "Cross allows all touches without changing Touchpad");
-    tap(1140, 710);
-    expect(config_get()->input.ignore_taps && config_get()->input.touchpad,
-           "touch restores the tap filter without turning off swipes");
+    pump(400);
+    tap(680, 718);
+    pump(400);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_NATIVE && config_get()->input.touchpad,
+           "a direct tap on Native selects it");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 25);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 320);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 26);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1600);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 460);
+    pump(100);
+    expect(find_visible_text(home_root(), "2 touches") && find_visible_text(home_root(), "Two fingers"),
+           "Native preview reports both independent contacts");
+    home_check("lab-controller-native");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(80);
+    key(SDLK_RIGHT);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_SMART, "Right steps from Native to Smart");
+    tap(1000, 718);
+    pump(400);
+    expect(config_get()->input.touch_mode == PAD_TOUCH_PRESS && config_get()->input.touchpad,
+           "the third segment restores On press");
 
     /* the right stick scrolls the log on its panel (enough lines to scroll through first) */
     for (int i = 0; i < 60; i++) log_event(LOG_INFO, "TEST", "line %d of a long log", i);
@@ -3591,18 +3838,28 @@ int main(int argc, char **argv) {
     struct input_event finger = { .type = EV_KEY, .code = 0x14a, .value = 1 }; /* BTN_TOUCH */
     expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "send finger presence");
     pump(40);
-    expect(input_pad_for_stream(&p, true) && !p.touch_down && !p.buttons,
+    const input_settings_t press_mode = { .touchpad = true, .touch_mode = PAD_TOUCH_PRESS };
+    expect(input_pad_for_stream(&p, &press_mode) && !p.touch_down && !p.buttons,
            "standard layout: a resting finger and BTN_TOUCH are not a physical click");
+    struct input_event drag = { .type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 5 };
+    bool silent_drag = write(touch_w, &drag, sizeof(drag)) == (ssize_t)sizeof(drag);
+    pump(40);
+    silent_drag &= input_pad_for_stream(&p, &press_mode) && !p.touch_down && !p.touch_x && !p.touch_y && !p.buttons;
+    drag.value = 1919;
+    silent_drag &= write(touch_w, &drag, sizeof(drag)) == (ssize_t)sizeof(drag);
+    pump(40);
+    expect(silent_drag && input_pad_for_stream(&p, &press_mode) && !p.touch_down && !p.buttons,
+           "standard layout: full-width swipes are silent in both directions without a physical click");
     finger.code = BTN_LEFT;
     expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "press touchpad");
     pump(40);
-    expect(input_pad_for_stream(&p, true) && p.touch_down && p.touch_x == 1919 && p.touch_y == 1079 &&
+    expect(input_pad_for_stream(&p, &press_mode) && p.touch_down && p.touch_x == 1919 && p.touch_y == 1079 &&
                p.buttons == PAD_BTN_TOUCHPAD,
            "standard layout: a stationary physical click includes the contact position");
     finger.value = 0;
     expect(write(touch_w, &finger, sizeof(finger)) == (ssize_t)sizeof(finger), "release touchpad");
     pump(40);
-    expect(input_pad_for_stream(&p, true) && !p.buttons && !p.touch_down,
+    expect(input_pad_for_stream(&p, &press_mode) && !p.buttons && !p.touch_down && !p.touch_x && !p.touch_y,
            "standard layout: click releases before finger lift");
     tev[0].value = -1;
     if (write(touch_w, tev, sizeof(tev[0])) != (ssize_t)sizeof(tev[0])) printf("touch write failed\n");
@@ -4500,14 +4757,14 @@ int main(int argc, char **argv) {
     expect(app_conn_state() == CONN_STREAMING && app_conn_over_psn() && app_host(ps4g)->route == ROUTE_LAN,
            "the fallback session streams; the saved route stays the local network");
     /* touches arrive in a PS5's 1919 x 1079 whichever pad sent them; a PS4 gets its own 942 rows */
-    config_get()->input.ignore_taps = false;
+    config_get()->input.touch_mode = PAD_TOUCH_NATIVE;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 3);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 1919);
     pad_ev(EV_ABS, ABS_MT_POSITION_Y, 941); /* the bottom of a DualShock 4's touchpad */
     pump(80);
     expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 1919 && session_last_pad()->touch_y == 942,
            "a PS4 gets touches in its own 1920 x 942");
-    config_get()->input.ignore_taps = true;
+    config_get()->input.touch_mode = PAD_TOUCH_PRESS;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(80);
     app_disconnect();
@@ -4731,17 +4988,115 @@ int main(int argc, char **argv) {
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pad_ev(EV_ABS, ABS_MT_SLOT, 0);
     pump(100);
-    expect(!session_last_pad()->touch_down && !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) &&
+    expect(!session_last_pad()->touch_down && !session_last_pad()->touch2_down &&
+               !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) &&
                (session_last_pad()->buttons & SESSION_PAD_BTN_CROSS),
            "LG: minor movement and a second finger neither swipe nor click, Cross still works");
+    /* Sample the actual session input across the entire gesture, including both reversals.
+     * Checking only after lift would also pass if the console had received a short contact. */
+    bool sweep_blocked = true, separate_click = true;
+    config_get()->input.touch_debug = true;
+    expect(ui_perf_tick(true) && find_visible_text(lv_layer_top(), "TOUCHPAD DEBUG"),
+           "Touchpad Debug opens while the pad is streaming");
+    for (int i = 0; i < 120; i++) {
+        int x = i % 80 < 40 ? (i % 80) * 47 : (80 - i % 80) * 47;
+        pad_ev(EV_ABS, ABS_MT_POSITION_X, x);
+        pad_ev(EV_ABS, ABS_MT_POSITION_Y, x / 2);
+        pad_ev(EV_SYN, SYN_REPORT, 0);
+        pump(10);
+        const session_pad_t *sweep = session_last_pad();
+        ui_perf_tick(true);
+        sweep_blocked &= !sweep->touch_down && !sweep->touch_x && !sweep->touch_y && !sweep->touch2_down &&
+                         !sweep->touch2_x && !sweep->touch2_y;
+        separate_click &= !(sweep->buttons & SESSION_PAD_BTN_TOUCHPAD) && (sweep->buttons & SESSION_PAD_BTN_CROSS);
+    }
+    expect(sweep_blocked, "On press: every sample of a long unpressed swipe is silent at the session boundary");
+    expect(separate_click, "LG: long swipes never add a click or block Cross");
+    expect(find_visible_text(lv_layer_top(), "Swipe right"), "debug labels the gesture despite filtered output");
+    pump(55);
+    ui_perf_tick(true);
+    shot_ex("lab-debug-filtered", true);
+    pad_ev(EV_KEY, 0x13d, 1);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1317);
+    pump(10);
+    expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 1317 &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "pressing midway through a swipe forwards the current location and the click together");
+    pump(60);
+    ui_perf_tick(true);
+    pump(40);
+    expect(find_visible_text(lv_layer_top(), "Right press"), "debug shows a physical right-side click");
+    shot_ex("lab-debug-press", true);
+    config_get()->input.touch_debug = false;
+    ui_perf_tick(true);
+    pump(30);
+    expect(!find_visible_text(lv_layer_top(), "TOUCHPAD DEBUG"), "disabling debug hides the panel");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 210);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 0);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 18);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1700);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 941);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(10);
+    const session_pad_t *pressed_pair = session_last_pad();
+    expect(pressed_pair->touch_down && pressed_pair->touch_x == 210 && pressed_pair->touch_y == 0 &&
+               pressed_pair->touch2_down && pressed_pair->touch2_x == 1700 && pressed_pair->touch2_y == 1079 &&
+               pressed_pair->touch_id != pressed_pair->touch2_id && (pressed_pair->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "On press: a held click tracks both current positions on the left and right");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 10);
+    pump(10);
+    expect(!session_last_pad()->touch_down && !session_last_pad()->touch_x && !session_last_pad()->touch_y &&
+               !session_last_pad()->touch2_down && !session_last_pad()->touch2_x && !session_last_pad()->touch2_y &&
+               !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "release blocks ongoing motion immediately, even before finger lift");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pump(30);
+    app_touch_mode_set(PAD_TOUCH_SMART);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 19);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 400);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 300);
+    pump(40);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 450);
+    pump(10);
+    bool smart_quiet = !session_last_pad()->touch_down;
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 400);
+    for (int i = 0; i < 4; ++i) {
+        pump(10);
+        smart_quiet &= !session_last_pad()->touch_down && !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD);
+    }
+    expect(smart_quiet, "Smart: a brief excursion back to the resting position never starts a swipe");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 423);
+    pump(40);
+    expect(!session_last_pad()->touch_down, "Smart: sustained movement below 24 units stays silent");
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 424);
     pump(60);
     expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 424 &&
                !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
-           "a short swipe reaches the game without a button press");
+           "Smart: a sustained 24-unit swipe reaches the game without a button press");
+    pad_ev(EV_KEY, 0x13d, 1);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1350);
+    pump(10);
+    expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 1350 &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "Smart: a click takes the latest coordinate even during a swipe");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pump(30);
+    expect(!session_last_pad()->touch_down && !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "Smart: click release cancels the swipe while the finger rests");
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1100);
+    pump(60);
+    expect(session_last_pad()->touch_down && session_last_pad()->touch_x == 1100,
+           "Smart: movement to the left can start a fresh swipe");
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(40);
     expect(!session_last_pad()->touch_down, "lifting ends a swipe");
+    app_touch_mode_set(PAD_TOUCH_PRESS);
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 10);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 700);
     pump(80);
@@ -4757,24 +5112,129 @@ int main(int argc, char **argv) {
            "a resting finger cannot repeat a released click");
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(40);
-    config_get()->input.ignore_taps = false;
+    app_touch_mode_set(PAD_TOUCH_NATIVE);
+    /* All three reports arrive between two stream samples. Snapshot the session's
+     * mutable last pad once per send (5 ms simulator ticks, 8 ms send threshold). */
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 300);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 400);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 300);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 700);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(10);
+    session_pad_t fast_start = *session_last_pad();
+    pump(10);
+    session_pad_t fast_move = *session_last_pad();
+    pump(10);
+    session_pad_t fast_end = *session_last_pad();
+    expect(fast_start.touch_down && fast_start.touch_x == 400 && fast_move.touch_down && fast_move.touch_x == 700 &&
+               fast_move.touch_id == fast_start.touch_id && fast_move.touch_y == fast_start.touch_y &&
+               !fast_end.touch_down &&
+               !((fast_start.buttons | fast_move.buttons | fast_end.buttons) & SESSION_PAD_BTN_TOUCHPAD),
+           "Native: a short contact, rightward movement and lift survive a single input tick without a click");
+
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 301);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 120);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 941);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 302);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1800);
+    pad_ev(EV_ABS, ABS_MT_POSITION_Y, 0);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(10);
+    session_pad_t pair_start = *session_last_pad();
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 220);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1600);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(10);
+    session_pad_t pair_cross = *session_last_pad();
+    config_get()->input.touch_debug = true;
+    ui_perf_tick(true);
+    pump(65);
+    ui_perf_tick(true);
+    pump(25);
+    expect(find_visible_text(lv_layer_top(), "Two fingers"), "Native debug sees both fingers during a crossing");
+    shot_ex("lab-debug-dual", true);
+    config_get()->input.touch_debug = false;
+    ui_perf_tick(true);
+    expect(pair_start.touch_down && pair_start.touch2_down && pair_start.touch_id < 128 && pair_start.touch2_id < 128 &&
+               pair_start.touch_id != pair_start.touch2_id && pair_start.touch_x == 120 &&
+               pair_start.touch2_x == 1800 && pair_cross.touch_down && pair_cross.touch2_down &&
+               pair_cross.touch_x == 1600 && pair_cross.touch2_x == 220 && pair_cross.touch_y == 1079 &&
+               pair_cross.touch2_y == 0 && pair_cross.touch_id == pair_start.touch_id &&
+               pair_cross.touch2_id == pair_start.touch2_id &&
+               !((pair_start.buttons | pair_cross.buttons) & SESSION_PAD_BTN_TOUCHPAD),
+           "Native: two fingers crossing in opposite directions keep their own 7-bit IDs and coordinates");
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 303); /* reuse slot 0 without an explicit lift */
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 80);
+    pad_ev(EV_SYN, SYN_REPORT, 0);
+    pump(10);
+    session_pad_t pair_gap = *session_last_pad();
+    pump(10);
+    session_pad_t pair_new = *session_last_pad();
+    expect(!pair_gap.touch_down && pair_gap.touch2_down && pair_gap.touch2_id == pair_start.touch2_id &&
+               pair_gap.touch2_x == 220 && pair_new.touch_down && pair_new.touch_x == 80 && pair_new.touch2_down &&
+               pair_new.touch2_id == pair_start.touch2_id && pair_new.touch_id != pair_start.touch_id &&
+               pair_new.touch_id != pair_new.touch2_id,
+           "Native: replacing one finger sends a lift first and keeps the other finger in its original slot");
+    pad_ev(EV_KEY, 0x13d, 1);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 90);
+    pump(10);
+    expect((session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) && session_last_pad()->touch_x == 90 &&
+               session_last_pad()->touch2_x == 220,
+           "Native: a physical click uses both live positions");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pump(10);
+    expect(!(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) && session_last_pad()->touch_down &&
+               session_last_pad()->touch2_down,
+           "Native: releasing the click leaves both resting fingers active");
+    pad_ev(EV_KEY, 0x13d, 1);
+    pump(10);
+    bool pair_held = session_last_pad()->touch_down && session_last_pad()->touch2_down &&
+                     (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD);
+    app_touch_mode_set(PAD_TOUCH_PRESS);
+    bool held_cleared = !session_last_pad()->touch_down && !session_last_pad()->touch2_down &&
+                        !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD);
+    pump(30);
+    held_cleared &= !session_last_pad()->touch_down && !session_last_pad()->touch2_down &&
+                    !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD);
+    app_touch_mode_set(PAD_TOUCH_NATIVE);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1100);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 1);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 1400);
+    pump(40);
+    expect(pair_held && held_cleared && !session_last_pad()->touch_down && !session_last_pad()->touch2_down &&
+               !(session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD) &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_CROSS),
+           "switching modes clears both held contacts and the click until release, while Cross keeps working");
+    pad_ev(EV_KEY, 0x13d, 0);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_SLOT, 0);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pump(30);
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 1);
     pad_ev(EV_ABS, ABS_MT_POSITION_X, 500);
     pump(80);
     bool touch_on = session_last_pad()->touch_down && session_last_pad()->touch_x == 500;
-    config_get()->input.touchpad = false;
+    app_touch_mode_set(PAD_TOUCH_CLICK_ONLY);
     pump(80);
-    bool touch_off = !session_last_pad()->touch_down;
-    config_get()->input.ignore_taps = true;
+    bool touch_off = !session_last_pad()->touch_down && !session_last_pad()->touch2_down;
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+    pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 304);
+    pad_ev(EV_ABS, ABS_MT_POSITION_X, 940);
     pad_ev(EV_KEY, 0x13d, 1);
     pump(40);
-    expect(!session_last_pad()->touch_down && (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
-           "physical clicks still work with Touchpad off and Ignore light taps on");
+    expect(!session_last_pad()->touch_down && !session_last_pad()->touch_x && !session_last_pad()->touch2_down &&
+               (session_last_pad()->buttons & SESSION_PAD_BTN_TOUCHPAD),
+           "Click only: a fresh contact sends the physical button without coordinates");
     pad_ev(EV_KEY, 0x13d, 0);
-    config_get()->input.touchpad = true;
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
     pump(80);
-    expect(touch_on && touch_off, "touches reach the console unless Settings > Controller > Touchpad is off");
+    app_touch_mode_set(PAD_TOUCH_PRESS);
+    expect(touch_on && touch_off, "switching from Native to Click only ends the active contact");
     /* a pad lost mid-stream: libchiaki resends the last state, so what was held is released on the console */
     pad_ev(EV_ABS, ABS_MT_TRACKING_ID, 11);
     pad_ev(EV_KEY, 0x13d, 1);

@@ -25,13 +25,27 @@
 #define PAD_ART_H 40
 #define BATT_W    64 /* the Controller card's battery gauge, top right of the pad art */
 #define BATT_H    10
+#define TOUCH_Y   126
+#define TOUCH_H   158
+#define TOUCH_W   268
+#define TOUCH_GAP 24
+#define TOUCH_PAD 20
 
 enum { C_RESUME, C_QUALITY, C_SMOOTH, C_PAD, C_DISCONNECT, C__N };
+enum { T_NATIVE, T_SMART, T_PRESS, T_CLICK, T_DEBUG, T_DONE, T_COUNT };
+
+/* The displayed order differs from the values stored in older configurations. */
+static const pad_touch_mode_t g_modes[T_DEBUG] = { PAD_TOUCH_NATIVE, PAD_TOUCH_SMART, PAD_TOUCH_PRESS,
+                                                   PAD_TOUCH_CLICK_ONLY };
+_Static_assert(2 * MARGIN_X + T_COUNT * TOUCH_W + (T_COUNT - 1) * TOUCH_GAP == 1920,
+               "Keep the touch controls within the safe margins");
 
 static struct {
     lv_obj_t *sheet, *art_box, *name, *time, *chips, *chip[4], *cards[C__N], *vals[C__N], *note, *pad_art;
     lv_obj_t *batt, *batt_fill, *batt_pct; /* the Controller card's battery, when the pad reports one */
     lv_obj_t *hints, *icon[C__N];          /* the bottom hints, and the cards' glyphs */
+    lv_obj_t *touch_page, *touch_help, *touch_card[T_COUNT], *touch_state[T_DEBUG + 1];
+    int touch_focus;
     art_id_t pad_id;
     int focus;
     bool open;
@@ -143,8 +157,9 @@ static void hints_refresh(void) {
     const char *change = input_pad_state() == PAD_ONLINE ? "L1/R1" : "Up/Down";
     lv_obj_clean(g.hints);
     ctl_hint_key(g.hints, LV_SYMBOL_LEFT " " LV_SYMBOL_RIGHT, "Move");
-    ctl_hint_key(g.hints, change, g.focus == C_RESUME ? "Stream Health" : "Change");
+    ctl_hint_key(g.hints, change, g.focus == C_RESUME ? "Stream Health" : g.focus == C_PAD ? "Feedback" : "Change");
     if (g.focus == C_RESUME) ctl_hint(g.hints, PS_CROSS, "Resume");
+    else if (g.focus == C_PAD) ctl_hint(g.hints, PS_CROSS, "Touchpad");
     else if (g.focus == C_DISCONNECT) ctl_hint(g.hints, PS_CROSS, "Disconnect");
     ctl_hint(g.hints, PS_CIRCLE, "Back to the game");
 }
@@ -173,6 +188,88 @@ static void hidden_cb(lv_obj_t *sheet) {
     if (!g.open) lv_obj_add_flag(sheet, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* This page sits inside the existing menu. It never resumes a game or
+ * restarts the video session when selecting a mode or closing with Done. */
+static void touch_paint(void) {
+    const input_settings_t *in = &config_get()->input;
+    for (int i = 0; i < T_COUNT; ++i) {
+        bool active = i < T_DEBUG ? in->touch_mode == g_modes[i] : i == T_DEBUG && in->touch_debug;
+        lv_obj_t *card = g.touch_card[i];
+        lv_obj_set_style_outline_opa(card, i == g.touch_focus ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(card, C(active ? COL_ACCENT_DEEP : COL_TRACK), 0);
+        if (i < T_DEBUG) lv_label_set_text_static(g.touch_state[i], active ? LV_SYMBOL_OK "  Selected" : "");
+        else if (i == T_DEBUG) lv_label_set_text_static(g.touch_state[i], active ? "On" : "Off");
+    }
+    const char *help = "Lift your fingers after a mode change. Physical clicks work in every mode.";
+    if (input_pad_state() != PAD_ONLINE) help = "Connect a controller to try the selected touch mode.";
+    else if (!input_pad_touches()) help = "This controller reports no finger positions on this TV.";
+    lv_label_set_text_static(g.touch_help, help);
+}
+
+static void touch_open(void) {
+    if (g.touch_page) return;
+    ui_tap_cancel();
+    static const char *const titles[T_COUNT] = {
+        "Native", "Smart", "On press", "Click only", "Touchpad Debug", "Done"
+    };
+    static const char *const descriptions[T_COUNT] = {
+        "Send all taps, swipes\nand presses.", "Send swipes and\npresses. Ignore taps.",
+        "Send touch while\npressing the pad.", "Send clicks without\nfinger positions.",
+        "Show pad input\nwhile you play.",     "Return to the\nstream menu."
+    };
+    lv_obj_t *page = g.touch_page = ctl_rect(g.sheet, LV_PCT(100), SHEET_H + 60, 44, COL_SHEET, LV_OPA_COVER);
+    lv_obj_set_pos(ctl_label(page, FONT_TITLE, COL_TEXT, "Touch mode"), MARGIN_X, SP_XL);
+    g.touch_help = ctl_label(page, FONT_BODY, COL_SUBTLE, "");
+    lv_obj_set_pos(g.touch_help, MARGIN_X, 70);
+    g.touch_focus = T_NATIVE;
+    for (int i = 0; i < T_COUNT; ++i) {
+        lv_obj_t *card = g.touch_card[i] = ctl_rect(page, TOUCH_W, TOUCH_H, R_MD, COL_TRACK, LV_OPA_COVER);
+        lv_obj_set_pos(card, MARGIN_X + i * (TOUCH_W + TOUCH_GAP), TOUCH_Y);
+        ctl_outline(card, 3, 3);
+        lv_obj_set_pos(ctl_label(card, FONT_BODY, COL_TEXT, titles[i]), TOUCH_PAD, SP_L);
+        lv_obj_set_pos(ctl_label(card, FONT_CAPTION, COL_TEXT, descriptions[i]), TOUCH_PAD, 56);
+        if (i <= T_DEBUG) {
+            g.touch_state[i] = ctl_label(card, FONT_CAPTION, COL_PSN_HI, "");
+            lv_obj_set_pos(g.touch_state[i], TOUCH_PAD, 118);
+        }
+        if (i < T_DEBUG && config_get()->input.touch_mode == g_modes[i]) g.touch_focus = i;
+    }
+    lv_obj_t *hints = ctl_hints(page);
+    lv_obj_set_pos(hints, MARGIN_X, 314);
+    ctl_hint_key(hints, LV_SYMBOL_LEFT " " LV_SYMBOL_RIGHT, "Move");
+    ctl_hint_key(hints, "OK / Cross", "Select");
+    ctl_hint(hints, PS_CIRCLE, "Back to the game");
+    if (app_stream_settings_pending())
+        lv_obj_align(ctl_label(page, FONT_CAPTION, COL_WARN, "Closing the menu restarts the stream"),
+                     LV_ALIGN_TOP_RIGHT, -MARGIN_X, 322);
+    touch_paint();
+}
+
+static void touch_close(void) {
+    if (!g.touch_page) return;
+    ui_tap_cancel();
+    lv_obj_del(g.touch_page);
+    g.touch_page = NULL;
+}
+
+static void touch_step(int dir) {
+    g.touch_focus = LV_CLAMP(T_NATIVE, g.touch_focus + dir, T_DONE);
+    touch_paint();
+}
+
+static void touch_choose(int i) {
+    if (i == T_DONE) {
+        touch_close();
+        return;
+    }
+    g.touch_focus = i;
+    if (i == T_DEBUG) {
+        config_get()->input.touch_debug = !config_get()->input.touch_debug;
+        app_settings_changed();
+    } else if (config_get()->input.touch_mode != g_modes[i]) app_touch_mode_set(g_modes[i]);
+    touch_paint();
+}
+
 void stream_menu_open(bool open) {
     if (open == g.open) return;
     g.open = open;
@@ -187,7 +284,7 @@ void stream_menu_open(bool open) {
         pad_art_set(art_pad(input_pad_kind()));
         values_refresh();
         tick_cb(NULL);
-        lv_label_set_text(g.note, "Tap either side of a value to change it");
+        lv_label_set_text(g.note, "Tap a value to change it or Controller for touch modes");
         hints_refresh();
         lv_obj_clear_flag(g.sheet, LV_OBJ_FLAG_HIDDEN);
         motion_from(g.sheet, MO_TY, SHEET_H + 60, 0, 420, 0, NULL);
@@ -198,6 +295,7 @@ void stream_menu_open(bool open) {
         paint();
         lv_timer_resume(g.tick);
     } else {
+        touch_close();
         ui_dialog_cancel_disconnect();
         lv_timer_pause(g.tick);
         motion_then(g.sheet, MO_TY, SHEET_H + 60, 240, lv_anim_path_ease_in, hidden_cb);
@@ -208,8 +306,8 @@ bool stream_menu_visible(void) { return g.sheet && !lv_obj_has_flag(g.sheet, LV_
 
 /* ---------- keys ---------- */
 
-/* changes the focused card's value: L1/Up steps back, R1/Down steps forward. The TV remote's
- * Up/Down call the same; Cross is left for Resume and Disconnect. */
+/* L1/Up steps back and R1/Down steps forward. Cross opens the Touchpad
+ * controls on Controller, resumes on Resume and ends the session on Disconnect. */
 static void adjust(int dir) {
     stream_settings_t *s = &config_get()->stream;
     if (g.focus == C_RESUME) {
@@ -275,11 +373,19 @@ static void adjust(int dir) {
 
 /* L1/R1 change the focused card; the remote's Up/Down do the same when no pad is in use */
 void stream_menu_adjust(int dir) {
-    if (g.open) adjust(dir);
+    if (!g.open) return;
+    if (g.touch_page) touch_step(dir);
+    else adjust(dir);
 }
 
 void stream_menu_key(uint32_t k) {
     if (!g.open) return;
+    if (g.touch_page) {
+        if (k == LV_KEY_LEFT || k == LV_KEY_RIGHT) touch_step(k == LV_KEY_RIGHT ? 1 : -1);
+        else if (k == LV_KEY_ENTER) touch_choose(g.touch_focus);
+        else if (k == LV_KEY_ESC) ui_overlay_toggle();
+        return;
+    }
     int prev = g.focus;
     if (k == LV_KEY_LEFT && g.focus > 0) g.focus--;
     else if (k == LV_KEY_RIGHT && g.focus < C__N - 1) g.focus++;
@@ -289,6 +395,10 @@ void stream_menu_key(uint32_t k) {
     } else if (k == LV_KEY_ENTER) {
         if (g.focus == C_RESUME) {
             ui_overlay_toggle();
+            return;
+        }
+        if (g.focus == C_PAD) {
+            touch_open();
             return;
         }
         if (g.focus == C_DISCONNECT) {
@@ -318,6 +428,14 @@ void stream_menu_tap(lv_coord_t x, lv_coord_t y) {
         if (x >= sheet.x1 && x <= sheet.x2 && y >= 0 && y < sheet.y1) ui_overlay_toggle();
         return;
     }
+    if (g.touch_page) {
+        for (int i = 0; i < T_COUNT; ++i) {
+            if (!ui_tap_hit(g.touch_card[i], x, y)) continue;
+            touch_choose(i);
+            return;
+        }
+        return;
+    }
     for (int i = 0; i < C__N; i++) {
         if (!ui_tap_hit(g.cards[i], x, y)) continue;
         lv_area_t card;
@@ -329,7 +447,9 @@ void stream_menu_tap(lv_coord_t x, lv_coord_t y) {
         }
         /* Anchor the bottom row to its card while its label rolls. Tapping a
          * setting never triggers the action in the upper part of that card. */
-        if (y >= card.y1 + VALUE_Y - 6 || (i != C_RESUME && i != C_DISCONNECT)) {
+        if (i == C_PAD && y < card.y1 + VALUE_Y - 6) {
+            touch_open();
+        } else if (y >= card.y1 + VALUE_Y - 6 || (i != C_RESUME && i != C_DISCONNECT)) {
             adjust(x - card.x1 < lv_area_get_width(&card) / 2 ? -1 : 1);
         } else if (i == C_RESUME) {
             ui_overlay_toggle();
@@ -346,6 +466,7 @@ void stream_menu_refresh(void) {
     if (g.open) {
         values_refresh();
         hints_refresh();
+        if (g.touch_page) touch_paint();
     }
 }
 
@@ -397,6 +518,10 @@ void stream_menu_create(lv_obj_t *parent) {
         lv_obj_set_style_text_color(c, C(COL_TEXT), 0);
         if (i == C_PAD) {
             pad_art_set(ART_DS4);
+            lv_obj_t *arrow = lv_label_create(c);
+            lv_label_set_text_static(arrow, LV_SYMBOL_RIGHT);
+            lv_obj_set_style_text_font(arrow, FONT_BODY, 0);
+            lv_obj_align(arrow, LV_ALIGN_TOP_RIGHT, -SP_XL, 94);
             /* the pad's battery, top right of its art; hidden when it reports none (a DualSense on webOS 6) */
             g.batt = ctl_row(c, SP_S);
             lv_obj_align(g.batt, LV_ALIGN_TOP_RIGHT, -SP_XL, 34);

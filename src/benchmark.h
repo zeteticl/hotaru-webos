@@ -1,11 +1,13 @@
 /* benchmark.h - volatile LAN comparisons. A run starts only from the Lab confirmation screen. */
 #pragma once
 #include "config/config.h"
+#include "chiaki/session.h"
 #include <stdbool.h>
 #include <stdint.h>
 
 enum { BENCH_COUNT = 144, BENCH_WINDOWS = 3, BENCH_PAUSE_MS = 12000 };
 enum { BENCH_PAN_SECONDS = 15, BENCH_PAN_PERCENT = 80 };
+enum { BENCH_CANCEL_HOLD_MS = 1200 };
 typedef enum {
     BENCH_MODE_QUICK,
     BENCH_MODE_FULL,
@@ -32,6 +34,7 @@ typedef struct {
     unsigned p95_ms, p99_ms; /* submission intervals. 250 is the overflow bin */
     unsigned right_ms, left_ms, low_ms;
     unsigned pan_peak, pan_switches, pan_interruptions, pan_updates;
+    bool manual_override; /* player moved a stick that was automated */
     int pan_min, pan_max; /* signed horizontal commands, independent of the physical controller */
     double wait_avg_ms, cpu_avg, cpu_peak, rss_avg_mib, rss_peak_mib; /* -1 when unavailable */
     int peak_zone_mc; /* thermal zone 0 in millidegrees Celsius, -1 when unavailable */
@@ -75,7 +78,8 @@ void bench_pan_set(bool enabled);
 bool bench_pan_enabled(void);
 void bench_move_set(bool enabled);
 bool bench_move_enabled(void);
-void bench_pan_tick(void);
+void bench_pan_tick(const session_pad_t *player);
+bool bench_pan_overridden(void);
 void bench_pan_neutral(void);
 void bench_pan_snapshot(bench_row_t *row, bool interrupted);
 /* Only the 30-second measurement on the main thread. No per-frame /proc reads. */

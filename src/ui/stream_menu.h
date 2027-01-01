@@ -6,8 +6,10 @@
  * Disconnect. The Controller card shows the pad in use and, when the pad reports one, its
  * battery beside the art. LEFT/RIGHT move; L1/R1 (and Up/Down on the TV remote when no controller
  * is connected) change the focused card (quality restarts the stream when the menu closes,
- * app_restart_stream; smoothing and rumble apply at once). Cross resumes from Resume and ends the
- * stream from Disconnect; the Disconnect card also chooses whether the console goes to rest mode,
+ * app_restart_stream; smoothing and rumble apply at once). Cross on Controller or a tap above its
+ * feedback value opens Touch mode and Touchpad Debug. Choose with Left/Right and OK or tap a card.
+ * Done returns to Controller. Back still closes the whole stream menu.
+ * Cross resumes from Resume and ends the stream from Disconnect. The Disconnect card also chooses rest mode,
  * and the choice is remembered (config session settings). It covers the bottom ~37% of the screen,
  * which also keeps the repaint cheap while the menu is up.
  */

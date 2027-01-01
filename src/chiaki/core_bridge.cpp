@@ -47,6 +47,8 @@ using namespace libchiaking::consoles;
 using namespace libchiaking::play;
 using namespace libchiaking::media;
 
+static_assert(SESSION_PAD_BTN_TOUCHPAD == static_cast<std::uint32_t>(controllers::ControllerButton::touchpad));
+
 /* Cloud datacenters are not used by console Remote Play. */
 class NoCloudStore final : public DatacenterStore {
   public:
@@ -185,7 +187,7 @@ class Attempt final : public MediaSink, public SessionEvents {
         std::atomic<bool> reset_motion{ false }, tilt{ true }, deadband{ true };
         controllers::MotionTracker motion;
         controllers::ControllerInput input;
-        bool had_motion{}, had_touch{};
+        bool had_motion{};
         std::uint32_t motion_seq{};
         /* The console's own strength settings. Factors match chiaki-ng-core's
          * ControllerMap::scaled (off 0, strong 1, medium 0.5, weak 0.33). */
@@ -405,11 +407,13 @@ class Attempt final : public MediaSink, public SessionEvents {
         state.right_y = p.right_y;
         state.l2 = p.l2;
         state.r2 = p.r2;
-        if (p.touch_down && !slot.had_touch) state.touches[0].id = 0;
-        if (!p.touch_down) state.touches[0].id = -1;
-        state.touches[0].x = p.touch_x;
-        state.touches[0].y = p.touch_y;
-        slot.had_touch = p.touch_down;
+        static_assert(std::tuple_size_v<decltype(state.touches)> == 2);
+        bool lift[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto t = session_pad_touch(&p, i);
+            lift[i] = session_touch_replaced(state.touches[i].id, t.id);
+            state.touches[i] = { t.id, t.x, t.y };
+        }
         if (p.motion) {
             if (!slot.had_motion || slot.reset_motion.exchange(false)) slot.motion = controllers::MotionTracker{};
             slot.motion.set_tilt_correction(slot.tilt);
@@ -435,6 +439,12 @@ class Attempt final : public MediaSink, public SessionEvents {
             state.orient_w = idle.orient_w;
         }
         slot.had_motion = p.motion;
+        if (lift[0] || lift[1]) {
+            auto released = state;
+            for (unsigned i = 0; i < 2; ++i)
+                if (lift[i]) released.touches[i] = {};
+            static_cast<void>(s->controllers().send(*seat, released));
+        }
         static_cast<void>(s->controllers().send(*seat, state));
     }
 };

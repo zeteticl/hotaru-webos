@@ -78,7 +78,8 @@ typedef struct {
     char online_id[64];
 } CoreQrStatus;
 
-#define HOTARU_CORE_ABI 0x00540003u
+/* Two touch contacts and explicit IDs change session_pad_t on both sides. */
+#define HOTARU_CORE_ABI 0x00540004u
 unsigned core_x2_abi(void);
 /* 0 = unchanged, 1 = reported, -1 = latest report did not include a target. */
 int core_read_target(uint32_t *target);

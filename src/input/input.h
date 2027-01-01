@@ -16,7 +16,7 @@
  *
  * input never includes UI headers; it reports through input_hooks_t.
  * Streaming: while a session runs, input_set_streaming() stops the UI effects and
- * input_pad_get() exposes the raw pad. input_pad_for_stream() applies the optional tap filter.
+ * input_pad_get() exposes the raw pad. input_pad_for_stream() applies the touch mode.
  */
 #ifndef HOTARU_INPUT_H
 #define HOTARU_INPUT_H
@@ -25,6 +25,8 @@
 #include <stdint.h>
 #include <SDL.h>
 #include <lvgl.h>
+
+#include "pad_settings.h"
 
 typedef enum { PAD_NONE, PAD_ONLINE, PAD_OFFLINE } pad_state_t;
 
@@ -57,14 +59,18 @@ typedef enum {
     PAD_BTN_PS = 1u << 15,
 } pad_button_t;
 
-/* Raw pad state, for forwarding to a running session (see input_pad_get). Sticks are
- * -32768..32767 (evdev direction), triggers 0..255, touch is in the pad's own units. */
+/* Sticks are -32768..32767 (evdev direction), triggers 0..255. Touches use PS5
+ * coordinates (0..1919 x 0..1079) and independent 7-bit IDs for slots 0 and 1. */
 typedef struct {
     uint32_t buttons; /* PAD_BTN_* */
     uint8_t l2, r2;
     int16_t left_x, left_y, right_x, right_y;
     bool touch_down;
     uint16_t touch_x, touch_y;
+    uint8_t touch_id;
+    bool touch2_down;
+    uint16_t touch2_x, touch2_y;
+    uint8_t touch2_id;
     /* the motion sensors (a DualSense's own node on webOS 11): gyro in rad/s, accel in g, and the
      * sensor's own timestamp in µs; motion_seq counts the reports, so a reader sees each new one */
     bool motion;
@@ -122,9 +128,11 @@ bool input_pad_touches(void);
  * the menu) stay out of input_pad_get() until they are released. */
 void input_set_streaming(bool on);
 bool input_streaming(void);           /* the pad is captured for the console right now */
-bool input_pad_get(input_pad_t *out); /* false when no pad is attached */
-/* Read once per forwarded sample. Physical buttons always pass through, including the touchpad click. */
-bool input_pad_for_stream(input_pad_t *out, bool ignore_taps);
+bool input_pad_get(input_pad_t *out); /* current contacts, never consumes queued changes */
+/* Read once per forwarded sample. Outside a stream this previews the current filtered state. */
+bool input_pad_for_stream(input_pad_t *out, const input_settings_t *settings);
+/* Call when changing touch mode. Drop queued contacts and suppress held fingers/click until release. */
+void input_touch_reset(void);
 void input_rumble(uint8_t left, uint8_t right); /* 0..255; 0/0 stops (pad FF_RUMBLE) */
 /* a PS5's L2/R2 effect: a mode and 10 params each; input_triggers_off() frees the triggers */
 void input_triggers(const uint8_t left[11], const uint8_t right[11]);

@@ -44,6 +44,8 @@
 #define DS4_RSTICK_Y     ABS_RZ
 #define DS_TOUCHPAD_CODE 0x13d /* the Touchpad button in both tables (LG's order) */
 #define SWIPE_DISTANCE   24    /* on the normalised 1919 x 1079 pad, about 1.25% of its width */
+#define SWIPE_CONFIRM_MS 16    /* a single jump and immediate reversal is not a swipe */
+#define TOUCH_FRAMES     5     /* per slot, coalescing position updates between edges */
 
 /* A DualShock 3 on the kernel's hid-sony driver reports the Sixaxis layout instead
  * (docs/ds3-map-observed.txt): 19 buttons from 0x120 in the pad's own bit order, no hat switch (the
@@ -259,10 +261,6 @@ static axis_t g_l2 = { 0, 0, 255 }, g_r2 = { 0, 0, 255 };
  * separately, from the same events */
 static struct {
     uint32_t buttons; /* PAD_BTN_* */
-    uint16_t touch_x, touch_y;
-    bool touch_down;
-    uint16_t origin_x, origin_y;
-    bool have_origin, touch_sent;
     bool motion;
     uint32_t motion_seq, motion_ts;
     float gyro[3], accel[3]; /* rad/s and g */
@@ -296,6 +294,30 @@ static bool g_can_rumble, g_can_touch;
  * Touchpad" with the controller's Bluetooth address as its uniq: the click is BTN_LEFT there and
  * the touches ABS_MT_*. It is opened and grabbed next to the pad (docs/dualsense-map-linux-observed.txt). */
 static int g_touch_fd = -1, g_touch_slot;
+typedef struct {
+    uint16_t x, y;
+    uint8_t id;
+    bool down;
+} contact_t;
+
+typedef struct {
+    contact_t frame[TOUCH_FRAMES];
+    unsigned n;
+} touch_queue_t;
+
+typedef struct {
+    contact_t point, origin;
+    int tracking;
+    bool blocked, have_x, have_y, candidate, swipe;
+    int dx, dy;
+    Uint32 since;
+    touch_queue_t native, smart;
+} touch_slot_t;
+
+static touch_slot_t g_fingers[2];
+static contact_t g_delivered[2]; /* last contact per slot handed to the stream */
+static uint8_t g_touch_id;
+static bool g_block_click, g_touch_pressed, g_touch_dropped;
 static axis_t g_tx, g_ty;        /* its ranges */
 static Uint32 g_touch_next_scan; /* the node can show up just after the pad's */
 static int g_touch_tries;        /* looks left for it; a pad without one stops looking */
@@ -792,54 +814,152 @@ static uint16_t touch_scale(const axis_t *a, int v, int top) {
     return (uint16_t)((int32_t)(v - a->min) * top / (a->max - a->min));
 }
 
-/* LG's combined node and the separate Linux touchpad both report slots. Mixing
- * two fingers in the one contact we forward would look like a sudden swipe. */
-static void touch_axis(int code, int value) {
-    if (code == ABS_MT_SLOT) g_touch_slot = value;
-    else if (g_touch_slot != 0) return;
-    else if (code == ABS_MT_TRACKING_ID) {
-        g_pad.touch_down = value >= 0;
-        g_pad.have_origin = g_pad.touch_sent = false;
-    } else if (code == ABS_MT_POSITION_X) g_pad.touch_x = touch_scale(&g_tx, value, 1919);
-    else if (code == ABS_MT_POSITION_Y) g_pad.touch_y = touch_scale(&g_ty, value, 1079);
+/* Keep a start, the newest motion and the lift even if evdev supplies all three
+ * between two stream samples. No other buttons or axes pass through this queue. */
+static void touch_push(touch_queue_t *q, contact_t last, contact_t p) {
+    if (!g_in.streaming) return;
+    contact_t prev = q->n ? q->frame[q->n - 1] : last;
+    if (prev.down == p.down) {
+        if (!p.down) return;
+        if (prev.id == p.id) {
+            if (prev.x == p.x && prev.y == p.y) return;
+            contact_t before = q->n > 1 ? q->frame[q->n - 2] : last;
+            if (q->n && before.down && before.id == p.id) {
+                q->frame[q->n - 1] = p;
+                return;
+            }
+        }
+    }
+    if (q->n == TOUCH_FRAMES) q->n = 0; /* overload: converge on the latest state */
+    q->frame[q->n++] = p;
 }
 
-/* Capture both coordinates together, even when several reports arrive in one tick. */
-static void touch_report(void) {
-    if (!g_pad.touch_down || g_pad.have_origin) return;
-    g_pad.origin_x = g_pad.touch_x;
-    g_pad.origin_y = g_pad.touch_y;
-    g_pad.have_origin = true;
+static contact_t touch_pop(touch_queue_t *q, contact_t last, contact_t current) {
+    contact_t p = q && q->n ? q->frame[0] : current;
+    /* Both engines need the release in a separate sample when a slot is reused. */
+    if (last.down && p.down && last.id != p.id) return (contact_t){ 0 };
+    if (q && q->n) {
+        q->n--;
+        memmove(q->frame, q->frame + 1, q->n * sizeof(*q->frame));
+    }
+    return p;
+}
+
+static bool swipe_ready(touch_slot_t *s, Uint32 now) {
+    if (s->swipe) return true;
+    int dx = s->have_x ? s->point.x - s->origin.x : 0;
+    int dy = s->have_y ? s->point.y - s->origin.y : 0;
+    if (dx * dx + dy * dy < SWIPE_DISTANCE * SWIPE_DISTANCE) {
+        s->candidate = false;
+    } else if (!s->candidate || dx * s->dx + dy * s->dy <= 0) {
+        s->candidate = true;
+        s->since = now;
+        s->dx = dx;
+        s->dy = dy;
+    } else if (now - s->since >= SWIPE_CONFIRM_MS) s->swipe = true;
+    return s->swipe;
+}
+
+/* Advance gestures on input, never on a UI read. A physical click always uses
+ * the current positions, and a release cannot replay pre-click movement. */
+static void touch_sample(int slot, Uint32 now) {
+    touch_slot_t *s = &g_fingers[slot];
+    contact_t p = s->point.down && !s->blocked ? s->point : (contact_t){ 0 };
+    contact_t last = g_delivered[slot];
+    touch_push(&s->native, last, p);
+    bool was_swipe = s->swipe;
+    if (p.down && swipe_ready(s, now)) {
+        if (!was_swipe) touch_push(&s->smart, last, s->origin);
+        touch_push(&s->smart, last, p);
+    } else touch_push(&s->smart, last, (contact_t){ 0 });
+}
+
+static void touch_report(Uint32 now) {
+    bool pressed = !g_block_click && (g_pad.buttons & ~g_chord.hidden & PAD_BTN_TOUCHPAD);
+    for (int i = 0; i < 2; ++i) {
+        touch_slot_t *s = &g_fingers[i];
+        if (pressed || g_touch_pressed) {
+            s->smart.n = s->native.n = 0;
+            s->origin = s->point;
+            s->candidate = s->swipe = false;
+        } else touch_sample(i, now);
+    }
+    g_touch_pressed = pressed;
+}
+
+/* Both LG's combined node and Linux's separate touchpad use MT slots. Position
+ * axes may be omitted when unchanged. An axis received late establishes its own
+ * baseline instead of creating a large swipe from a previous finger's position. */
+static void touch_axis(int code, int value, Uint32 now) {
+    if (g_touch_dropped) return;
+    if (code == ABS_MT_SLOT) {
+        g_touch_slot = value;
+        return;
+    }
+    if (g_touch_slot < 0 || g_touch_slot >= 2) return;
+    touch_slot_t *s = &g_fingers[g_touch_slot];
+    if (code == ABS_MT_TRACKING_ID) {
+        if (s->point.down && s->tracking == value) return;
+        if (s->point.down) {
+            touch_sample(g_touch_slot, now); /* flush this slot only, the other may be mid-report */
+            s->point.down = false;
+            touch_sample(g_touch_slot, now);
+        }
+        s->blocked = s->have_x = s->have_y = s->candidate = s->swipe = false;
+        if (value < 0) return;
+        s->tracking = value;
+        contact_t other = g_fingers[1 - g_touch_slot].point;
+        do {
+            s->point.id = g_touch_id;
+            g_touch_id = (g_touch_id + 1u) & 0x7f;
+        } while (other.down && other.id == s->point.id);
+        s->point.down = true;
+        s->origin = s->point;
+    } else if (code == ABS_MT_POSITION_X) {
+        s->point.x = touch_scale(&g_tx, value, 1919);
+        if (!s->have_x) s->origin.x = s->point.x;
+        s->have_x = true;
+    } else if (code == ABS_MT_POSITION_Y) {
+        s->point.y = touch_scale(&g_ty, value, 1079);
+        if (!s->have_y) s->origin.y = s->point.y;
+        s->have_y = true;
+    }
 }
 
 static void touch_lost(void) {
     g_touch_slot = 0;
-    g_pad.touch_down = g_pad.have_origin = g_pad.touch_sent = false;
-    g_pad.touch_x = g_pad.touch_y = 0;
+    memset(g_fingers, 0, sizeof(g_fingers));
+    g_touch_pressed = g_block_click = g_touch_dropped = false;
     g_pad.buttons &= ~PAD_BTN_TOUCHPAD;
     g_chord.hidden &= ~PAD_BTN_TOUCHPAD;
 }
 
-/* A contact can trigger a game even without a click. A physical press can
- * carry its position immediately, but must not latch a resting contact after
- * release. A swipe keeps its contact until lift, starting at the origin. */
-static void filter_touch(input_pad_t *out) {
-    if (!out->touch_down || g_pad.touch_sent) return;
-    if (out->buttons & PAD_BTN_TOUCHPAD) {
-        g_pad.origin_x = out->touch_x;
-        g_pad.origin_y = out->touch_y;
-        g_pad.have_origin = true;
-        return;
+void gamepad_touch_reset(void) {
+    for (int i = 0; i < 2; ++i) {
+        touch_slot_t *s = &g_fingers[i];
+        s->smart.n = s->native.n = 0;
+        s->blocked = s->point.down;
+        s->candidate = s->swipe = false;
     }
-    int dx = out->touch_x - g_pad.origin_x, dy = out->touch_y - g_pad.origin_y;
-    if (!g_pad.have_origin || dx * dx + dy * dy < SWIPE_DISTANCE * SWIPE_DISTANCE) {
-        out->touch_down = false;
-        out->touch_x = out->touch_y = 0;
-        return;
-    }
-    out->touch_x = g_pad.origin_x;
-    out->touch_y = g_pad.origin_y;
-    g_pad.touch_sent = true;
+    g_block_click = (g_pad.buttons & PAD_BTN_TOUCHPAD) != 0;
+    g_touch_pressed = false;
+}
+
+static contact_t touch_output(int slot, const input_settings_t *settings, bool pressed) {
+    touch_slot_t *s = &g_fingers[slot];
+    contact_t p = s->point.down ? s->point : (contact_t){ 0 };
+    if (!settings) return p;
+    pad_touch_mode_t mode = settings->touchpad ? settings->touch_mode : PAD_TOUCH_CLICK_ONLY;
+    bool allow = pressed || mode == PAD_TOUCH_NATIVE || (mode == PAD_TOUCH_SMART && s->swipe);
+    if (s->blocked || mode == PAD_TOUCH_CLICK_ONLY || !allow) p = (contact_t){ 0 };
+    if (!g_in.streaming) return p;
+    touch_queue_t *q = NULL;
+    if (!pressed && mode == PAD_TOUCH_NATIVE) q = &s->native;
+    if (!pressed && mode == PAD_TOUCH_SMART) q = &s->smart;
+    if (q != &s->native) s->native.n = 0;
+    if (q != &s->smart) s->smart.n = 0;
+    g_delivered[slot] = touch_pop(q, g_delivered[slot], p);
+    return g_delivered[slot];
 }
 
 /* ---------- more than one controller ----------
@@ -1179,7 +1299,7 @@ static void gamepad_drop(const char *why, bool hold);
 
 static void reset_controls(void) {
     scroll_reset();
-    g_touch_slot = 0;
+    touch_lost();
     g_hatx = g_haty = 0;
     g_ds3_dpad = 0;
     g_dpad_key = g_stick_key = 0;
@@ -1500,8 +1620,9 @@ static bool chord_delayed(int i, Uint32 now) {
 }
 
 void gamepad_streaming(bool on) {
+    gamepad_touch_reset();
+    memset(g_delivered, 0, sizeof(g_delivered)); /* app.c sends an idle state outside a stream */
     if (!on) return;
-    g_pad.have_origin = g_pad.touch_sent = false; /* ignore movement while the menu was open */
     g_chord.hidden = g_pad.buttons;
     g_chord.down_at[0] = g_chord.down_at[1] = 0;
 }
@@ -1519,6 +1640,10 @@ static void pad_button_bits(int code, int value) {
 }
 
 static void gamepad_button(int code, int value) {
+    if (code == DS_TOUCHPAD_CODE) {
+        if (g_touch_dropped || value == 2) return;
+        if (!value) g_block_click = false;
+    }
     pad_button_bits(code, value);
     if (g_in.streaming || value != 1) return; /* streaming: the pad drives the console, not the UI */
     if (code == DS4_CROSS) {
@@ -1567,7 +1692,7 @@ static void note_overrun(unsigned queue, Uint32 now) {
     log_msg("HL evdev node=%u syn_dropped=%u", queue, count[queue]);
 }
 
-/* the touchpad node next to a standard-layout pad: its click is the Touchpad button, slot 0 the touch */
+/* The standard-layout pad's touchpad reports its physical click as BTN_LEFT. */
 static void touch_tick(Uint32 now) {
     if (g_touch_fd < 0) {
         if (g_layout != LAYOUT_STD || g_can_touch || g_touch_tries <= 0 || (Sint32)(now - g_touch_next_scan) < 0)
@@ -1586,11 +1711,14 @@ static void touch_tick(Uint32 now) {
         if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
             note_overrun(DROP_TOUCH, now);
             touch_lost();
-        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) touch_report();
-        else if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
+            g_touch_dropped = true;
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+            g_touch_dropped = false;
+            touch_report(now);
+        } else if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
             probe_event(ev.type, ev.code, DS_TOUCHPAD_CODE, ev.value);
             gamepad_button(DS_TOUCHPAD_CODE, ev.value);
-        } else if (ev.type == EV_ABS) touch_axis(ev.code, ev.value);
+        } else if (ev.type == EV_ABS) touch_axis(ev.code, ev.value, now);
     }
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
         log_msg("gamepad: touchpad lost: %s", n == 0 ? "end of stream" : strerror(errno));
@@ -1705,8 +1833,14 @@ void gamepad_tick(void) {
     while ((n = read(g_pad_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
         if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
             note_overrun(DROP_PAD, now);
-            if (g_can_touch && g_touch_fd < 0) touch_lost();
-        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && g_touch_fd < 0) touch_report();
+            if (g_can_touch && g_touch_fd < 0) {
+                touch_lost();
+                g_touch_dropped = true;
+            }
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && g_touch_fd < 0) {
+            g_touch_dropped = false;
+            touch_report(now);
+        }
         int raw = ev.code;
         /* the DS3's D-pad: four buttons where a hat switch would be (no table knows them) */
         if (ev.type == EV_KEY && g_layout == LAYOUT_DS3 && ds3_dpad_button(raw)) {
@@ -1739,7 +1873,7 @@ void gamepad_tick(void) {
             else if (ev.code == ABS_RY) g_r2.value = ev.value; /* R2 analog is ABS_RY here */
             else if (ev.code == ABS_HAT0X || ev.code == ABS_HAT0Y) dpad_event(ev.code, ev.value);
             /* a DS3 sends button pressures on axes named like these: g_can_touch is off for it */
-            else if (g_can_touch && g_touch_fd < 0) touch_axis(ev.code, ev.value);
+            else if (g_can_touch && g_touch_fd < 0) touch_axis(ev.code, ev.value, now);
         }
     }
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -1747,7 +1881,7 @@ void gamepad_tick(void) {
         return;
     }
     touch_tick(now);
-    touch_report(); /* fallback for sources without explicit report boundaries */
+    touch_report(now); /* confirm sustained movement even without a new position */
     motion_tick(now);
     if (g_in.streaming) return; /* no scrolling or key repeat: the pad is the console's */
     float dt = g_last_tick ? (float)(now - g_last_tick) / 1000.0f : 0.0f;
@@ -1782,7 +1916,7 @@ static uint8_t axis_u8(const axis_t *a, uint8_t dflt) {
     return (uint8_t)v;
 }
 
-bool gamepad_get(input_pad_t *out, bool ignore_taps) {
+bool gamepad_get(input_pad_t *out, const input_settings_t *settings) {
     if (g_pad_fd < 0 || !out) return false;
     Uint32 now = SDL_GetTicks();
     out->buttons = g_pad.buttons & ~g_chord.hidden & ~CHORD_BTNS;
@@ -1794,10 +1928,17 @@ bool gamepad_get(input_pad_t *out, bool ignore_taps) {
     out->left_y = axis_i16(&g_ly);
     out->right_x = axis_i16(&g_rx);
     out->right_y = axis_i16(&g_ry);
-    out->touch_down = g_pad.touch_down;
-    out->touch_x = g_pad.touch_x;
-    out->touch_y = g_pad.touch_y;
-    if (ignore_taps) filter_touch(out);
+    if (settings && g_block_click) out->buttons &= ~PAD_BTN_TOUCHPAD;
+    bool pressed = (out->buttons & PAD_BTN_TOUCHPAD) != 0;
+    contact_t a = touch_output(0, settings, pressed), b = touch_output(1, settings, pressed);
+    out->touch_down = a.down;
+    out->touch_x = a.x;
+    out->touch_y = a.y;
+    out->touch_id = a.id;
+    out->touch2_down = b.down;
+    out->touch2_x = b.x;
+    out->touch2_y = b.y;
+    out->touch2_id = b.id;
     out->motion = g_pad.motion;
     out->motion_seq = g_pad.motion_seq;
     out->motion_ts = g_pad.motion_ts;

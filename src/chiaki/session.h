@@ -97,12 +97,45 @@ typedef struct {
     uint32_t buttons; /* SESSION_PAD_BTN_* */
     uint8_t l2, r2;   /* 0..255 (ABS_RX/ABS_RY on this TV) */
     int16_t left_x, left_y, right_x, right_y;
+    /* Two independent touchpad slots. Each contact keeps its 7-bit ID until
+     * release. The physical click is a separate SESSION_PAD_BTN_TOUCHPAD bit. */
     bool touch_down;
-    uint16_t touch_x, touch_y; /* DS4 touchpad, ABS_MT_POSITION_X/Y */
-    bool motion;               /* the sensors below are live (input_pad_t's) */
+    uint16_t touch_x, touch_y;
+    uint8_t touch_id;
+    bool touch2_down;
+    uint16_t touch2_x, touch2_y;
+    uint8_t touch2_id;
+    bool motion; /* the sensors below are live (input_pad_t's) */
     uint32_t motion_seq, motion_ts;
     float gyro_x, gyro_y, gyro_z, accel_x, accel_y, accel_z;
 } session_pad_t;
+
+/* Both engines use -1 for an empty slot. Keep the position neutral when a
+ * device reports stale axes after the finger has lifted. */
+typedef struct {
+    int8_t id;
+    uint16_t x, y;
+} session_touch_t;
+
+static inline session_touch_t session_pad_touch(const session_pad_t *pad, unsigned slot) {
+    session_touch_t touch = { -1, 0, 0 };
+    if (slot == 0 && pad->touch_down) {
+        touch.id = (int8_t)(pad->touch_id & 0x7f);
+        touch.x = pad->touch_x;
+        touch.y = pad->touch_y;
+    } else if (slot == 1 && pad->touch2_down) {
+        touch.id = (int8_t)(pad->touch2_id & 0x7f);
+        touch.x = pad->touch2_x;
+        touch.y = pad->touch2_y;
+    }
+    return touch;
+}
+
+/* Both history encoders emit only the lift when one live ID replaces another.
+ * Send the lift separately so the new press survives even if it never moves. */
+static inline bool session_touch_replaced(int8_t before, int8_t after) {
+    return before >= 0 && after >= 0 && before != after;
+}
 
 bool session_available(void); /* true when the real libchiaki backend is linked */
 

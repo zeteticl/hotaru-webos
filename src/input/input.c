@@ -81,8 +81,11 @@ void input_set_streaming(bool on) {
     gamepad_streaming(on);
 }
 
-bool input_pad_get(input_pad_t *out) { return gamepad_get(out, false); }
-bool input_pad_for_stream(input_pad_t *out, bool ignore_taps) { return gamepad_get(out, ignore_taps); }
+bool input_pad_get(input_pad_t *out) { return gamepad_get(out, NULL); }
+bool input_pad_for_stream(input_pad_t *out, const input_settings_t *settings) {
+    return settings && gamepad_get(out, settings);
+}
+void input_touch_reset(void) { gamepad_touch_reset(); }
 
 bool input_streaming(void) { return g_in.streaming; }
 

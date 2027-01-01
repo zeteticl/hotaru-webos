@@ -7,7 +7,7 @@
   "iconColor": "#086B70",
   "title": "Hotaru Lab X2",
   "appDescription": "Open Settings > Lab to switch engines, adjust playback and view Stream Health.",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "vendor": "Local diagnostic build based on renjfk Hotaru",
   "resolution": "1920x1080",
   "supportTouchMode": "full",

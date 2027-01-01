@@ -468,6 +468,16 @@ void app_settings_changed(void) {
     save_after(SETTINGS_SAVE_MS);
 }
 
+void app_touch_mode_set(pad_touch_mode_t mode) {
+    input_settings_t *in = &config_get()->input;
+    if (mode < PAD_TOUCH_PRESS || mode > PAD_TOUCH_CLICK_ONLY || in->touch_mode == mode) return;
+    if (g_conn == CONN_STREAMING) session_set_pad(&(session_pad_t){ 0 });
+    input_touch_reset();
+    in->touch_mode = mode;
+    in->touchpad = mode != PAD_TOUCH_CLICK_ONLY;
+    app_settings_changed();
+}
+
 const char *app_update_version(void) { return update_latest(); }
 
 int app_host_count(void) { return g_host_count; }
@@ -1521,6 +1531,7 @@ static void bench_event(const session_event_t *ev) {
         case SESSION_EV_CONNECTED:
             if (g_bench.phase != BENCH_CONNECT) break;
             /* Clear the previous session's controller state before warm-up. */
+            input_touch_reset();
             session_set_pad(&(session_pad_t){ 0 });
             bench_phase(BENCH_WARM);
             g_run.window_at = g_run.phase_at;
@@ -1681,8 +1692,8 @@ static void bench_tick(void) {
             unsigned right, left;
             bench_pan_elapsed(&right, &left);
             const unsigned target = BENCH_PAN_SECONDS * 1000;
-            if (right < target - 500 || right > target + 500 || left < target - 500 || left > target + 500 ||
-                row->sample_ms > 2 * target + 500) {
+            bool off_time = right < target - 500 || right > target + 500 || left < target - 500 || left > target + 500;
+            if ((off_time && !bench_pan_overridden()) || row->sample_ms > 2 * target + 500) {
                 bench_finish(BENCH_FAILED, "Pan timing outside tolerance.", BENCH_CONTINUE);
                 return;
             }
@@ -1773,6 +1784,48 @@ static void session_ev(const session_event_t *ev) {
     }
 }
 
+/* Both normal sessions and benchmark rounds use the same input and PS4 scaling. */
+static bool read_player(session_pad_t *out) {
+    input_pad_t ip;
+    if (!input_pad_for_stream(&ip, &config_get()->input)) return false;
+    session_pad_t sp = { 0 };
+    sp.buttons = ip.buttons; /* input and session share the canonical bits */
+    sp.l2 = ip.l2;
+    sp.r2 = ip.r2;
+    sp.left_x = ip.left_x;
+    sp.left_y = ip.left_y;
+    sp.right_x = ip.right_x;
+    sp.right_y = ip.right_y;
+    if (ip.touch_down) {
+        sp.touch_down = true;
+        sp.touch_id = ip.touch_id;
+        sp.touch_x = ip.touch_x;
+        sp.touch_y = ip.touch_y;
+        /* every touch arrives in a PS5's 1919 x 1079; a PS4 takes 1920 x 942 (chiaki-ng
+         * gui/src/streamsession.cpp), whichever pad it came from */
+        const app_host_t *ch = app_host(g_conn_host);
+        if (ch && !ch->ps5) sp.touch_y = (uint16_t)(ip.touch_y * 942u / 1079u);
+    }
+    if (ip.touch2_down) {
+        sp.touch2_down = true;
+        sp.touch2_id = ip.touch2_id;
+        sp.touch2_x = ip.touch2_x;
+        const app_host_t *ch = app_host(g_conn_host);
+        sp.touch2_y = ch && !ch->ps5 ? (uint16_t)(ip.touch2_y * 942u / 1079u) : ip.touch2_y;
+    }
+    sp.motion = ip.motion;
+    sp.motion_seq = ip.motion_seq;
+    sp.motion_ts = ip.motion_ts;
+    sp.gyro_x = ip.gyro_x;
+    sp.gyro_y = ip.gyro_y;
+    sp.gyro_z = ip.gyro_z;
+    sp.accel_x = ip.accel_x;
+    sp.accel_y = ip.accel_y;
+    sp.accel_z = ip.accel_z;
+    *out = sp;
+    return true;
+}
+
 void app_tick(void) {
     log_pump();
     disc_poll();
@@ -1787,11 +1840,16 @@ void app_tick(void) {
     if (update_poll()) notify(APP_CHANGED_UPDATE);
     if (avatar_poll()) notify(APP_CHANGED_AVATAR);
 
-    /* Drain connection events before changing rounds. Only the explicitly enabled
-     * test movements may reach the console, never the physical pad or menu keys. */
+    /* Wait for a live round and a fresh picture before forwarding a player's pad. */
     if (app_bench_running()) {
         bench_tick();
-        if (app_bench_running()) bench_pan_tick();
+        if (g_bench.phase == BENCH_WARM || g_bench.phase == BENCH_MEASURE) {
+            session_pad_t player;
+            bool have_pad = input_streaming() && session_bench_video_fresh(BENCH_FRESH_MS) && read_player(&player);
+            /* Never replay a queued swipe made while the player had no picture. */
+            if (!have_pad) input_touch_reset();
+            bench_pan_tick(have_pad ? &player : NULL);
+        }
         if (g_bench.phase == BENCH_MEASURE) bench_resources_tick(&g_bench.row[g_bench.index], false);
         return;
     }
@@ -1808,34 +1866,8 @@ void app_tick(void) {
         Uint32 now = SDL_GetTicks();
         if ((Sint32)(now - g_pad_next) >= 8) {
             g_pad_next = now;
-            input_pad_t ip;
-            if (input_pad_for_stream(&ip, config_get()->input.ignore_taps)) {
-                session_pad_t sp = { 0 };
-                sp.buttons = ip.buttons; /* input and session share the canonical bits */
-                sp.l2 = ip.l2;
-                sp.r2 = ip.r2;
-                sp.left_x = ip.left_x;
-                sp.left_y = ip.left_y;
-                sp.right_x = ip.right_x;
-                sp.right_y = ip.right_y;
-                if (config_get()->input.touchpad) { /* the click is a button: it always goes */
-                    sp.touch_down = ip.touch_down;
-                    sp.touch_x = ip.touch_x;
-                    sp.touch_y = ip.touch_y;
-                    /* every touch arrives in a PS5's 1919 x 1079; a PS4 takes 1920 x 942 (chiaki-ng
-                     * gui/src/streamsession.cpp), whichever pad it came from */
-                    const app_host_t *ch = app_host(g_conn_host);
-                    if (ch && !ch->ps5) sp.touch_y = (uint16_t)(ip.touch_y * 942u / 1079u);
-                }
-                sp.motion = ip.motion;
-                sp.motion_seq = ip.motion_seq;
-                sp.motion_ts = ip.motion_ts;
-                sp.gyro_x = ip.gyro_x;
-                sp.gyro_y = ip.gyro_y;
-                sp.gyro_z = ip.gyro_z;
-                sp.accel_x = ip.accel_x;
-                sp.accel_y = ip.accel_y;
-                sp.accel_z = ip.accel_z;
+            session_pad_t sp;
+            if (read_player(&sp)) {
                 session_set_pad(&sp);
                 g_pad_live = true;
             } else if (g_pad_live) { /* the pad went: libchiaki resends the last state, so release all of it */

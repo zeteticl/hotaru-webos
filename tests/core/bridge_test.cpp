@@ -10,6 +10,11 @@ namespace pad = ck::controllers;
 
 using namespace std::chrono_literals;
 
+/* The frontend passes this C record by pointer to a separately loaded library. */
+static_assert(HOTARU_CORE_ABI == 0x00540004u && sizeof(session_pad_t) == 60);
+static_assert(offsetof(session_pad_t, touch_id) == 20 && offsetof(session_pad_t, touch2_id) == 26 &&
+              offsetof(session_pad_t, motion_seq) == 28);
+
 static void until(auto ready) {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!ready()) {
@@ -142,7 +147,52 @@ static void check_controller(play::testing::ScriptedLink &link) {
     assert(down.left_x == -32768 && down.right_y == 32767 && down.l2 == 21 && down.r2 == 191);
     assert(down.touches[0].id == 0 && down.touches[0].x == 119 && down.touches[0].y == 27);
     assert(down.gyro_z == 0.5f && down.accel_y == 1);
-    assert(samples.back().touches[0].id == -1 && samples.back().gyro_z == 0 && !samples.back().buttons);
+    assert(down.touches[1].id == -1);
+    assert(samples.back().touches[0].id == -1 && samples.back().touches[1].id == -1 &&
+           samples.back().gyro_z == 0 && !samples.back().buttons);
+
+    /* Await each transition to distinguish genuine motion from queue coalescing. */
+    const auto submit = [&](size_t count = 1) {
+        const auto expected = link.controller_samples(first).size() + count;
+        core_input(&input);
+        until([&] { return link.controller_samples(first).size() >= expected; });
+        return link.controller_samples(first);
+    };
+    input.touch_down = input.touch2_down = true;
+    input.touch_id = 127;
+    input.touch_x = 1919;
+    input.touch_y = 941;
+    input.touch2_id = 9;
+    input.touch2_x = 15;
+    input.touch2_y = 42;
+    const auto both = submit().back();
+    assert(!both.buttons && both.touches[0].id == 127 && both.touches[0].x == 1919 && both.touches[0].y == 941);
+    assert(both.touches[1].id == 9 && both.touches[1].x == 15 && both.touches[1].y == 42);
+    input.buttons = SESSION_PAD_BTN_TOUCHPAD;
+    input.touch_x = 1200;
+    input.touch2_y = 504;
+    const auto drag = submit().back();
+    assert(drag.buttons == std::to_underlying(pad::ControllerButton::touchpad));
+    assert(drag.touches[0].id == 127 && drag.touches[0].x == 1200 && drag.touches[0].y == 941);
+    assert(drag.touches[1].id == 9 && drag.touches[1].x == 15 && drag.touches[1].y == 504);
+
+    /* Reuse slot zero before the next poll. The old contact must lift before ID zero starts. */
+    input.touch_id = 0;
+    const auto replaced = submit(2);
+    const auto &lift = replaced[replaced.size() - 2];
+    assert(lift.touches[0].id == -1 && lift.touches[1].id == 9 && lift.buttons == drag.buttons);
+    assert(replaced.back().touches[0].id == 0 && replaced.back().touches[1].id == 9);
+    input.buttons = 0;
+    input.touch_down = false;
+    const auto second = submit().back();
+    assert(!second.buttons && second.touches[0].id == -1 && !second.touches[0].x && !second.touches[0].y);
+    assert(second.touches[1].id == 9 && second.touches[1].x == 15 && second.touches[1].y == 504);
+    input.touch2_down = false;
+    input.buttons = SESSION_PAD_BTN_TOUCHPAD;
+    const auto click = submit().back();
+    assert(click.buttons == drag.buttons && click.touches[0].id == -1 && click.touches[1].id == -1);
+    input = {};
+    assert(!submit().back().buttons);
 }
 
 static void check_stream(play::testing::ScriptedLink &link) {
@@ -202,6 +252,7 @@ static void check_queue_alignment() {
 }
 
 int main() {
+    assert(core_x2_abi() == HOTARU_CORE_ABI);
     uint32_t bps;
     assert(core_read_target(&bps) == 0);
     hotaru_core_target(true, 14563000);

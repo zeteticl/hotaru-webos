@@ -3,6 +3,7 @@
 #include "controls.h"
 #include "stream_menu.h"
 #include "tap.h"
+#include "touch_debug.h"
 #include "theme.h"
 #include "ui.h"
 #include "../app.h"
@@ -376,6 +377,7 @@ static void update(uint32_t now) {
 bool ui_perf_tick(bool streaming) {
     const lab_settings_t *lab = &config_get()->lab;
     bool show = streaming && lab->overlay;
+    bool debug = ui_touch_debug_tick(streaming, show && g_panel.pos.x > lv_disp_get_hor_res(NULL) / 2);
     if (!show && g_panel.visible) {
         lv_obj_add_flag(g_panel.box, LV_OBJ_FLAG_HIDDEN);
         g_panel.visible = false;
@@ -385,7 +387,7 @@ bool ui_perf_tick(bool streaming) {
     if (!streaming || (!show && !lab->logging)) {
         g_sample.sampled = false;
         g_sample.total = 0;
-        return false;
+        return debug;
     }
 
     /* Sample at most once per second, including during layout and opacity changes.
@@ -404,7 +406,7 @@ bool ui_perf_tick(bool streaming) {
         if (lab->logging)
             log_msg("HL decoder cpu_pct=%d zone_mc=%d overlay=%d", g_sample.cpu, g_sample.temp, (int)show);
     }
-    if (!show) return false;
+    if (!show) return debug;
     if (!g_panel.box || g_panel.compact != lab->compact) create_panel(lab->compact, lab->transparent);
     bool menu = ui_overlay_open();
     if (!g_panel.visible || g_panel.menu != menu) {

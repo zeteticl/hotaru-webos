@@ -1,4 +1,4 @@
-# Hotaru Lab X2 · 1.0.3
+# Hotaru Lab X2 · 1.0.5
 
 Local diagnostic build for [#55](https://github.com/renjfk/hotaru-webos/issues/55), based on
 [Lab X](lab-x.md) at `7393a84ea536d820df3fab8aff5b35a205b5f04d`.
@@ -118,19 +118,48 @@ and nonzero counters. The overlay and benchmark receive the original measurement
 
 ## Controller touchpad
 
-**Settings > Controller > Ignore light taps** is on by default, including when
-an older settings file has no preference for it. With **Touchpad** enabled, resting
-a finger on the pad sends no contact until you press down or swipe at least 24
-units on the 1920 by 1080 touch surface. A swipe sends finger coordinates without
-adding a click. Turn off **Ignore light taps** for games that need every touch.
-Release the button while keeping your finger still to end a stationary click.
-Turn off **Touchpad** to send only physical clicks. The TV touchscreen is separate.
+Choose **Settings > Controller > Touch mode**. Every mode forwards physical
+touchpad clicks when the controller reports them. Finger positions depend on
+the controller, TV and selected mode. The TV touchscreen controls Hotaru separately.
 
-Use **Touchpad check** in Controller settings before connecting to the console.
-Rest a finger on the pad. With protection on, the button should show **Released**
-and the preview **Ignored**. Press down to see **Pressed**. A swipe should show
-**Touch only**. This local preview sends nothing to the console. If **Pressed**
-appears when you only touch the pad, the TV is already reporting a button event.
+| Mode | What reaches the streaming engine |
+|---|---|
+| **Native** | All reported finger contacts, including light taps and resting fingers. Try this for two-finger gestures. |
+| **Smart** | Finger positions during a physical press or a confirmed swipe. Light taps are ignored. |
+| **On press** (default) | Finger positions only while the pad is pressed down. Releasing the button ends contact even mid-swipe. |
+| **Click only** | The physical button alone. The game gets no finger positions to distinguish the left and right sides. |
+
+**Smart** checks each finger separately. A swipe starts when a finger moves
+at least 24 units from its starting point on a 1920 × 1080 scale and stays
+that far away in roughly the same direction for at least 16 ms.
+A physical press sends the current positions immediately.
+Both engines accept up to two contacts. The game decides how to interpret a
+left or right swipe, a click on either side or a two-finger gesture.
+
+Upgrading from 1.0.3 with **Ignore light taps** on selects **On press**.
+Choose **Smart** if you also want swipes without pressing. If **Ignore light
+taps** was off, you get **Native**. A saved **Touchpad** switch set to off
+takes precedence and selects **Click only**.
+
+### Check a gesture
+
+1. Before connecting, try **Touchpad check** in Controller settings. Swipe
+   across the pad with **On press** selected. **Pad gesture** can show **Swipe
+   left** or **Swipe right** while **Current input preview** says **Ignored**.
+   Lift between tests, press each side and try two fingers. The preview sends
+   nothing to the console.
+   **Unavailable** means the TV is reporting no finger positions.
+2. During play, open the stream menu. Select **Controller** with OK or Cross,
+   or tap the card above **Feedback**. Use Left/Right or L1/R1 to highlight a
+   mode and OK or Cross to select it, or tap a card. **Done** returns to the
+   menu. Back or Circle returns to the game. Lift your fingers and release the
+   button before trying the new mode. Changing touch mode alone keeps the session open.
+3. Enable **Touchpad Debug** in either location to compare the physical input
+   with the data sent to the engine while playing. Look for the click state,
+   finger positions and recent gesture. A reported click without a deliberate
+   press points to a button event reaching Hotaru. The display cannot confirm
+   what the game received or did. Hotaru saves the switch and mode, but writes
+   no touchpad samples to the log.
 
 ## Stream benchmark
 
@@ -157,34 +186,48 @@ Auto starts at 150 ms and can adjust up to 200 ms. Extended adds each manual
 manual 100 ms. Profiles are temporary. Durations include 40 seconds per run and
 12 seconds between runs. Allow extra time for each connection and any retries.
 
-**Optional movement**. Left stick (Move) and Right stick (Pan) start off. Games
-can assign different actions to either stick. Avoid online play, menus and unsafe
-locations. Confirm the camera actually turns before trusting a motion comparison.
+### Control the game during a test
 
-- In all four tests, **Pan** starts after warm-up. The right stick holds 80%
+You can play during warm-up and measurement. Both automatic movement switches
+start off. Your controller and automated movement can trigger game actions.
+Avoid online play, menus and unsafe locations. Confirm the camera actually
+turns before trusting a motion comparison.
+
+- In every test, **Right stick (Pan)** starts after warm-up. The right stick holds 80%
   right for 15 seconds, then 80% left for 15 seconds and returns to centre.
   The status strip shows direction and seconds remaining in the current turn.
-- **Move** controls only the left stick. Each cycle centres for 0.5 s, moves left
+- **Left stick (Move)** centres for 0.5 s, moves left
   for 2 s, centres for 0.5 s and moves right for 2 s at half travel. This repeats
   six times without changing Pan. Leave Move off to isolate the camera.
-  The test sends no game buttons or vertical stick movement.
-- Back, Circle, **Tap to cancel** or losing focus cancels the test and releases the sticks.
-  Both switches reset when testing ends. If no recent decoder submission succeeds
-  within 500 ms, the control loop stops automated input and fails the run. A blocked
-  loop can delay that check. Stay nearby when using automatic movement.
+- Move either stick to take over that stick alone. Its dead zone extends from
+  −3,200 to +3,200 on each axis. Move either axis outside that range to take
+  control and release the stick to resume the scheduled movement. The test clock
+  keeps running. For example, moving the left stick leaves automatic Pan active.
+- A short **Circle** press reaches the game when you release it. To stop the
+  test, hold **Circle**, the TV remote's **Back** or the on-screen **Hold to cancel**
+  button continuously for **1.2 seconds**, including during retry countdowns.
+  Watch the bar fill. Sliding off the button or adding a second finger
+  interrupts a touchscreen hold.
+
+Losing focus or moving to the background stops the test immediately. Both
+switches reset when testing ends. During automatic movement, if no decoder
+submission succeeds for 500 ms, the control loop stops that movement and fails
+the run. A blocked loop can delay the check. Stay nearby.
 
 A run warms up for 10 seconds and measures three 10-second windows. There is a
 12-second wait between runs. If Remote Play is busy, Hotaru retries the same
 profile after 12 seconds, then 24 seconds, warming up again each time.
 A third busy response fails the profile. Three consecutive failed profiles or a
-console passcode request end the test. Back also cancels a retry countdown.
+console passcode request end the test.
 
 ### Reading the results
 
 **View last results** keeps the report until you start another test or quit.
 A complete comparison requires all profiles on both engines with valid measurements.
-A gap over 500 ms, a measurement window below 50 accepted fps or over 1% video rejections,
-or a long turn missing its 15-second target by over 0.5 seconds invalidates a run.
+A gap over 500 ms, a measurement window below 50 accepted fps or over 1% video
+rejections invalidates a run. With Pan on, the measured phase must finish within
+30.5 seconds. Each direction must also come within 0.5 seconds of its 15-second
+target unless you took over the right stick.
 Incomplete reports keep test order and failure reasons. They offer no recommendation.
 
 - **Gaps/min** counts gaps of at least 50 ms between successful decoder submissions,
@@ -194,7 +237,8 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
   headers. **Min fps** is the lowest rate in a measured 10-second window. Displayed
   frames, input latency and visual detail require separate observation.
 - **RX Mbps** is received video bytes times eight divided by measured seconds and
-  one million. **Motion details** estimates traffic during each long turn. **Likely
+  one million. **Motion details** estimates traffic for each 15-second half and
+  shows how long automatic Pan actually ran in that direction. **Likely
   motion** requires a rise over warm-up of at least 25% and 0.5 Mbps in either
   direction. The warm-up must average at least 50 accepted submissions per second
   with no submission gap over 500 ms. Otherwise the comparison is unknown.
@@ -204,8 +248,12 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
   **FPS range** is highest minus lowest accepted fps across the three runs.
   Select **All runs** to inspect individual measurements.
 
-**Run metrics** shows each trial in test order. A missing reading appears as
-`--`. The values cover the three measurement windows after warm-up.
+**Run metrics** shows each trial in test order. The values cover the three
+measurement windows after warm-up. `--` means a missing or unused reading.
+`*` marks a failed or cancelled run. **M** after a completed run number means
+you took over an automatic stick. **Motion details** calls this **Manual override**.
+The run can still qualify for a recommendation. Repeat with both sticks centred
+for a fair comparison.
 
 - **Wait** divides time spent sleeping for smoothing by video submissions,
   including those requiring no sleep. It includes late wake-ups, excludes time
@@ -213,9 +261,10 @@ Incomplete reports keep test order and failure reasons. They offer no recommenda
 - **CPU** uses the app's user and system time divided by elapsed time. 100% is
   one CPU core. **RSS** is the process's resident memory in MiB. The app samples
   about once a second. A short spike can exceed the largest sampled value.
-- **Pan** measures right-stick requests sent by Hotaru. A complete turn normally
+- **Pan** counts only automatic right-stick commands sent by Hotaru. A complete turn normally
   shows about 15 seconds per side, 80% peak travel, one reversal and zero early
-  returns to centre. Only the game can show how the camera responded.
+  returns to centre. A manual takeover can shorten those times. Only the game
+  can show how the camera responded.
 - With **Log stream metrics** on, one numeric `HL bench` summary per trial also
   includes the signed axis extremes, update count and peak thermal zone 0 reading
   in thousandths of a degree Celsius. A negative temperature means unavailable.
@@ -313,6 +362,8 @@ the panel stays above the controls.
 
 During playback tap the video to open the menu. Tap the left or right side of a value to adjust it.
 The bottom rows on Resume and Disconnect control Stream Health and the rest mode preference.
+On Controller, tap above Feedback to open [touch modes and Debug](#check-a-gesture).
+The Feedback row still controls rumble and supported trigger effects.
 Tap Resume or the video above the menu to close it. Disconnect opens a confirmation with Cancel selected.
 Touches control Hotaru only. They do not emulate a DualSense touchpad or send commands to games.
 

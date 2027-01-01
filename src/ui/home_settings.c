@@ -29,7 +29,10 @@
 #define PAD_CHECK_MS  32
 #define PAD_CHECK_Y   (3 * (HOME_PROW_H + HOME_PROW_GAP) + SP_S)
 #define PAD_CHECK_H   (SUM_H - PAD_CHECK_Y)
-#define PAD_CHECK_COL ((HOME_PROW_W - 2 * SP_2XL) / 3)
+#define PAD_CHECK_COL ((HOME_PROW_W - 2 * SP_2XL) / 4)
+#define PAD_MODE_W    160
+#define PAD_MIDDLE_X  960 /* normalised pad coordinates, 0..1919 */
+#define PAD_SWIPE_X   24  /* horizontal movement for the local gesture hint only */
 #define SUM_X         (HOME_PROW_W + 40)
 #define SUM_W         (HOME_PANEL_W - SUM_X)
 #define SUM_H         (5 * HOME_PROW_H + 4 * HOME_PROW_GAP)
@@ -60,6 +63,11 @@ typedef struct {
 static const char *const g_names[SET__N] = { "Stream", "Controller", "PSN account", "Log", "About", "Lab" };
 static const uint32_t g_tints[SET__N] = { 0x1d4f9c, 0x58308f, 0x0e6b78, 0x334055, 0x27406a, 0x0c5059 };
 static const char *const g_codec_opts[] = { "H.264", "H.265", "HDR" };
+static const char *const g_touch_opts[] = { "Native", "Smart", "On press", "Click only" };
+static const pad_touch_mode_t g_touch_modes[] = { PAD_TOUCH_NATIVE, PAD_TOUCH_SMART, PAD_TOUCH_PRESS,
+                                                  PAD_TOUCH_CLICK_ONLY };
+#define PAD_MODE_COUNT ((int)(sizeof(g_touch_modes) / sizeof(g_touch_modes[0])))
+_Static_assert(sizeof(g_touch_opts) / sizeof(g_touch_opts[0]) == PAD_MODE_COUNT, "One label per touch mode");
 static const char *const g_smooth_opts[SMOOTH_COUNT] = { "Off", "100 ms", "150 ms", "200 ms", "Auto" };
 
 static const char *const g_preset_opts[PRESET_COUNT] = {
@@ -88,9 +96,12 @@ static struct {
     lv_obj_t *sum_big, *sum_txt, *sum_fill, *sum_note; /* Stream */
     lv_obj_t *sum_pacing, *sum_when;
     lv_obj_t *pad_art_box, *pad_art, *pad_name, *pad_state, *pad_note; /* Controller */
-    lv_obj_t *pad_readout[3];
+    lv_obj_t *pad_readout[4];
     lv_timer_t *pad_timer;
     int pad_sample;
+    bool preview_contact, preview_second;
+    int preview_x, preview_y;
+    uint32_t preview_id;
     lv_obj_t *pad_batt, *pad_batt_fill, *pad_batt_pct; /* Controller: the battery gauge */
     lv_obj_t *log_card, *log, *log_size;               /* Log */
     bool log_compact;
@@ -259,9 +270,40 @@ static void build_stream(void) {
     lv_obj_set_pos(g.sum_when, 0, APPLY_Y);
 }
 
-/* Only poll while the Controller page is visible. Preview the same contact
- * filter as play. No session calls, logs, finger positions or event history.
- * Starting a real stream re-arms the filter independently of this preview. */
+static int pad_mode_index(pad_touch_mode_t mode) {
+    for (int i = 0; i < PAD_MODE_COUNT; ++i)
+        if (g_touch_modes[i] == mode) return i;
+    return 0;
+}
+
+enum { GESTURE_IDLE, PRESS_LEFT, PRESS_RIGHT, SWIPE_LEFT, SWIPE_RIGHT, TWO_FINGERS };
+
+/* A side or direction describes the raw pad, even when the selected mode filters
+ * that gesture. Never join the end of one contact to the start of the next. */
+static int preview_gesture(const input_pad_t *pad, bool available, bool click) {
+    if (!available || pad->touch_down == pad->touch2_down) {
+        g.preview_contact = false;
+        return available && pad->touch_down ? TWO_FINGERS : GESTURE_IDLE;
+    }
+    bool second = pad->touch2_down;
+    int x = second ? pad->touch2_x : pad->touch_x;
+    int y = second ? pad->touch2_y : pad->touch_y;
+    uint32_t id = second ? pad->touch2_id : pad->touch_id;
+    if (click || !g.preview_contact || g.preview_second != second || g.preview_id != id) {
+        g.preview_contact = true;
+        g.preview_second = second;
+        g.preview_id = id;
+        g.preview_x = x;
+        g.preview_y = y;
+    }
+    if (click) return x < PAD_MIDDLE_X ? PRESS_LEFT : PRESS_RIGHT;
+    int dx = x - g.preview_x, dy = y - g.preview_y;
+    if (LV_ABS(dx) < PAD_SWIPE_X || LV_ABS(dx) <= LV_ABS(dy)) return GESTURE_IDLE;
+    return dx < 0 ? SWIPE_LEFT : SWIPE_RIGHT;
+}
+
+/* Poll only while Controller is visible. The filtered preview makes no session
+ * calls and records no coordinates or event history outside the current gesture. */
 static void pad_preview(lv_timer_t *timer) {
     (void)timer;
     if (g.shown != SET_PAD || input_streaming() || !lv_obj_is_visible(g.panel[SET_PAD])) return;
@@ -270,22 +312,33 @@ static void pad_preview(lv_timer_t *timer) {
     bool online = input_pad_get(&raw);
     bool touches = online && input_pad_touches();
     bool click = online && (raw.buttons & PAD_BTN_TOUCHPAD);
-    bool contact = online && in->touchpad && input_pad_for_stream(&filtered, in->ignore_taps) && filtered.touch_down;
-    int sample = online | (touches << 1) | (raw.touch_down << 2) | (click << 3) | (contact << 4);
+    bool ready = online && input_pad_for_stream(&filtered, in);
+    bool contact = ready && (filtered.touch_down || filtered.touch2_down);
+    bool passed_click = ready && (filtered.buttons & PAD_BTN_TOUCHPAD);
+    bool both = contact && filtered.touch_down && filtered.touch2_down;
+    bool finger_down = raw.touch_down || raw.touch2_down;
+    int gesture = preview_gesture(&raw, touches, click);
+    int sample = online | (touches << 1) | (finger_down << 2) | (click << 3) | (contact << 4) | (both << 5) |
+                 (passed_click << 6) | (gesture << 7);
     if (g.pad_sample == sample) return;
     g.pad_sample = sample;
-    const char *finger = !touches ? "Unavailable" : raw.touch_down ? "Touching" : "Lifted";
+    const char *finger = !touches ? "Unavailable" : finger_down ? "Touching" : "Lifted";
     const char *button = !online ? "Disconnected" : click ? "Pressed" : "Released";
-    const char *output = !online          ? "--"
-                         : click          ? (contact ? "Click + touch" : "Click")
-                         : contact        ? "Touch only"
-                         : raw.touch_down ? "Ignored"
-                                          : "None";
+    const char *output = !online        ? "--"
+                         : both         ? (passed_click ? "Click + 2 touches" : "2 touches")
+                         : passed_click ? (contact ? "Click + touch" : "Click")
+                         : click        ? "Release and retry"
+                         : contact      ? "Touch only"
+                         : finger_down  ? "Ignored"
+                                        : "None";
     lv_label_set_text_static(g.pad_readout[0], finger);
     lv_label_set_text_static(g.pad_readout[1], button);
-    lv_label_set_text_static(g.pad_readout[2], output);
+    static const char *const gestures[] = { "--",         "Left press",  "Right press",
+                                            "Swipe left", "Swipe right", "Two fingers" };
+    lv_label_set_text_static(g.pad_readout[2], gestures[gesture]);
+    lv_label_set_text_static(g.pad_readout[3], output);
     lv_obj_set_style_text_color(g.pad_readout[1], C(click ? COL_OK : COL_TEXT), 0);
-    lv_obj_set_style_text_color(g.pad_readout[2], C(click || contact ? COL_PSN_HI : COL_TEXT), 0);
+    lv_obj_set_style_text_color(g.pad_readout[3], C(passed_click || contact ? COL_PSN_HI : COL_TEXT), 0);
 }
 
 static void pad_preview_delete(lv_event_t *event) {
@@ -299,10 +352,11 @@ static void build_pad_check(void) {
     lv_obj_set_y(box, PAD_CHECK_Y);
     lv_obj_set_pos(ctl_label(box, FONT_SMALL, COL_PSN_HI, "TOUCHPAD CHECK"), SP_2XL, SP_M);
     lv_obj_set_pos(ctl_label(box, FONT_CAPTION, COL_SUBTLE,
-                             "Rest a finger, then press down. This preview sends nothing to the console."),
+                             "Press or swipe left and right, then try two fingers. Lift between tests. "
+                             "Nothing goes to the console."),
                    SP_2XL, SP_2XL + SP_S);
-    static const char *const title[] = { "Finger", "Touchpad button", "Game input preview" };
-    for (int i = 0; i < 3; ++i) {
+    static const char *const title[] = { "Finger", "Touchpad button", "Pad gesture", "Current input preview" };
+    for (int i = 0; i < 4; ++i) {
         int x = SP_2XL + i * PAD_CHECK_COL;
         lv_obj_set_pos(ctl_label(box, FONT_CAPTION, COL_MUTED, title[i]), x, PAD_CHECK_H - 90);
         g.pad_readout[i] = ctl_label(box, FONT_BODY, COL_TEXT, "--");
@@ -317,8 +371,9 @@ static void build_pad_check(void) {
 static void build_pad(void) {
     input_settings_t *in = &config_get()->input;
     row_toggle(add_row(SET_PAD, "Rumble and triggers", "Use vibration and supported PS5 trigger effects"), &in->rumble);
-    row_toggle(add_row(SET_PAD, "Touchpad", ""), &in->touchpad);
-    row_toggle(add_row(SET_PAD, "Ignore light taps", ""), &in->ignore_taps);
+    row_toggle(add_row(SET_PAD, "Touchpad Debug", "Show touchpad input on screen while you play."), &in->touch_debug);
+    row_seg(add_row(SET_PAD, "Touch mode", ""), g_touch_opts, PAD_MODE_COUNT, pad_mode_index(in->touch_mode),
+            PAD_MODE_W);
     build_pad_check();
     lv_obj_t *c = summary(SET_PAD, "CONTROLLER");
     g.pad_art_box = ctl_obj(c);
@@ -661,15 +716,13 @@ static void refresh_pad(void) {
     lv_label_set_text(g.rows[SET_PAD][0].caption, on && !input_pad_rumbles()
                                                       ? "No rumble here. Trigger effects depend on the pad"
                                                       : "Use vibration and supported PS5 trigger effects");
-    const input_settings_t *in = &config_get()->input;
-    bool no_touch = on && !input_pad_touches();
-    lv_label_set_text_static(g.rows[SET_PAD][1].caption,
-                             no_touch ? "This controller reports no finger positions on this TV."
-                                      : "Send finger movements to the game. Physical clicks work even when off.");
-    const char *hint = "Touches start when you swipe or press down. Turn this off for tap controls.";
-    if (no_touch) hint = "This setting needs a controller and TV that report finger positions.";
-    else if (!in->touchpad) hint = "Turn on Touchpad to use swipes. Physical clicks still work.";
-    else if (!in->ignore_taps) hint = "The game receives every touch. Turn this on if light taps trigger actions.";
+    int mode = pad_mode_index(config_get()->input.touch_mode);
+    ctl_seg_select(&g.rows[SET_PAD][2].seg, mode);
+    static const char *const hints[] = { "Send all taps, swipes and presses.",
+                                         "Send swipes and presses. Ignore light taps.",
+                                         "Send touch while pressing the pad.",
+                                         "Send clicks without finger positions." };
+    const char *hint = on && !input_pad_touches() ? "Finger positions unavailable on this TV." : hints[mode];
     lv_label_set_text_static(g.rows[SET_PAD][2].caption, hint);
 }
 
@@ -748,7 +801,10 @@ void home_settings_show(int panel) {
         if (panel == SET_PAD) {
             lv_timer_resume(g.pad_timer);
             lv_timer_ready(g.pad_timer);
-        } else lv_timer_pause(g.pad_timer);
+        } else {
+            g.preview_contact = false;
+            lv_timer_pause(g.pad_timer);
+        }
     }
     if (panel < 0 || panel >= SET__N) return;
     lv_obj_clear_flag(g.panel[panel], LV_OBJ_FLAG_HIDDEN);
@@ -868,6 +924,13 @@ static void buzz_end_cb(lv_timer_t *t) {
     input_rumble(0, 0);
 }
 
+static void touch_mode_apply(int mode) {
+    if (mode < 0 || mode >= PAD_MODE_COUNT) return;
+    app_touch_mode_set(g_touch_modes[mode]);
+    g.preview_contact = false;
+    refresh_pad();
+}
+
 static void edit_row(int panel, int row, uint32_t key) {
     prow_t *r = &g.rows[panel][row];
     int d = key == LV_KEY_LEFT ? -1 : 1;
@@ -881,6 +944,7 @@ static void edit_row(int panel, int row, uint32_t key) {
             }
             ctl_seg_select(&r->seg, s);
             if (panel == SET_STREAM) stream_apply(row, s);
+            else if (panel == SET_PAD) touch_mode_apply(s);
             break;
         }
         case ROW_METER: {
@@ -1049,7 +1113,7 @@ int home_settings_drag(int panel, lv_coord_t x0, lv_coord_t y0, lv_coord_t x, lv
     return ST_BITRATE;
 }
 
-static void tap_stream_value(prow_t *r, int row, lv_coord_t x, lv_coord_t y) {
+static void tap_row_value(int panel, prow_t *r, int row, lv_coord_t x, lv_coord_t y) {
     lv_area_t a;
     int value = -1;
     if (r->kind == ROW_SEG && ui_tap_hit(r->seg.box, x, y)) {
@@ -1063,8 +1127,11 @@ static void tap_stream_value(prow_t *r, int row, lv_coord_t x, lv_coord_t y) {
         if (value == r->meter.val) return;
     }
     if (value < 0) return; /* Tapping the row title only moves focus. */
-    stream_apply(row, value);
-    refresh_stream();
+    if (panel == SET_PAD) touch_mode_apply(value);
+    else {
+        stream_apply(row, value);
+        refresh_stream();
+    }
     home_values_changed();
 }
 
@@ -1098,7 +1165,7 @@ int home_settings_tap(int panel, int row, lv_coord_t x, lv_coord_t y) {
     for (int i = 0; i < g.nrows[panel]; ++i) {
         prow_t *r = &g.rows[panel][i];
         if (r->kind == ROW_INFO || !ui_tap_hit(r->row, x, y)) continue;
-        if (panel == SET_STREAM && (r->kind == ROW_SEG || r->kind == ROW_METER)) tap_stream_value(r, i, x, y);
+        if (r->kind == ROW_SEG || r->kind == ROW_METER) tap_row_value(panel, r, i, x, y);
         else edit_row(panel, i, LV_KEY_ENTER);
         return i;
     }

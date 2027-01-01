@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "../benchmark.h"
 #include "../chiaki/session.h"
 #include "../log.h"
 #include "benchmark_ui.h"
@@ -41,7 +42,9 @@ static void overlay_apply_ex(bool home_fade) {
     if (streaming) lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, 0);
     else lv_obj_remove_local_style_prop(scr, LV_STYLE_BG_OPA, 0);
     home_show(!streaming && !g_covered, home_fade);
-    input_set_streaming(streaming && !g_overlay && !ui_bench_visible());
+    /* A test owns the pad through warm-up, play and reconnects. Switching back
+     * to keypad mode between runs could turn a held stick or Circle into UI input. */
+    input_set_streaming(app_bench_running() || (streaming && !g_overlay && !ui_bench_visible()));
 }
 static void overlay_apply(void) { overlay_apply_ex(true); }
 

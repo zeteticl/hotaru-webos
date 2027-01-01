@@ -47,6 +47,10 @@
 #define STRIP_H         164
 #define STRIP_W         (AREA_W - 368)
 #define CANCEL_W        268
+#define CANCEL_X        (AREA_W - CANCEL_W - SP_2XL)
+#define CANCEL_Y        44
+#define CANCEL_BAR_W    (CANCEL_W - 2 * SP_XL)
+#define CANCEL_STEP_MS  40u
 #define BAR_H           9
 #define STRIP_OPA       224
 #define WARM_SECONDS    10u
@@ -125,10 +129,22 @@ static struct {
     struct {
         lv_obj_t *root, *panel, *action[A_ACTIONS], *radio[BENCH_MODE_COUNT], *state[2], *start, *message;
         lv_obj_t *pacing, *smooth, *sweep;
-        lv_obj_t *phase, *profile, *motion, *fill;
+        lv_obj_t *phase, *profile, *motion, *fill, *cancel_fill;
         ctl_toggle_t stick[2];
     } w;
 } g = { .saved = -1 };
+
+typedef struct {
+    Uint32 start;
+    bool down;
+} hold_t;
+
+/* Never add time from different controls, controllers or gestures. */
+static struct {
+    hold_t back, circle, touch;
+    unsigned serial, drawn;
+    bool completed;
+} g_cancel;
 
 static lv_obj_t *label(lv_obj_t *parent, int x, int y, const lv_font_t *font, uint32_t color, const char *text) {
     lv_obj_t *o = ctl_label(parent, font, color, text);
@@ -144,6 +160,7 @@ static lv_obj_t *eyebrow(lv_obj_t *parent, int x, int y, const char *text) {
 
 static void reset_view(view_t view) {
     ui_tap_cancel();
+    memset(&g_cancel, 0, sizeof(g_cancel));
     if (g.w.root) lv_obj_del(g.w.root);
     memset(&g.w, 0, sizeof(g.w));
     g.view = view;
@@ -221,14 +238,14 @@ static void mode_card(int i) {
 }
 
 static void sweep_note(void) {
-    const char *text = "Both sticks are off. Enable Pan to test camera movement. Both reset when testing ends.";
+    const char *text = "Automatic movement is off. Turn on Pan to test camera movement after warm-up.";
     if (bench_pan_enabled()) {
         text =
             bench_move_enabled()
                 ? "Pan holds right for 15 s, then left for 15 s at 80%. Move sweeps separately. Both reset at the end."
                 : "Pan holds right for 15 s, then left for 15 s at 80%. It starts after warm-up and resets at the end.";
     } else if (bench_move_enabled()) {
-        text = "Move alternates left and right at 50% with brief pauses. The right stick stays centred.";
+        text = "Move alternates left and right at 50% with brief pauses. You control the right stick.";
     }
     lv_label_set_text_static(g.w.sweep, text);
 }
@@ -324,8 +341,11 @@ static void setup(void) {
     stick_card(0);
     stick_card(1);
     label(p, 0, WARNING_Y, FONT_BODY, COL_WARN,
-          "Prepare a safe single-player scene. Stick movement can move your character or trigger other game actions.");
+          "Use a safe single-player scene. Your controller and automatic stick movements can trigger game actions.");
     g.w.sweep = label(p, 0, WARNING_Y + 40, FONT_BODY, COL_TEXT, "");
+    label(p, 0, WARNING_Y + 76, FONT_CAPTION, COL_SUBTLE,
+          "Move a stick to take over. Release to resume. Tap Circle for the game. Hold Back, Circle or Cancel for 1.2 "
+          "s to stop.");
     g.w.start = button(A_START, 0, ACTION_Y, ACTION_W, "");
     const bench_state_t *s = app_bench_state();
     if (s->phase == BENCH_END && s->count > 0)
@@ -344,7 +364,7 @@ static void setup(void) {
 
 static const char *sticks(bool move, bool pan) {
     if (move) return pan ? "Move + Pan" : "Move only";
-    return pan ? "Pan only" : "Sticks off";
+    return pan ? "Pan only" : "Manual controls";
 }
 
 static const char *engine(const bench_row_t *r) { return r->core ? "Core #54" : "Lab X"; }
@@ -374,9 +394,12 @@ static void progress(void) {
     lv_obj_t *track = ctl_rect(p, STRIP_W, BAR_H, R_PILL, COL_TRACK, LV_OPA_COVER);
     lv_obj_set_pos(track, SP_2XL, 130);
     g.w.fill = ctl_rect(track, 0, BAR_H, R_PILL, COL_PSN_HI, LV_OPA_COVER);
-    button(A_CANCEL, AREA_W - CANCEL_W - SP_2XL, 44, CANCEL_W, "Tap to cancel");
-    lv_obj_t *back = ctl_label(p, FONT_CAPTION, COL_SUBTLE, "Back / Circle cancels");
-    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -78, 126);
+    button(A_CANCEL, CANCEL_X, CANCEL_Y, CANCEL_W, "Hold to cancel");
+    lv_obj_t *cancel = ctl_rect(g.w.action[A_CANCEL], CANCEL_BAR_W, BAR_H, R_PILL, COL_INSET, LV_OPA_COVER);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_MID, 0, -SP_S);
+    g.w.cancel_fill = ctl_rect(cancel, 0, BAR_H, R_PILL, COL_DANGER_TEXT, LV_OPA_COVER);
+    lv_obj_t *back = ctl_label(p, FONT_CAPTION, COL_SUBTLE, "1.2 s / Back or Circle");
+    lv_obj_align_to(back, g.w.action[A_CANCEL], LV_ALIGN_OUT_BOTTOM_MID, 0, SP_S);
     g.index = -1;
     ui_bench_tick();
 }
@@ -432,11 +455,13 @@ static void update_progress(const bench_state_t *s) {
         if (s->seconds >= MEASURE_SECONDS) lv_label_set_text_static(g.w.motion, "Idle");
         else {
             unsigned remain = BENCH_PAN_SECONDS - s->seconds % BENCH_PAN_SECONDS;
-            lv_label_set_text_fmt(g.w.motion, "%sPan %s %d%%" BULLET "%u s", g.used_move ? "Move + " : "",
+            lv_label_set_text_fmt(g.w.motion, "Auto %sPan %s %d%%" BULLET "%u s", g.used_move ? "Move + " : "",
                                   s->seconds < BENCH_PAN_SECONDS ? "right" : "left", BENCH_PAN_PERCENT, remain);
         }
     } else if (new_phase) {
-        if ((g.used_move || g.used_pan) && s->phase != BENCH_MEASURE)
+        if (s->phase == BENCH_WARM || (s->phase == BENCH_MEASURE && !g.used_move && !g.used_pan))
+            lv_label_set_text_static(g.w.motion, "Manual control");
+        else if ((g.used_move || g.used_pan) && s->phase != BENCH_MEASURE)
             lv_label_set_text_fmt(g.w.motion, "%s   /   Idle", motion);
         else lv_label_set_text(g.w.motion, motion);
     }
@@ -746,6 +771,7 @@ static void detail_row(const bench_row_t *r, int index, int position) {
         const char *reason = r->reason ? r->reason : "Incomplete measurement";
         bounded(box, detail_x[5], 15, 610, FONT_CAPTION, COL_WARN, reason);
         if (r->motion == BENCH_MOTION_STALLED) detail_cell(box, 9, "Video stall", COL_WARN);
+        else if (r->manual_override) detail_cell(box, 9, "Manual override", COL_WARN);
         return;
     }
     snprintf(text, sizeof(text), "%.1f s", r->low_ms / 1000.0);
@@ -759,6 +785,10 @@ static void detail_row(const bench_row_t *r, int index, int position) {
     if (isfinite(r->stall_ms) && r->stall_ms >= 0) snprintf(text, sizeof(text), "%.0f", r->stall_ms);
     else snprintf(text, sizeof(text), "--");
     detail_cell(box, 8, text, COL_TEXT);
+    if (r->manual_override && r->motion != BENCH_MOTION_STALLED) {
+        detail_cell(box, 9, "Manual override", COL_WARN);
+        return;
+    }
     switch (r->motion) {
         case BENCH_MOTION_LIKELY: detail_cell(box, 9, "Likely motion", COL_PSN_HI); break;
         case BENCH_MOTION_LOW: detail_cell(box, 9, "Low variation", COL_WARN); break;
@@ -792,8 +822,8 @@ static void metrics_row(const bench_row_t *r, int index, int position) {
     lv_obj_set_y(box, FIRST_Y + (position % PAGE_SIZE) * ROW_STEP);
     char value[64];
     bool ok = r->result == BENCH_OK;
-    snprintf(value, sizeof(value), "%d%s", index + 1, ok ? "" : "*");
-    metric_cell(box, 0, value, ok ? COL_PSN_HI : COL_WARN);
+    snprintf(value, sizeof(value), "%d%s", index + 1, !ok ? "*" : r->manual_override ? "M" : "");
+    metric_cell(box, 0, value, ok && !r->manual_override ? COL_PSN_HI : COL_WARN);
     metric_cell(box, 1, engine(r), COL_TEXT);
     const char *pacing = r->improved ? "On" : "Off";
     if (r->adaptive) snprintf(value, sizeof(value), "Auto / %s", pacing);
@@ -830,7 +860,7 @@ static void metrics_header(lv_obj_t *p) {
           "CPU and RSS show average / peak during measurement. 100% CPU equals one core. RSS is the app's "
           "resident memory.");
     label(p, 0, 187, FONT_CAPTION, COL_SUBTLE,
-          "Pan times show how long Hotaru held the right stick in each direction. Peak is the largest command as a "
+          "Pan times exclude manual control of the right stick. Peak shows the largest automatic command as a "
           "percentage of full travel.");
     label(p, 0, 220, FONT_CAPTION, COL_SUBTLE,
           "Changes count reversals. Breaks count early returns to centre. Updates count Pan commands. "
@@ -839,8 +869,8 @@ static void metrics_header(lv_obj_t *p) {
           "Cap shows the smoothing limit. Auto starts at 150 ms and adjusts up to 200 ms. Off bypasses smoothing and "
           "pacing #49.");
     label(p, 0, 286, FONT_CAPTION, COL_WARN,
-          "Runs appear in test order. * marks a failed or cancelled run. Missing readings and unused Pan columns show "
-          "--.");
+          "M marks manual override of an automatic stick. * marks a failed or cancelled run. Missing or unused "
+          "readings show --.");
     static const char *const titles[] = { "Run",       "Engine",   "Cap / #49", "Wait ms", "CPU %",  "RSS MiB",
                                           "Pan right", "Pan left", "Peak",      "Changes", "Breaks", "Updates" };
     _Static_assert(sizeof(titles) / sizeof(titles[0]) + 1 == sizeof(metric_x) / sizeof(metric_x[0]),
@@ -851,16 +881,21 @@ static void metrics_header(lv_obj_t *p) {
 
 static void motion_header(lv_obj_t *p) {
     label(p, 0, 114, FONT_BODY, COL_TEXT,
-          "Warm covers the first 10 s. Right and Left show estimated Mbps and Pan time. "
-          "Run metrics shows stick travel.");
+          "Warm covers the first 10 s. Right and Left show estimated Mbps for each 15 s half and automatic Pan time.");
     label(p, 0, 154, FONT_CAPTION, COL_SUBTLE,
           "Likely motion means either direction rose by at least 25% and 0.5 Mbps over warm-up. Video traffic cannot "
           "verify a camera turn.");
-    label(p, 0, 187, FONT_CAPTION, COL_WARN,
-          g.used_move && g.used_pan
-              ? "Move can also change the picture. Try Pan alone to isolate the camera. Unknown means no reliable "
-                "comparison."
-              : "Try Pan alone in a detailed scene. Unknown means Pan was off or the warm-up was incomplete.");
+    bool manual = false;
+    const bench_state_t *s = app_bench_state();
+    for (int i = 0; i < s->count && i < BENCH_COUNT && !manual; ++i) manual = s->row[i].manual_override;
+    label(
+        p, 0, 187, FONT_CAPTION, COL_WARN,
+        manual
+            ? "Manual override means you took over an automatic stick. Leave both sticks centred for a fair comparison."
+        : g.used_move && g.used_pan
+            ? "Move can also change the picture. Try Pan alone to isolate the camera. Unknown means no reliable "
+              "comparison."
+            : "Try Pan alone in a detailed scene. Unknown means Pan was off or the warm-up was incomplete.");
     label(p, 0, 220, FONT_CAPTION, COL_SUBTLE,
           "Low RX counts time in 5 s intervals below 1 Mbps. Min fps is the lowest decoder input rate in a measured 10 "
           "s window.");
@@ -967,6 +1002,63 @@ static void show_results(void) {
 static bool g_background, g_hidden, g_unfocused;
 static bool inactive(void) { return g_background || g_hidden || g_unfocused; }
 
+static Uint32 held_ms(const hold_t *hold, Uint32 now) { return hold->down ? now - hold->start : 0; }
+
+static void hold_change(hold_t *hold, bool down, Uint32 now) {
+    if (down == hold->down) return;
+    if (down) hold->start = now;
+    /* A release can arrive just before the tick that would finish a valid hold. */
+    else if (held_ms(hold, now) >= BENCH_CANCEL_HOLD_MS) g_cancel.completed = true;
+    hold->down = down;
+}
+
+bool ui_bench_remote_back(bool down, bool repeat) {
+    /* Keep consuming repeats while the result page replaces the progress strip. */
+    static bool captured;
+    if (!app_bench_running()) {
+        bool consume = captured && (repeat || !down);
+        if (!down || !repeat) captured = false;
+        return consume;
+    }
+    captured = down;
+    if (!inactive() && (!repeat || !down)) hold_change(&g_cancel.back, down, SDL_GetTicks());
+    return true;
+}
+
+void ui_bench_contact(bench_contact_t event, int x, int y) {
+    if (g.view != PROGRESS || !app_bench_running() || inactive()) return;
+    if (event == BENCH_CONTACT_DOWN) lv_obj_update_layout(g.w.root);
+    if (event == BENCH_CONTACT_CANCEL || !ui_tap_hit(g.w.action[A_CANCEL], x, y)) {
+        g_cancel.touch.down = false;
+    } else if (event == BENCH_CONTACT_DOWN || event == BENCH_CONTACT_UP) {
+        /* Moving back inside after leaving the button never rearms a hold. */
+        hold_change(&g_cancel.touch, event == BENCH_CONTACT_DOWN, SDL_GetTicks());
+    }
+}
+
+static void cancel_tick(void) {
+    input_pad_t pad;
+    Uint32 now = SDL_GetTicks();
+    unsigned serial = input_pad_serial();
+    if (serial != g_cancel.serial) {
+        g_cancel.serial = serial;
+        g_cancel.circle.down = false;
+    }
+    if (input_pad_get(&pad)) hold_change(&g_cancel.circle, (pad.buttons & PAD_BTN_CIRCLE) != 0, now);
+    else g_cancel.circle.down = false;
+    Uint32 elapsed = LV_MAX(held_ms(&g_cancel.back, now), held_ms(&g_cancel.circle, now));
+    elapsed = LV_MAX(elapsed, held_ms(&g_cancel.touch, now));
+    if (g_cancel.completed || elapsed >= BENCH_CANCEL_HOLD_MS) {
+        app_bench_cancel();
+        return;
+    }
+    /* Redraw just the small hold bar, independently of the one-second clock. */
+    unsigned step = elapsed / CANCEL_STEP_MS;
+    if (step == g_cancel.drawn) return;
+    g_cancel.drawn = step;
+    lv_obj_set_width(g.w.cancel_fill, CANCEL_BAR_W * step * CANCEL_STEP_MS / BENCH_CANCEL_HOLD_MS);
+}
+
 void ui_bench_lifecycle(const SDL_Event *event) {
     bool blocked = inactive();
     switch (event->type) {
@@ -1015,6 +1107,7 @@ void ui_bench_tick(void) {
         return;
     }
     if (g.view != PROGRESS) return;
+    if (app_bench_running()) cancel_tick();
     const bench_state_t *s = app_bench_state();
     if (s->phase == BENCH_END) show_results();
     else update_progress(s);
@@ -1027,10 +1120,7 @@ void ui_bench_back(void) {
             reset_view(CLOSED);
             ui_cover(false);
             break;
-        case PROGRESS:
-            app_bench_cancel();
-            ui_bench_tick();
-            break;
+        case PROGRESS: break; /* Only a timed hold or a lifecycle event can cancel a test. */
         case CONFIRM:
             report(g.page);
             focus(A_APPLY);
@@ -1121,7 +1211,7 @@ static void activate(action_t id) {
             if (g.view == DETAILS || g.view == METRICS) setup();
             else ui_bench_back();
             break;
-        case A_CANCEL: ui_bench_back(); break;
+        case A_CANCEL: break; /* The touch router tracks this button from down to release. */
         default: break;
     }
 }

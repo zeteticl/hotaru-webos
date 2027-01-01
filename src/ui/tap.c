@@ -70,6 +70,7 @@ static void drag(int x, int y, bool finish, bool cancel) {
 }
 
 void ui_tap_cancel(void) {
+    if (g_tap.source != NONE && g_tap.layer == BENCHMARK) ui_bench_contact(BENCH_CONTACT_CANCEL, 0, 0);
     if (g_tap.source != NONE && g_tap.dragging) drag(g_tap.x, g_tap.y, true, true);
     g_tap.source = NONE;
 }
@@ -157,6 +158,7 @@ bool ui_tap_event(const SDL_Event *e) {
         g_tap.y = y;
         g_tap.dragging = false;
         g_tap.steps = 0;
+        if (g_tap.layer == BENCHMARK) ui_bench_contact(BENCH_CONTACT_DOWN, x, y);
         return false;
     }
     if (source != g_tap.source || device != g_tap.device || contact != g_tap.contact) return false;
@@ -164,6 +166,7 @@ bool ui_tap_event(const SDL_Event *e) {
         ui_tap_cancel();
         return false;
     }
+    if (g_tap.layer == BENCHMARK) ui_bench_contact(up ? BENCH_CONTACT_UP : BENCH_CONTACT_MOVE, x, y);
     if (!g_tap.dragging && !nearby(x, y, g_tap.x, g_tap.y)) {
         g_tap.dragging = true;
         lv_obj_update_layout(lv_scr_act());

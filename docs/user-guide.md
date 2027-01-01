@@ -96,16 +96,19 @@ Pick a console on Home: the line under its name says whether it is **ready**, in
 wakes it first), or **not on this network** (it then plays over PSN if it has that route). Choose **Start Remote
 Play**.
 
-While playing, the controller drives the console. The TV remote's **Back**, or **Share + Options** together on the
-controller (**Create + Options** on a DualSense, **Select + Start** on a DualShock 3, **Capture + Plus** on a Switch
-Pro Controller; the Connecting screen reminds you), opens the menu over the game:
-stream quality, smooth playback, the controller, and **Disconnect**. Back or Circle closes it. Changing the video
-settings there restarts the stream when the menu closes. Under the console's name the menu shows the session clock
-and what the stream is actually doing right now (the video rate and the frame rate the console is sending), so you
-can tell a stutter from a setting that is too high. Left/Right move between the cards; L1/R1 change the focused card
-(with no controller connected, the TV remote's Up/Down do the same). Cross resumes from Resume and disconnects from
-Disconnect, using the saved choice: the card says whether the console will stay on or go to rest mode. The choice is
-remembered.
+While playing, open the stream menu with the TV remote's **Back** or the controller's **Share + Options**.
+Use **Create + Options** on a DualSense, **Select + Start** on a DualShock 3 or **Capture + Plus** on a
+Switch Pro Controller. Back or Circle closes the menu.
+
+- Under the console name, check the session clock, received video rate and frame rate.
+  Left/Right moves between cards. L1/R1 changes a value. Without a controller, use Up/Down on the remote.
+  Changing video quality restarts the stream when you close the menu.
+- Select **Controller** with OK or Cross, or tap above **Feedback**. Highlight a touch mode or
+  **Touchpad Debug** with Left/Right and press OK or Cross, or tap the card. **Done** returns to the
+  stream menu. Back or Circle returns to the game. Release the touchpad before trying the new mode.
+  The **Feedback** row controls rumble and supported trigger effects.
+- Press Cross on **Resume** to keep playing. On **Disconnect**, check whether the console will stay on
+  or enter rest mode before pressing Cross. Hotaru remembers that preference.
 
 A console that asks for its user's login passcode shows a 4-digit passcode sheet while connecting.
 
@@ -130,8 +133,11 @@ Settings. The TV remote's arrows, OK and Back do the same.
     Auto to adapt the buffering up to 200 ms. Turning smoothing off disables adaptive smoothing and
     leaves frame pacing #49 inactive until buffering resumes.
 - **Controller** shows the active pad, rumble and touchpad settings. Enabling rumble gives a short buzz.
-  **Ignore light taps** starts on. Resting a finger sends no contact until you swipe or physically press the pad.
-  Disable it for games using tap gestures. Disabling **Touchpad** keeps physical clicks and turns off finger input.
+  Under **Touch mode**, choose **Native** to send all touches, **Smart** for swipes and presses without
+  light taps, **On press** (default) for finger positions only while pressing down, or **Click only** for
+  the physical button alone. An older **Touchpad** setting of off becomes **Click only**.
+  Try **Touchpad check** before connecting. A supported pad can report two fingers, left and right swipes
+  and the position of a click. Each game decides how to use them.
   A DualSense works for every stick and trigger and every button but Mute. On webOS 6 it cannot
   rumble and only its touchpad click reaches the console; on webOS 11 it rumbles, and its touches, its click and its
   motion (gyro aiming, in games that offer it) reach the console too. On webOS 11 a PS5 game's adaptive trigger effects
@@ -163,6 +169,10 @@ Settings. The TV remote's arrows, OK and Back do the same.
   Use arrows to move through the grid, then press OK or Cross to change the highlighted value.
   Try [UI performance and monitoring](lab-x2.md#ui-performance-and-monitoring) for menu lag and
   [Stream benchmark](lab-x2.md#stream-benchmark) to compare PS5 profiles on LAN.
+  Use a safe single-player scene. You can play during the test. Move either stick to override its
+  automatic movement and release it to resume. A short Circle press reaches the game on release.
+  Hold **Circle**, the remote's **Back** or **Hold to cancel** for **1.2 seconds** to stop the test.
+  Switching away from Hotaru stops the test immediately.
   Test runs are temporary. Only confirm **Save settings** to replace your stream settings.
 
 ## Troubleshooting
@@ -178,6 +188,10 @@ Settings. The TV remote's arrows, OK and Back do the same.
   several times a second, which no setting fully hides. On Wi-Fi, raise Smooth playback or lower the bitrate.
 - **A controller's buttons are wrong**. Report the controller model, connection type and which actions
   you expected and saw. Extra diagnostics records input categories without raw key values.
+- **The touchpad triggers an unexpected action**. Enable [Touchpad Debug](lab-x2.md#check-a-gesture)
+  in **Settings > Controller** or the stream menu's **Controller** card. Compare what the TV reports
+  with the clicks and finger positions Hotaru sends to the engine. The overlay writes no touch data
+  to the log. If the TV reports no finger positions, changing modes cannot add them.
 - **Reporting a stream issue**. Enable **Settings > Lab > Log stream metrics** and reproduce the problem.
   `scripts/tv.sh save` copies `/tmp/hotaru-labx.log` from the TV. Review the
   [diagnostic fields](lab-x.md#read-the-results) and share only relevant, redacted measurements.
